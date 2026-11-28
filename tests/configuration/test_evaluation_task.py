@@ -423,12 +423,21 @@ def test_clone_configuration_reuses_configuration_in_fresh_storage(
     tmp_path: Path,
 ) -> None:
     """Clone prospective configuration without persisted execution progress."""
-    source = tmp_path / "dataset-source.csv"
+    dataset_root = tmp_path / "dataset"
+    dataset_root.mkdir()
+    source = dataset_root / "dataset-source.csv"
     source.write_text("sample_label,y\nsample,1\n", encoding="utf-8")
-    task = EvaluationTask(tmp_path / "source-work-dir")
+    dataset_transfer = dataset_root / "dataset_for_transfer"
+    dataset_transfer.mkdir()
+    dataset_transfer_file = dataset_transfer / "dataset-a.parquet"
+    dataset_transfer_file.write_bytes(b"generated dataset")
 
-    managed_model = task.work_dir / "models_for_transfer" / "model.pkl"
-    managed_model.write_bytes(b"model")
+    original_model = tmp_path / "original-model.pkl"
+    original_model.write_bytes(b"original model")
+
+    task = EvaluationTask(tmp_path / "source-work-dir")
+    transferred_model = task.work_dir / "models_for_transfer" / "model.pkl"
+    transferred_model.write_bytes(b"generated model")
     (task.work_dir / "execution_state.csv").write_text(
         "execution progress",
         encoding="utf-8",
@@ -458,7 +467,7 @@ def test_clone_configuration_reuses_configuration_in_fresh_storage(
             family=ModelFamily.SKLEARN,
             task_kind=TaskKind.REGRESSION,
         ),
-        model_input=managed_model,
+        model_input=original_model,
     )
     worker = WorkerConfiguration(
         worker_id=WorkerId("abc123"),
@@ -493,9 +502,9 @@ def test_clone_configuration_reuses_configuration_in_fresh_storage(
     assert cloned._workers is not task._workers
     assert cloned._next_model_number == 2
     cloned_model_input = cloned._models[0].model_input
-    assert isinstance(cloned_model_input, Path)
-    assert cloned_model_input == cloned.work_dir / "models_for_transfer" / "model.pkl"
-    assert cloned_model_input.read_bytes() == b"model"
+    assert cloned_model_input == original_model
+    assert original_model.read_bytes() == b"original model"
+    assert not any((cloned.work_dir / "models_for_transfer").iterdir())
     assert cloned.list_available_workers(tabular_return=False) is None
     assert not (cloned.work_dir / "execution_state.csv").exists()
     assert not (cloned.work_dir / "attempt_results" / "result.txt").exists()
@@ -506,13 +515,15 @@ def test_clone_configuration_reuses_configuration_in_fresh_storage(
         "attempt_results",
         "logs",
     }
+    assert list(tmp_path.rglob("dataset_for_transfer")) == [dataset_transfer]
+    assert dataset_transfer_file.read_bytes() == b"generated dataset"
 
     cloned._models.clear()
     cloned._workers.clear()
     assert task._models == [registered]
     assert task._workers == [worker]
     assert task._execution_status is ExecutionStatus.RUNNING
-    assert managed_model.read_bytes() == b"model"
+    assert transferred_model.read_bytes() == b"generated model"
 
 
 def test_clone_configuration_failure_preserves_source_and_destination(

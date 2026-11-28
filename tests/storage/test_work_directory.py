@@ -375,13 +375,15 @@ def test_open_work_directory_validates_dataset_ownership_without_mutation(
     assert not conflicting_source.exists()
 
 
-def test_clone_configuration_work_directory_copies_only_configuration_artifacts(
+def test_clone_configuration_work_directory_excludes_transfer_artifacts(
     tmp_path: Path,
 ) -> None:
-    """Copy managed configuration persistence without execution progress."""
+    """Copy configuration metadata without generated transfer artifacts."""
     source = prepare_work_directory(tmp_path / "source")
     managed_model = source.models_for_transfer / "model.pkl"
     managed_model.write_bytes(b"model")
+    source.root_data_reference_xlsx.write_bytes(b"dataset reference")
+    source.partition_schedules_xlsx.write_bytes(b"partition schedule")
     source.execution_state_csv.write_text("progress", encoding="utf-8")
     (source.attempt_results / "result.txt").write_text("result", encoding="utf-8")
     source.root_running_log.write_text("log", encoding="utf-8")
@@ -392,7 +394,9 @@ def test_clone_configuration_work_directory_copies_only_configuration_artifacts(
         dataset_sources=(),
     )
 
-    assert (cloned.models_for_transfer / "model.pkl").read_bytes() == b"model"
+    assert not any(cloned.models_for_transfer.iterdir())
+    assert cloned.root_data_reference_xlsx.read_bytes() == b"dataset reference"
+    assert cloned.partition_schedules_xlsx.read_bytes() == b"partition schedule"
     assert cloned.metadata_csv.is_file()
     assert not cloned.execution_state_csv.exists()
     assert not (cloned.attempt_results / "result.txt").exists()
@@ -405,17 +409,17 @@ def test_clone_configuration_work_directory_cleans_incomplete_destination_after_
 ) -> None:
     """Remove fresh destination entries after configuration copying fails."""
     source = prepare_work_directory(tmp_path / "source")
-    managed_model = source.models_for_transfer / "model.pkl"
-    managed_model.write_bytes(b"model")
+    configuration_file = source.root_data_reference_xlsx
+    configuration_file.write_bytes(b"dataset reference")
     destination = tmp_path / "clone"
 
-    def fail_copytree(*args: Any, **kwargs: Any) -> None:
-        """Simulate configuration-artifact copying failure."""
+    def fail_copy2(*args: Any, **kwargs: Any) -> None:
+        """Simulate configuration-metadata copying failure."""
         raise OSError("copy failed")
 
     monkeypatch.setattr(
-        "cocoonet._storage.work_directory.shutil.copytree",
-        fail_copytree,
+        "cocoonet._storage.work_directory.shutil.copy2",
+        fail_copy2,
     )
 
     with pytest.raises(StorageError, match="Failed to clone configuration artifacts"):
@@ -425,7 +429,7 @@ def test_clone_configuration_work_directory_cleans_incomplete_destination_after_
             dataset_sources=(),
         )
 
-    assert managed_model.read_bytes() == b"model"
+    assert configuration_file.read_bytes() == b"dataset reference"
     assert not destination.exists()
 
 
