@@ -1,0 +1,387 @@
+No files were modified.
+
+## Conclusion
+
+Phase 4 is not ready for implementation from the current contracts alone. Its internal foundation already exists, but the public API and authoritative persistence model remain deferred.
+
+The most important unresolved issue is persistence ownership: the current flat `root_data_reference.xlsx` and `partition_schedules.xlsx` paths cannot preserve immutable parent evidence when the active dataset changes. This also conflicts with `initialize()` and `clone_configuration()`, which retain the dataset reference while creating storage without its artifacts.
+
+I recommend consolidating the following contracts in this order.
+
+## 1. Immutable dataset and partition artifact ownership
+
+Current problem:
+
+- The root layout has only one flat data-reference workbook and one flat partition workbook.
+- A dataset edit after consolidation would overwrite or conflict with the artifacts belonging to the existing parent.
+- Current publication only permits mutable replacement of `execution_state.csv`.
+- `dataset_id` has a filesystem-safe format, but `partition_id` currently has only generic nonempty-string validation.
+
+Evidence: [contracts.md](E:/swectral_new/cocoonet/contracts.md:231), [paths.py](E:/swectral_new/cocoonet/src/cocoonet/_storage/paths.py:540), [publication.py](E:/swectral_new/cocoonet/src/cocoonet/_storage/publication.py:99).
+
+Recommended contract:
+
+```text
+<work_dir>/
+  active_dataset.csv
+  datasets/
+    dataset_<12-lowercase-hex>/
+      root_data_reference.xlsx
+      partitions/
+        partition_<12-lowercase-hex>.xlsx
+```
+
+`active_dataset.csv`:
+
+```csv
+field,value
+storage_schema_version,1
+dataset_id,<dataset_id>
+partition_id,<partition_id>
+```
+
+Recommendations:
+
+- Dataset and partition artifacts are immutable once published.
+- `active_dataset.csv` is the only mutable pointer and is published last.
+- Old parent artifacts remain available after prospective configuration changes.
+- Give `PartitionId` the same filesystem-safe 12-hex representation as `DatasetId`, or use a separate generated safe pathname that does not embed the unrestricted identity.
+
+This requires a later, separately approved Phase 2 supporting edit to the storage layout and publication boundary.
+
+## 2. Initialization and configuration-clone carry-forward
+
+Current problem:
+
+- `initialize()` retains `_data_partition`.
+- `clone_configuration()` retains `_data_partition` but explicitly copies no managed artifacts.
+- After Phase 4, both operations would therefore produce a task whose in-memory reference points to missing work-directory artifacts.
+
+Evidence: [roadmap.md](E:/swectral_new/cocoonet/roadmap.md:108), [evaluation_task.py](E:/swectral_new/cocoonet/src/cocoonet/evaluation_task.py:645), [evaluation_task.py](E:/swectral_new/cocoonet/src/cocoonet/evaluation_task.py:789).
+
+Recommended contract:
+
+- `initialize()` and `clone_configuration()` retain the current dataset only by copying its immutable data-reference and partition artifacts and recreating the active pointer.
+- They copy no parent execution state, attempt results, logs, or other progress.
+- Transfer representations beside user data are referenced or safely reused, not copied into the new root work directory.
+
+The roadmap wording should eventually become equivalent to:
+
+> Copy current dataset-configuration artifacts, but no execution-progress artifacts.
+
+Clearing the dataset instead would contradict the existing public lifecycle more substantially.
+
+## 3. Public dataset records
+
+The existing `PartitionReference` already supplies the correct dataset/partition identity pair. It should be reused rather than introducing a second dataset identity record.
+
+Recommended declarations:
+
+```python
+type DatasetInputKind = Literal["inline", "tensor", "file"]
+type RegressionDType = Literal["float32", "float64"]
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class DatasetSchema:
+    input_kind: DatasetInputKind
+    sample_label_column: str = "sample_label"
+    target_column: str = "y"
+    group_column: str | None = "group"
+    train_mask_column: str | None = "train_mask"
+    test_mask_column: str | None = "test_mask"
+    feature_columns: tuple[str, ...] | None = None
+    file_columns: tuple[str, ...] | None = None
+    tensor_shape_column: str | None = None
+    regression_dtype: RegressionDType = "float64"
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class DatasetConfiguration:
+    reference: PartitionReference
+    task_kind: Literal["regression", "classification"]
+    schema: DatasetSchema
+    source_root: Path
+    sources: tuple[Path, ...]
+    sample_count: int
+    fold_count: int
+```
+
+`PartitionReference`, `DatasetSchema`, and `DatasetConfiguration` should be available through `cocoonet.types`, while the package root can remain limited to `EvaluationTask` and `get_version`.
+
+## 4. Exact `add_dataset()` signature
+
+A single source root is needed because:
+
+- logical `SourceReference` values are dataset-relative;
+- transfer preparation currently assumes one `<source_dataset_root_dir>`;
+- multiple same-named source files must remain unambiguous.
+
+Recommended signature example:
+
+```python
+def add_dataset(
+    self,
+    dataset_root: PathInput,
+    sources: PathInput | Sequence[PathInput],
+    *,
+    schema: DatasetSchema,
+    task_kind: Literal["regression", "classification"],
+    splitter: object | None = None,
+    partition_path: PathInput | None = None,
+    replace: bool = False,
+) -> DatasetConfiguration: ...
+```
+
+Required contract decisions:
+
+- Exactly one of `splitter` and `partition_path` is supplied.
+- `task_kind` is explicit because a dataset may be configured before any model, and numeric classification labels cannot reliably be distinguished from regression targets by inference.
+- All sources must resolve beneath `dataset_root`.
+- `replace=False` rejects an already configured dataset.
+- `replace=True` stages and validates everything before switching the active pointer.
+- Existing models must agree with `task_kind`.
+
+The mutual-exclusion behavior belongs in the method docstring and tests rather than a prose algorithm in `contracts.md`.
+
+## 5. Inspection and removal; no bulk dataset registry
+
+The implemented task owns one singular `_data_partition`, not a dataset registry. Therefore the provisional Phase 4 bulk names do not match the implemented architecture.
+
+Recommended public surface:
+
+```python
+def inspect_dataset(self) -> DatasetConfiguration | None: ...
+
+def remove_dataset(self) -> DatasetConfiguration | None: ...
+```
+
+Recommendations:
+
+- Do not add public `add_datasets()` or `remove_datasets()` in Phase 4.
+- Multiple source tables are one atomic dataset registration, not multiple active datasets.
+- Removal clears the active configuration pointer but does not delete user data, prepared transfer data, or immutable artifacts needed by old parents.
+- Adding, replacing, or removing a dataset uses the existing evaluation-edit transition: `CONSOLIDATED` becomes `UNCONSOLIDATED`; other states remain unchanged.
+- All mutations use the existing active-execution guard.
+
+The “bulk forms” row in [contracts.md](E:/swectral_new/cocoonet/contracts.md:217) should eventually be revised accordingly.
+
+## 6. Exact `root_data_reference.xlsx` schema
+
+The current contract defers its complete schema. Phase 4 cannot implement reliable loading, cloning, inspection, or worker preparation without fixing it.
+
+Recommended worksheets:
+
+### `metadata`
+
+Exact `field,value` entries:
+
+```text
+storage_schema_version
+dataset_id
+task_kind
+input_kind
+source_root
+regression_dtype
+sample_count
+input_table_count
+```
+
+### `samples`
+
+```text
+position
+sample_id
+sample_label
+group
+train_mask
+test_mask
+target
+tensor_shape
+```
+
+### `sample_sources`
+
+```text
+sample_id
+position
+source_reference
+```
+
+### `input_tables`
+
+```text
+position
+source_reference
+size_bytes
+sha256
+```
+
+Important properties:
+
+- Sample position and source position are one-based.
+- Multiple sources per sample use rows in `sample_sources`, not dynamically numbered columns.
+- `source_reference` is slash-separated and relative to `source_root`.
+- The root workbook may retain the canonical external `source_root`; the later worker workbook substitutes a worker-local root.
+- `sha256` provides evidence that an existing partition still describes the same normalized source content.
+
+## 7. Exact `partition_schedules.xlsx` schema
+
+The current single membership-row layout cannot represent a completely empty fold: no row would exist from which to recover the fold.
+
+The implemented structural contract explicitly permits empty populations: [data.py](E:/swectral_new/cocoonet/src/cocoonet/_contracts/data.py:197), [data.py](E:/swectral_new/cocoonet/src/cocoonet/_contracts/data.py:248).
+
+Recommended worksheets:
+
+### `metadata`
+
+```text
+field,value
+storage_schema_version,1
+partition_id,<partition_id>
+dataset_id,<dataset_id>
+fold_count,<count>
+dataset_sha256,<digest of canonical dataset association>
+```
+
+### `folds`
+
+```text
+position
+fold_id
+```
+
+### `memberships`
+
+Retain the currently contracted order:
+
+```text
+partition_id
+dataset_id
+fold_id
+population
+position
+sample_id
+sample_label
+```
+
+This preserves:
+
+- fold order independently of membership rows;
+- completely empty folds;
+- empty training or testing populations;
+- one-based population positions;
+- training-before-testing row order.
+
+Recommended admission policy: the low-level record and codec should preserve empty populations, but normal `add_dataset()` splitter realization should reject a fold with empty training or testing populations. Loading an externally supplied artifact may preserve them only if the project deliberately wants downstream failure reporting for such schedules. That policy needs explicit approval.
+
+## 8. Raw source representation rules
+
+The roadmap deliberately leaves mixed rows and tensor encoding unresolved: [roadmap.md](E:/swectral_new/cocoonet/roadmap.md:118).
+
+Recommended initial contract:
+
+- One dataset has exactly one `input_kind`.
+- Reject mixed inline/file/tensor rows within the same dataset.
+- Multiple tables divide samples row-wise; they do not join features column-wise.
+- Require a unique standardized `sample_label`.
+- Missing group values are standardized to distinct per-sample groups.
+- Missing masks are standardized to `1`.
+- Masks supplied by users must be exact integer `0` or `1`, excluding booleans.
+- Start with CSV and Parquet input tables; reserve XLSX for Cocoonet-managed workbooks unless broader input support is explicitly required.
+
+These are public behavioral rules and should live in the public method/record docstrings and tests, not as algorithmic prose in `contracts.md`.
+
+## 9. Tensor-shape contract
+
+Recommended representation:
+
+- `tensor_shape` is a canonical compact JSON array, such as `[3,224,224]`.
+- Dimensions are positive integers.
+- Shape is stored per sample, allowing variable shapes without a second schema.
+- `product(tensor_shape)` must exactly equal the flattened feature count.
+- Empty shape text is used only for non-tensor datasets.
+- No padding, truncation, inferred dimensions, or automatic repair.
+
+Example:
+
+```text
+sample_id | tensor_shape
+000001    | [3,224,224]
+000002    | [1,512]
+```
+
+`parse_tensor_shape()` would own parsing and validation; the workbook only contracts the representation.
+
+## 10. Partition input and reuse validation
+
+An existing partition cannot be accepted based only on matching `dataset_id`, because identities may be copied or stale.
+
+Recommended validation contract:
+
+- `partition_path` must decode the exact workbook schema.
+- Its `dataset_id` must match the prepared dataset.
+- Every saved `sample_id` must resolve.
+- Every saved `sample_label` must agree with that ID.
+- Dataset association digest must agree.
+- Fold ordering, population ordering, masks, sample disjointness, and group separation must pass the existing validator.
+- A loaded partition is never regenerated or silently repaired.
+- A supplied splitter is called only during new realization; the resulting memberships, not the splitter or seed, are authoritative.
+
+The detailed splitter invocation belongs in audited source code, not `contracts.md`.
+
+## 11. Transfer-preparation layout and reuse state
+
+The existing `<source_stem>_compressed.parquet` naming can collide when two source directories contain the same stem. The unscoped `dataset_for_transfer/` directory can also collide across multiple dataset registrations.
+
+Recommended layout:
+
+```text
+<source_root>/
+  dataset_for_transfer/
+    dataset_<dataset_id>/
+      transfer_manifest.csv
+      source_000001_<digest12>.parquet
+      source_000002_<digest12>.parquet
+      cocoonet_dataset_shard_000001.parquet
+      cocoonet_dataset_shard_000002.parquet
+```
+
+Recommended manifest columns:
+
+```text
+artifact_position
+artifact_kind
+source_reference
+source_size_bytes
+source_sha256
+artifact_reference
+artifact_size_bytes
+artifact_sha256
+row_start
+row_stop
+```
+
+Reuse should require agreement on:
+
+- transfer schema version;
+- dataset ID and normalized dataset digest;
+- source reference, size, and digest;
+- preparation settings;
+- prepared artifact size and digest.
+
+Archive creation and its extension can remain deferred until the online synchronization phase; Phase 4 only needs reusable prepared tabular artifacts and their manifest.
+
+## 12. Deferred-table cleanup and scope boundary
+
+After the decisions above, `contracts.md` should eventually:
+
+- add the Phase 4 public records and exact method declarations;
+- replace the dataset API deferral;
+- replace the flat root dataset layout;
+- define the exact root data, partition, active-pointer, and transfer-manifest schemas;
+- keep internal helpers such as `read_dataset_source`, `standardize_dataset_source`, and `persist_partition_schedule` out of `contracts.md`;
+- keep algorithms, validation routes, digest calculation, splitter invocation, and error-recovery procedures in source docstrings and tests;
+- update `roadmap.md` only with the agreed component intentions and revised lifecycle/carry-forward decisions.
+
+The recommended discussion order is: immutable persistence → carry-forward lifecycle → public records/API → workbook schemas → source/tensor rules → partition admission → transfer preparation. This prevents approving an API that cannot satisfy the persistence and parent-immutability requirements.

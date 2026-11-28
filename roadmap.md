@@ -117,7 +117,7 @@ Make dataset registration produce a validated dataset and one reusable realized 
 
 ### Technical route
 
-Source adapters standardize supported tables one source at a time and preserve exact sample associations through reference generation. Root-side partition preparation either realizes configured splitting or validates an existing artifact. Group separation and mask eligibility apply to every saved fold. Transfer preparation produces reusable compressed or sharded representations from stored source sizes, with metadata-based cross-execution reuse. Mixed inline/file rows, tensor-shape encoding, empty-population admissibility, and artifact carry-forward remain phase-specific design decisions.
+Source adapters standardize supported tables one source at a time and preserve exact sample associations through reference generation. Root-side partition preparation either realizes configured splitting or validates an existing artifact. Group separation and mask eligibility apply to every saved fold. Transfer preparation produces reusable compressed or sharded representations from stored source sizes, with metadata-based cross-execution reuse. Mixed inline/file rows, tensor-shape encoding, empty-population admissibility, and artifact carry-forward remain phase-specific design decisions. Dataset identity metadata is retained for validation before and after every later synchronization; a mismatch is dataset drift rather than reusable preparation.
 
 ### Unit component map
 
@@ -127,7 +127,7 @@ Source adapters standardize supported tables one source at a time and preserve e
 | Dataset association | `prepare_dataset_reference`, `validate_dataset_association` | Bind standardized samples to their actual source files and dataset identity. | Logical references remain independent of machine storage paths. |
 | Partition preparation | `realize_partition_schedule`, `load_partition_schedule`, `persist_partition_schedule` | Prepare or reuse the complete ordered schedule as one authoritative artifact. | Stored memberships preserve realized randomness more fully than a seed. |
 | Transfer preparation | `prepare_tabular_transfer`, `load_transfer_preparation_state`, `persist_transfer_preparation_state` | Prepare reusable source-wise representations without changing original data. | Per-source sizing and dataset-wide shard naming address different scopes. |
-| Dataset registration | `EvaluationTask.add_dataset` | Associate configuration with a prepared dataset and realized split. | — |
+| Dataset registration | `EvaluationTask.add_dataset` | Associate configuration with a prepared dataset and realized split. | Dataset changes use the existing scientific-configuration lifecycle and cannot modify a running or fixed parent configuration. |
 | Dataset inspection and batches | `inspect_dataset_configuration`, `configure_dataset_batch`, `remove_dataset_configuration`, `remove_dataset_configurations` | Support inspection and singular/bulk changes to dataset configuration. | These are provisional component names; public declarations and batch semantics remain deferred. |
 
 ## 5. Technically enforced model execution boundary
@@ -303,7 +303,7 @@ Local process control uses the established spawn and duplex-pipe boundary with e
 | Run entry | `EvaluationTask.run`, `validate_run_prerequisites`, `run_preflight` | Begin evaluation only with prepared scientific inputs and an explicit usable target. | A temporary preflight worker has a separate lifetime from normal target configuration. |
 | Parent commitment | `commit_parent_evaluation`, `persist_execution_configuration`, `create_initial_attempts` | Bind one fixed parent and its initial attempt identities durably. | Commitment and attempt observations retain different persistence roles. |
 | Local process control | `start_local_worker`, `send_local_control`, `receive_local_control`, `shutdown_local_worker` | Own the root-local worker's process and bounded control boundary. | Bulk artifacts stay in managed storage rather than control messages. |
-| Readiness and assignment | `prepare_worker_parent_context`, `assign_attempt`, `replace_execution_state` | Associate ready worker capacity with the parent's attempt work. | Parent context is established before attempt allocation. |
+| Readiness and assignment | `prepare_worker_parent_context`, `assign_attempt`, `replace_execution_state` | Associate ready worker capacity with the parent's attempt work. | Parent context is established before attempt allocation; dataset metadata is validated before and after every local data synchronization, and drift stops the running parent explicitly. |
 | Root acceptance | `accept_local_bundle`, `publish_root_bundle`, `acknowledge_result_publication` | Make a durably published root model bundle the accepted attempt result. | Publication supplies completion evidence even across an interrupted acknowledgement. |
 
 ## 14. Bounded operations, delivery waits, and result retention
@@ -377,7 +377,7 @@ Synchronization consumes the fixed prepared representations and establishes work
 
 | Unit | Component names (planned except reused foundations) | Intention | Technical tip |
 | --- | --- | --- | --- |
-| Dataset readiness | `synchronize_dataset`, `prepare_online_parent_context`, `build_worker_data_reference` | Establish exact data and saved partition context on the worker. | Retained dataset readiness does not establish a new parent's context. |
+| Dataset readiness | `synchronize_dataset`, `prepare_online_parent_context`, `build_worker_data_reference` | Establish exact data and saved partition context on the worker. | Validate dataset metadata before and after every synchronization, including reuse; drift denies readiness and stops the running parent explicitly. |
 | Model readiness | `synchronize_model`, `validate_synchronized_model_artifacts` | Make the unit's fixed reconstruction artifacts locally available. | Artifact readiness is separate from model semantic reconstruction. |
 | Package production | `package_completed_bundle`, `authenticate_result_package` | Produce one reusable result package with integrity and private-origin evidence. | Authentication metadata describes the same immutable package on every retry. |
 | Receipt and validation | `receive_result_package`, `verify_result_package`, `extract_result_package_safely`, `validate_attempt_bundle` | Establish a complete valid online candidate without blocking active communication. | Receipt and extraction remain transient stages rather than acceptance. |
