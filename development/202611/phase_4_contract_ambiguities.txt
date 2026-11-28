@@ -49,6 +49,10 @@ Recommendations:
 
 This requires a later, separately approved Phase 2 supporting edit to the storage layout and publication boundary.
 
+
+---
+
+
 ## 2. Initialization and configuration-clone carry-forward
 
 Current problem:
@@ -70,6 +74,10 @@ The roadmap wording should eventually become equivalent to:
 > Copy current dataset-configuration artifacts, but no execution-progress artifacts.
 
 Clearing the dataset instead would contradict the existing public lifecycle more substantially.
+
+
+---
+
 
 ## 3. Public dataset records
 
@@ -109,6 +117,10 @@ class DatasetConfiguration:
 
 `PartitionReference`, `DatasetSchema`, and `DatasetConfiguration` should be available through `cocoonet.types`, while the package root can remain limited to `EvaluationTask` and `get_version`.
 
+
+---
+
+
 ## 4. Exact `add_dataset()` signature
 
 A single source root is needed because:
@@ -144,6 +156,10 @@ Required contract decisions:
 
 The mutual-exclusion behavior belongs in the method docstring and tests rather than a prose algorithm in `contracts.md`.
 
+
+---
+
+
 ## 5. Inspection and removal; no bulk dataset registry
 
 The implemented task owns one singular `_data_partition`, not a dataset registry. Therefore the provisional Phase 4 bulk names do not match the implemented architecture.
@@ -165,6 +181,10 @@ Recommendations:
 - All mutations use the existing active-execution guard.
 
 The “bulk forms” row in [contracts.md](E:/swectral_new/cocoonet/contracts.md:217) should eventually be revised accordingly.
+
+
+---
+
 
 ## 6. Exact `root_data_reference.xlsx` schema
 
@@ -225,6 +245,10 @@ Important properties:
 - The root workbook may retain the canonical external `source_root`; the later worker workbook substitutes a worker-local root.
 - `sha256` provides evidence that an existing partition still describes the same normalized source content.
 
+
+---
+
+
 ## 7. Exact `partition_schedules.xlsx` schema
 
 The current single membership-row layout cannot represent a completely empty fold: no row would exist from which to recover the fold.
@@ -275,6 +299,10 @@ This preserves:
 
 Recommended admission policy: the low-level record and codec should preserve empty populations, but normal `add_dataset()` splitter realization should reject a fold with empty training or testing populations. Loading an externally supplied artifact may preserve them only if the project deliberately wants downstream failure reporting for such schedules. That policy needs explicit approval.
 
+
+---
+
+
 ## 8. Raw source representation rules
 
 The roadmap deliberately leaves mixed rows and tensor encoding unresolved: [roadmap.md](E:/swectral_new/cocoonet/roadmap.md:118).
@@ -291,6 +319,10 @@ Recommended initial contract:
 - Start with CSV and Parquet input tables; reserve XLSX for Cocoonet-managed workbooks unless broader input support is explicitly required.
 
 These are public behavioral rules and should live in the public method/record docstrings and tests, not as algorithmic prose in `contracts.md`.
+
+
+---
+
 
 ## 9. Tensor-shape contract
 
@@ -313,6 +345,10 @@ sample_id | tensor_shape
 
 `parse_tensor_shape()` would own parsing and validation; the workbook only contracts the representation.
 
+
+---
+
+
 ## 10. Partition input and reuse validation
 
 An existing partition cannot be accepted based only on matching `dataset_id`, because identities may be copied or stale.
@@ -329,6 +365,10 @@ Recommended validation contract:
 - A supplied splitter is called only during new realization; the resulting memberships, not the splitter or seed, are authoritative.
 
 The detailed splitter invocation belongs in audited source code, not `contracts.md`.
+
+
+---
+
 
 ## 11. Transfer-preparation layout and reuse state
 
@@ -371,6 +411,10 @@ Reuse should require agreement on:
 - prepared artifact size and digest.
 
 Archive creation and its extension can remain deferred until the online synchronization phase; Phase 4 only needs reusable prepared tabular artifacts and their manifest.
+
+
+---
+
 
 ## 12. Deferred-table cleanup and scope boundary
 

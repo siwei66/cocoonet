@@ -247,6 +247,110 @@ def _discard_incomplete_clone(
             entry.unlink()
 
 
+def _clone_configuration_work_directory(
+    source_work_dir: Path,
+    target_work_dir: PathInput,
+    /,
+    *,
+    dataset_sources: tuple[Path, ...],
+) -> RootStorageLayout:
+    """Copy owned prospective-configuration persistence into fresh storage."""
+    source_layout, _ = open_work_directory(
+        source_work_dir,
+        dataset_sources=dataset_sources,
+    )
+    canonical_target, _ = validate_work_dir_ownership(
+        target_work_dir,
+        dataset_sources,
+    )
+    canonical_target = validate_managed_work_dir(canonical_target)
+
+    if (
+        _paths_equal(source_layout.work_dir, canonical_target)
+        or _is_path_within(canonical_target, source_layout.work_dir)
+        or _is_path_within(source_layout.work_dir, canonical_target)
+    ):
+        raise ValueError("Clone source and destination must be separate non-nested working directories.")
+
+    configuration_files = (
+        source_layout.root_data_reference_xlsx,
+        source_layout.partition_schedules_xlsx,
+    )
+    try:
+        target_preexisted = canonical_target.exists()
+        if target_preexisted and (
+            canonical_target.is_symlink() or canonical_target.is_junction() or not canonical_target.is_dir()
+        ):
+            raise ValueError(
+                "Clone destination must be a missing or empty real directory; " f"got {str(canonical_target)!r}."
+            )
+        if target_preexisted and any(canonical_target.iterdir()):
+            raise ValueError("Clone destination must be empty; " f"got nonempty directory {str(canonical_target)!r}.")
+
+        # Configuration cloning must never preserve links into another owner.
+        for directory, directory_names, file_names in source_layout.models_for_transfer.walk():
+            for entry_name in (*directory_names, *file_names):
+                entry = directory / entry_name
+                if entry.is_symlink() or entry.is_junction():
+                    raise ValueError(
+                        "Configuration clone source must not contain symlinks or junctions; " f"got {str(entry)!r}."
+                    )
+        for configuration_file in configuration_files:
+            if configuration_file.is_symlink() or configuration_file.is_junction():
+                raise ValueError(
+                    "Configuration clone source must not contain symlinks or junctions; "
+                    f"got {str(configuration_file)!r}."
+                )
+            if configuration_file.exists() and not configuration_file.is_file():
+                raise ValueError(
+                    "Configuration clone source artifact must be a regular file; " f"got {str(configuration_file)!r}."
+                )
+    except ValueError:
+        raise
+    except OSError as error:
+        raise StorageError("Failed to inspect configuration-clone boundaries.") from error
+
+    target_layout = prepare_work_directory(
+        canonical_target,
+        dataset_sources=dataset_sources,
+    )
+    target_configuration_files = (
+        target_layout.root_data_reference_xlsx,
+        target_layout.partition_schedules_xlsx,
+    )
+
+    try:
+        shutil.copytree(
+            source_layout.models_for_transfer,
+            target_layout.models_for_transfer,
+            symlinks=True,
+            copy_function=shutil.copy2,
+            dirs_exist_ok=True,
+        )
+        for source, target in zip(configuration_files, target_configuration_files, strict=True):
+            if not source.exists():
+                continue
+            shutil.copy2(source, staged_file_path(target))
+            publish_staged_file(target)
+    except (OSError, StorageError) as error:
+        try:
+            _discard_incomplete_clone(
+                canonical_target,
+                retain_directory=target_preexisted,
+            )
+        except OSError as cleanup_error:
+            raise StorageError(
+                "Failed to copy configuration artifacts and remove the incomplete "
+                f"destination {str(canonical_target)!r}."
+            ) from cleanup_error
+        raise StorageError(
+            "Failed to clone configuration artifacts from "
+            f"{str(source_layout.work_dir)!r} to {str(canonical_target)!r}."
+        ) from error
+
+    return target_layout
+
+
 def _clone_work_directory(  # noqa: C901
     source_work_dir: Path,
     target_work_dir: PathInput,

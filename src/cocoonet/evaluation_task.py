@@ -27,6 +27,7 @@ from cocoonet._contracts.identity import ModelId, ParentId, ScalarLabel
 from cocoonet._contracts.state import ExecutionStatus
 from cocoonet._storage.paths import PathInput, resolve_physical_path
 from cocoonet._storage.work_directory import (
+    _clone_configuration_work_directory,
     _clone_work_directory,
     prepare_work_directory,
 )
@@ -675,26 +676,41 @@ class EvaluationTask:
             If the destination is unsafe, conflicts with a retained dataset
             source, is an existing non-directory, or is nonempty.
         StorageError
-            If destination preparation fails.
+            If destination preparation or configuration-artifact copying fails.
 
         Notes
         -----
         Parent identity, consolidation state, execution status, persisted
         progress, and transient worker availability are not cloned. Registry
-        containers are independent, while immutable records and opaque model
-        inputs remain shared references.
+        containers are independent; all owned prospective-configuration
+        persistence is copied into the destination, copied managed paths are
+        rebound, and external opaque model inputs remain shared references.
 
-        File-backed model inputs retain their original paths, including paths
-        inside the source work directory, because this operation copies no
-        managed files.
+        File-backed model inputs inside the source work directory are copied
+        into the destination and rebound to corresponding cloned paths.
+        External model-file paths remain unchanged.
 
         Node usage scope: Root - Reuses prospective configuration in fresh
         independently owned root storage.
         """
-        layout = prepare_work_directory(
+        layout = _clone_configuration_work_directory(
+            self._work_dir,
             new_work_dir,
             dataset_sources=self._dataset_sources,
         )
+
+        # Rebind copied managed model inputs while retaining external references.
+        cloned_models: list[_RegisteredModel] = []
+        for registered in self._models:
+            model_input = registered.model_input
+            if isinstance(model_input, Path) and model_input.is_relative_to(self._work_dir):
+                model_input = layout.work_dir / model_input.relative_to(self._work_dir)
+            cloned_models.append(
+                _RegisteredModel(
+                    reference=registered.reference,
+                    model_input=model_input,
+                )
+            )
 
         cloned = object.__new__(EvaluationTask)
         cloned._work_dir = layout.work_dir
@@ -704,7 +720,7 @@ class EvaluationTask:
         cloned._data_partition = self._data_partition
         cloned._evaluation_config = self._evaluation_config
         cloned._dataset_sources = self._dataset_sources
-        cloned._models = list(self._models)
+        cloned._models = cloned_models
         cloned._workers = list(self._workers)
         cloned._next_model_number = self._next_model_number
         return cloned

@@ -429,6 +429,18 @@ def test_clone_configuration_reuses_configuration_in_fresh_storage(
 
     managed_model = task.work_dir / "models_for_transfer" / "model.pkl"
     managed_model.write_bytes(b"model")
+    (task.work_dir / "execution_state.csv").write_text(
+        "execution progress",
+        encoding="utf-8",
+    )
+    (task.work_dir / "attempt_results" / "result.txt").write_text(
+        "result",
+        encoding="utf-8",
+    )
+    (task.work_dir / "logs" / "root_running.log").write_text(
+        "log",
+        encoding="utf-8",
+    )
     partition = PartitionReference(
         partition_id=PartitionId("partition-a"),
         dataset_id=DatasetId("dataset-a"),
@@ -480,9 +492,14 @@ def test_clone_configuration_reuses_configuration_in_fresh_storage(
     assert cloned._workers == [worker]
     assert cloned._workers is not task._workers
     assert cloned._next_model_number == 2
-    assert cloned._models[0].model_input == managed_model
+    cloned_model_input = cloned._models[0].model_input
+    assert isinstance(cloned_model_input, Path)
+    assert cloned_model_input == cloned.work_dir / "models_for_transfer" / "model.pkl"
+    assert cloned_model_input.read_bytes() == b"model"
     assert cloned.list_available_workers(tabular_return=False) is None
-    assert not (cloned.work_dir / "models_for_transfer" / "model.pkl").exists()
+    assert not (cloned.work_dir / "execution_state.csv").exists()
+    assert not (cloned.work_dir / "attempt_results" / "result.txt").exists()
+    assert not (cloned.work_dir / "logs" / "root_running.log").exists()
     assert {entry.name for entry in cloned.work_dir.iterdir()} == {
         "cocoonet_metadata.csv",
         "models_for_transfer",

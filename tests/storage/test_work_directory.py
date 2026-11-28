@@ -10,8 +10,9 @@ from cocoonet._storage.metadata import (
     NodeRole,
     decode_cocoonet_metadata_csv,
 )
-from cocoonet._storage.publication import staged_file_path
+from cocoonet._storage.publication import StorageError, staged_file_path
 from cocoonet._storage.work_directory import (
+    _clone_configuration_work_directory,
     _clone_work_directory,
     open_work_directory,
     prepare_work_directory,
@@ -372,6 +373,60 @@ def test_open_work_directory_validates_dataset_ownership_without_mutation(
 
     assert prepared.metadata_csv.read_bytes() == metadata_bytes
     assert not conflicting_source.exists()
+
+
+def test_clone_configuration_work_directory_copies_only_configuration_artifacts(
+    tmp_path: Path,
+) -> None:
+    """Copy managed configuration persistence without execution progress."""
+    source = prepare_work_directory(tmp_path / "source")
+    managed_model = source.models_for_transfer / "model.pkl"
+    managed_model.write_bytes(b"model")
+    source.execution_state_csv.write_text("progress", encoding="utf-8")
+    (source.attempt_results / "result.txt").write_text("result", encoding="utf-8")
+    source.root_running_log.write_text("log", encoding="utf-8")
+
+    cloned = _clone_configuration_work_directory(
+        source.work_dir,
+        tmp_path / "clone",
+        dataset_sources=(),
+    )
+
+    assert (cloned.models_for_transfer / "model.pkl").read_bytes() == b"model"
+    assert cloned.metadata_csv.is_file()
+    assert not cloned.execution_state_csv.exists()
+    assert not (cloned.attempt_results / "result.txt").exists()
+    assert not cloned.root_running_log.exists()
+
+
+def test_clone_configuration_work_directory_cleans_incomplete_destination_after_copy_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Remove fresh destination entries after configuration copying fails."""
+    source = prepare_work_directory(tmp_path / "source")
+    managed_model = source.models_for_transfer / "model.pkl"
+    managed_model.write_bytes(b"model")
+    destination = tmp_path / "clone"
+
+    def fail_copytree(*args: Any, **kwargs: Any) -> None:
+        """Simulate configuration-artifact copying failure."""
+        raise OSError("copy failed")
+
+    monkeypatch.setattr(
+        "cocoonet._storage.work_directory.shutil.copytree",
+        fail_copytree,
+    )
+
+    with pytest.raises(StorageError, match="Failed to clone configuration artifacts"):
+        _clone_configuration_work_directory(
+            source.work_dir,
+            destination,
+            dataset_sources=(),
+        )
+
+    assert managed_model.read_bytes() == b"model"
+    assert not destination.exists()
 
 
 def test_clone_work_directory_rejects_nonempty_destination(
