@@ -10,6 +10,7 @@ import pytest
 import cocoonet._contracts.result as result_contracts
 from cocoonet._contracts.data import (
     FoldRecord,
+    PartitionConfiguration,
     PartitionReference,
     PartitionSchedule,
     SampleRecord,
@@ -496,25 +497,30 @@ def _sample(number: int) -> SampleRecord:
         train_mask=1,
         test_mask=1,
         target=float(number),
-        sources=(f"samples/{number}.csv",),
+        sources=f"samples/{number}.csv",
     )
 
 
-def _schedule(*, task_kind: TaskKind = TaskKind.REGRESSION) -> PartitionSchedule:
+def _samples(*, task_kind: TaskKind = TaskKind.REGRESSION) -> tuple[SampleRecord, ...]:
+    """Build the standardized dataset for attempt-result validation."""
+    return tuple(
+        (
+            replace(_sample(number), target=("negative" if number % 2 else "positive"))
+            if task_kind is TaskKind.CLASSIFICATION
+            else _sample(number)
+        )
+        for number in range(1, 5)
+    )
+
+
+def _schedule() -> PartitionSchedule:
     """Build a two-fold schedule with distinct training and testing groups."""
     return PartitionSchedule(
         reference=PartitionReference(
             partition_id=PartitionId("partition-a"),
             dataset_id=DatasetId("dataset-a"),
         ),
-        samples=tuple(
-            (
-                replace(_sample(number), target=("negative" if number % 2 else "positive"))
-                if task_kind is TaskKind.CLASSIFICATION
-                else _sample(number)
-            )
-            for number in range(1, 5)
-        ),
+        configuration=PartitionConfiguration(method="k-fold", n_splits=2),
         folds=(
             FoldRecord(
                 fold_id=FoldId("fold-a"),
@@ -725,7 +731,7 @@ def test_validate_attempt_result_accepts_completed_regression() -> None:
     """Accept a complete regression result aligned with its parent and folds."""
     result = _complete_result()
 
-    validate_attempt_result(result, parent=_parent(), schedule=_schedule())
+    validate_attempt_result(result, parent=_parent(), schedule=_schedule(), samples=_samples())
 
     assert derive_evaluation_outcome(result) is EvaluationOutcome.COMPLETED
 
@@ -737,7 +743,8 @@ def test_validate_attempt_result_accepts_completed_classification() -> None:
     validate_attempt_result(
         result,
         parent=_parent(task_kind=TaskKind.CLASSIFICATION),
-        schedule=_schedule(task_kind=TaskKind.CLASSIFICATION),
+        schedule=_schedule(),
+        samples=_samples(task_kind=TaskKind.CLASSIFICATION),
     )
 
     assert derive_evaluation_outcome(result) is EvaluationOutcome.COMPLETED
@@ -750,7 +757,7 @@ def test_validate_attempt_result_preserves_formula_defined_nan() -> None:
         performance=_report(value=float("nan")),
     )
 
-    validate_attempt_result(result, parent=_parent(), schedule=_schedule())
+    validate_attempt_result(result, parent=_parent(), schedule=_schedule(), samples=_samples())
 
     assert result.performance is not None
     assert result.performance.payload is not None
@@ -779,7 +786,7 @@ def test_validate_attempt_result_accepts_reconstruction_failure() -> None:
         failures=(failure,),
     )
 
-    validate_attempt_result(result, parent=_parent(), schedule=_schedule())
+    validate_attempt_result(result, parent=_parent(), schedule=_schedule(), samples=_samples())
 
     assert result.failures == (failure,)
 
@@ -788,7 +795,7 @@ def test_validate_attempt_result_preserves_later_successful_fold() -> None:
     """Accept later successful fold results after an earlier fold failure."""
     result = _validation_failed_result()
 
-    validate_attempt_result(result, parent=_parent(), schedule=_schedule())
+    validate_attempt_result(result, parent=_parent(), schedule=_schedule(), samples=_samples())
 
     assert result.predictions[1] == _regression_predictions()[1]
 
@@ -801,6 +808,7 @@ def test_validate_attempt_result_accepts_blocked_retained_reports() -> None:
         result,
         parent=_parent(influence_requested=True),
         schedule=_schedule(),
+        samples=_samples(),
     )
 
     assert result.influence is not None
@@ -827,7 +835,7 @@ def test_validate_attempt_result_accepts_ordinary_report_failure() -> None:
         failures=(failure,),
     )
 
-    validate_attempt_result(result, parent=_parent(), schedule=_schedule())
+    validate_attempt_result(result, parent=_parent(), schedule=_schedule(), samples=_samples())
 
     assert derive_evaluation_outcome(result) is EvaluationOutcome.COMPLETED_WITH_ERRORS
 
@@ -856,6 +864,7 @@ def test_validate_attempt_result_accepts_sample_influence_failure() -> None:
         result,
         parent=_parent(influence_requested=True),
         schedule=_schedule(),
+        samples=_samples(),
     )
 
     assert derive_evaluation_outcome(result) is EvaluationOutcome.COMPLETED_WITH_ERRORS
@@ -873,7 +882,7 @@ def test_validate_attempt_result_rejects_mismatched_schedule() -> None:
     )
 
     with pytest.raises(ValueError) as error:
-        validate_attempt_result(result, parent=_parent(), schedule=schedule)
+        validate_attempt_result(result, parent=_parent(), schedule=schedule, samples=_samples())
 
     expected_details = (
         "Invalid attempt result:\n"
@@ -894,7 +903,7 @@ def test_validate_attempt_result_rejects_wrong_prediction_type() -> None:
     result = _complete_result(predictions=_classification_predictions())
 
     with pytest.raises(ValueError) as error:
-        validate_attempt_result(result, parent=_parent(), schedule=_schedule())
+        validate_attempt_result(result, parent=_parent(), schedule=_schedule(), samples=_samples())
 
     expected_details = (
         "Invalid attempt result:\n"
@@ -922,7 +931,7 @@ def test_validate_attempt_result_rejects_unresolved_failure_reference() -> None:
     )
 
     with pytest.raises(ValueError) as error:
-        validate_attempt_result(result, parent=_parent(), schedule=_schedule())
+        validate_attempt_result(result, parent=_parent(), schedule=_schedule(), samples=_samples())
 
     expected_details = (
         "Invalid attempt result:\n"
@@ -954,7 +963,7 @@ def test_validate_attempt_result_rejects_operational_failure() -> None:
     result = replace(_complete_result(), failures=(failure,))
 
     with pytest.raises(ValueError) as error:
-        validate_attempt_result(result, parent=_parent(), schedule=_schedule())
+        validate_attempt_result(result, parent=_parent(), schedule=_schedule(), samples=_samples())
 
     expected_details = (
         "Invalid attempt result:\n"
@@ -976,7 +985,7 @@ def test_validate_attempt_result_rejects_cross_attempt_failure() -> None:
     result = replace(_validation_failed_result(), failures=(failure,))
 
     with pytest.raises(ValueError) as error:
-        validate_attempt_result(result, parent=_parent(), schedule=_schedule())
+        validate_attempt_result(result, parent=_parent(), schedule=_schedule(), samples=_samples())
 
     expected_details = (
         "Invalid attempt result:\n"
@@ -1002,7 +1011,7 @@ def test_validate_attempt_result_rejects_misaligned_fold_reference() -> None:
     result = replace(_validation_failed_result(), failures=(failure,))
 
     with pytest.raises(ValueError) as error:
-        validate_attempt_result(result, parent=_parent(), schedule=_schedule())
+        validate_attempt_result(result, parent=_parent(), schedule=_schedule(), samples=_samples())
 
     expected_details = (
         "Invalid attempt result:\n"
@@ -1060,7 +1069,8 @@ def test_validate_attempt_result_rejects_misaligned_class_reference() -> None:
         validate_attempt_result(
             result,
             parent=_parent(task_kind=TaskKind.CLASSIFICATION),
-            schedule=_schedule(task_kind=TaskKind.CLASSIFICATION),
+            schedule=_schedule(),
+            samples=_samples(task_kind=TaskKind.CLASSIFICATION),
         )
 
     expected_details = (
@@ -1102,6 +1112,7 @@ def test_validate_attempt_result_rejects_nontraining_influence_sample() -> None:
             result,
             parent=_parent(influence_requested=True),
             schedule=_schedule(),
+            samples=_samples(),
         )
 
     expected_details = (
@@ -1138,7 +1149,7 @@ def test_validate_attempt_result_rejects_complete_failure_owner() -> None:
     )
 
     with pytest.raises(ValueError) as error:
-        validate_attempt_result(result, parent=_parent(), schedule=_schedule())
+        validate_attempt_result(result, parent=_parent(), schedule=_schedule(), samples=_samples())
 
     expected_details = (
         "Invalid attempt result:\n"
@@ -1184,7 +1195,7 @@ def test_validate_attempt_result_rejects_unreferenced_failure() -> None:
     )
 
     with pytest.raises(ValueError) as error:
-        validate_attempt_result(result, parent=_parent(), schedule=_schedule())
+        validate_attempt_result(result, parent=_parent(), schedule=_schedule(), samples=_samples())
 
     expected_details = (
         "Invalid attempt result:\n"
@@ -1242,7 +1253,7 @@ def _reconstruction_failed_result() -> _ExampleAttemptResult:
 )
 def test_derive_outcome_from_validated_facts(result: _ExampleAttemptResult, expected: EvaluationOutcome) -> None:
     """Derive each outcome, preserving primary-failure precedence over blocked reports."""
-    validate_attempt_result(result, parent=_parent(), schedule=_schedule())
+    validate_attempt_result(result, parent=_parent(), schedule=_schedule(), samples=_samples())
     before = replace(result)
     assert derive_evaluation_outcome(result) is expected
     assert derive_evaluation_outcome(result) is expected
@@ -1253,7 +1264,7 @@ def test_derive_outcome_from_validated_facts(result: _ExampleAttemptResult, expe
 def test_payload_edge_values_do_not_imply_failure(value: float | None) -> None:
     """Leave formula-defined and non-applicable payload values to the owning schema."""
     result = replace(_complete_result(), performance=_report(value=value))
-    validate_attempt_result(result, parent=_parent(), schedule=_schedule())
+    validate_attempt_result(result, parent=_parent(), schedule=_schedule(), samples=_samples())
     assert derive_evaluation_outcome(result) is EvaluationOutcome.COMPLETED
     assert result.performance is not None and result.performance.payload is not None
     assert result.performance.payload.value is value
@@ -1263,8 +1274,8 @@ def test_outcome_derivation_does_not_revalidate_or_cache(monkeypatch: pytest.Mon
     """Summarize validated records without invoking the consuming boundary again."""
     completed = _complete_result()
     failed = _validation_failed_result()
-    validate_attempt_result(completed, parent=_parent(), schedule=_schedule())
-    validate_attempt_result(failed, parent=_parent(), schedule=_schedule())
+    validate_attempt_result(completed, parent=_parent(), schedule=_schedule(), samples=_samples())
+    validate_attempt_result(failed, parent=_parent(), schedule=_schedule(), samples=_samples())
 
     def unexpected_validation(*args: object, **kwargs: object) -> None:
         """Fail if derivation invokes recursive result validation."""
@@ -1302,12 +1313,14 @@ def test_outcome_derivation_does_not_revalidate_or_cache(monkeypatch: pytest.Mon
 )
 def test_attempt_preserves_task_compatible_target_scalars(task_kind: TaskKind, target: object) -> None:
     """Validate task context without converting standardized target values."""
-    schedule = _schedule(task_kind=task_kind)
+    samples = _samples(task_kind=task_kind)
     # Widen only test construction so runtime validators receive the invalid candidate.
-    first = cast(Callable[..., SampleRecord], replace)(schedule.samples[0], **{"target": target})
-    schedule = replace(schedule, samples=(first, *schedule.samples[1:]))
-    validate_attempt_result(_reconstruction_failed_result(), parent=_parent(task_kind=task_kind), schedule=schedule)
-    assert schedule.samples[0].target is target
+    first = cast(Callable[..., SampleRecord], replace)(samples[0], **{"target": target})
+    samples = (first, *samples[1:])
+    validate_attempt_result(
+        _reconstruction_failed_result(), parent=_parent(task_kind=task_kind), schedule=_schedule(), samples=samples
+    )
+    assert samples[0].target is target
 
 
 @pytest.mark.parametrize("reconstruction_failed", [False, True])
@@ -1329,9 +1342,9 @@ def test_attempt_validates_masked_targets_before_stage_shortcut(
     error_type: type[Exception],
 ) -> None:
     """Check every dataset target, including samples excluded from all folds."""
-    schedule = _schedule(task_kind=task_kind)
+    samples = _samples(task_kind=task_kind)
     masked = cast(Callable[..., SampleRecord], replace)(_sample(5), train_mask=0, test_mask=0, **{"target": target})
-    schedule = replace(schedule, samples=(*schedule.samples, masked))
+    samples = (*samples, masked)
     result = (
         _reconstruction_failed_result()
         if reconstruction_failed
@@ -1340,7 +1353,7 @@ def test_attempt_validates_masked_targets_before_stage_shortcut(
         )
     )
     with pytest.raises(error_type) as error:
-        validate_attempt_result(result, parent=_parent(task_kind=task_kind), schedule=schedule)
+        validate_attempt_result(result, parent=_parent(task_kind=task_kind), schedule=_schedule(), samples=samples)
     assert "target" in str(error.value)
     assert "samples[4]" in str(error.value)
 
@@ -1354,6 +1367,7 @@ def test_result_validates_direct_routing_fields(field: str, invalid: object, err
             cast(Callable[..., _ExampleAttemptResult], replace)(_complete_result(), **{field: invalid}),
             parent=_parent(),
             schedule=_schedule(),
+            samples=_samples(),
         )
     assert field in str(error.value)
 
@@ -1366,6 +1380,7 @@ def test_result_resolves_parent_and_model(field: str, identity: str) -> None:
             cast(Callable[..., _ExampleAttemptResult], replace)(_complete_result(), **{field: identity}),
             parent=_parent(),
             schedule=_schedule(),
+            samples=_samples(),
         )
     assert field in str(error.value) and identity in str(error.value)
 
@@ -1375,7 +1390,7 @@ def test_result_rejects_wrong_dataset_binding() -> None:
     schedule = _schedule()
     schedule = replace(schedule, reference=replace(schedule.reference, dataset_id=DatasetId("other-dataset")))
     with pytest.raises(ValueError) as error:
-        validate_attempt_result(_complete_result(), parent=_parent(), schedule=schedule)
+        validate_attempt_result(_complete_result(), parent=_parent(), schedule=schedule, samples=_samples())
     assert "schedule.reference.dataset_id" in str(error.value)
     assert "dataset-a" in str(error.value) and "other-dataset" in str(error.value)
 
@@ -1385,11 +1400,17 @@ def test_result_boundaries_reject_wrong_outer_records() -> None:
     with pytest.raises(TypeError, match="ReportOutcome"):
         validate_report_outcome(cast(ReportOutcome[object], None))
     with pytest.raises(TypeError, match="AttemptResult"):
-        validate_attempt_result(cast(_ExampleAttemptResult, None), parent=_parent(), schedule=_schedule())
+        validate_attempt_result(
+            cast(_ExampleAttemptResult, None), parent=_parent(), schedule=_schedule(), samples=_samples()
+        )
     with pytest.raises(TypeError, match="ParentEvaluation"):
-        validate_attempt_result(_complete_result(), parent=cast(ParentEvaluation, None), schedule=_schedule())
+        validate_attempt_result(
+            _complete_result(), parent=cast(ParentEvaluation, None), schedule=_schedule(), samples=_samples()
+        )
     with pytest.raises(TypeError, match="PartitionSchedule"):
-        validate_attempt_result(_complete_result(), parent=_parent(), schedule=cast(PartitionSchedule, None))
+        validate_attempt_result(
+            _complete_result(), parent=_parent(), schedule=cast(PartitionSchedule, None), samples=_samples()
+        )
 
 
 @pytest.mark.parametrize("field,invalid", [("predictions", []), ("failures", []), ("failures", (None,))])
@@ -1400,6 +1421,7 @@ def test_result_rejects_malformed_collections(field: str, invalid: object) -> No
             cast(Callable[..., _ExampleAttemptResult], replace)(_complete_result(), **{field: invalid}),
             parent=_parent(),
             schedule=_schedule(),
+            samples=_samples(),
         )
 
 
@@ -1419,6 +1441,7 @@ def test_result_requires_valid_report_in_each_slot(field: str, report: object, e
             cast(Callable[..., _ExampleAttemptResult], replace)(_complete_result(), **{field: report}),
             parent=_parent(),
             schedule=_schedule(),
+            samples=_samples(),
         )
     assert f"field: {field}" in str(error.value)
 
@@ -1433,6 +1456,7 @@ def test_mandatory_report_cannot_be_unrequested(field: str) -> None:
             ),
             parent=_parent(),
             schedule=_schedule(),
+            samples=_samples(),
         )
     assert f"field: {field}.status" in str(error.value) and "not_requested" in str(error.value)
 
@@ -1445,6 +1469,7 @@ def test_influence_status_matches_parent_request(requested: bool) -> None:
             _complete_result(influence_requested=not requested),
             parent=_parent(influence_requested=requested),
             schedule=_schedule(),
+            samples=_samples(),
         )
     assert "influence.status" in str(error.value)
 
@@ -1457,6 +1482,7 @@ def test_reconstruction_failure_has_no_report_records(field: str) -> None:
             cast(Callable[..., _ExampleAttemptResult], replace)(_reconstruction_failed_result(), **{field: _report()}),
             parent=_parent(),
             schedule=_schedule(),
+            samples=_samples(),
         )
     assert f"field: {field}" in str(error.value) and "None after reconstruction failure" in str(error.value)
 
@@ -1466,11 +1492,17 @@ def test_reconstruction_failure_cannot_include_later_stage_work() -> None:
     failed = _reconstruction_failed_result()
     with pytest.raises(ValueError, match="empty tuple after reconstruction failure"):
         validate_attempt_result(
-            replace(failed, predictions=_regression_predictions()), parent=_parent(), schedule=_schedule()
+            replace(failed, predictions=_regression_predictions()),
+            parent=_parent(),
+            schedule=_schedule(),
+            samples=_samples(),
         )
     with pytest.raises(ValueError, match="only reconstruction-stage"):
         validate_attempt_result(
-            replace(failed, failures=(*failed.failures, _failure("later-fold"))), parent=_parent(), schedule=_schedule()
+            replace(failed, failures=(*failed.failures, _failure("later-fold"))),
+            parent=_parent(),
+            schedule=_schedule(),
+            samples=_samples(),
         )
 
 
@@ -1478,7 +1510,10 @@ def test_failure_only_result_requires_reconstruction_provenance() -> None:
     """Reject an empty candidate envelope lacking the only allowed failure-only cause."""
     with pytest.raises(ValueError, match="report outcome after successful reconstruction"):
         validate_attempt_result(
-            replace(_reconstruction_failed_result(), failures=()), parent=_parent(), schedule=_schedule()
+            replace(_reconstruction_failed_result(), failures=()),
+            parent=_parent(),
+            schedule=_schedule(),
+            samples=_samples(),
         )
 
 
@@ -1487,7 +1522,10 @@ def test_result_requires_every_fold_in_saved_order(predictions: tuple[Regression
     """Reject missing or reordered folds without discarding later successful results."""
     with pytest.raises(ValueError) as error:
         validate_attempt_result(
-            replace(_complete_result(), predictions=predictions), parent=_parent(), schedule=_schedule()
+            replace(_complete_result(), predictions=predictions),
+            parent=_parent(),
+            schedule=_schedule(),
+            samples=_samples(),
         )
     assert ("batches in schedule order" if len(predictions) != 2 else "fold_id") in str(error.value)
 
@@ -1498,7 +1536,8 @@ def test_classification_parent_rejects_regression_batches() -> None:
         validate_attempt_result(
             _complete_result(),
             parent=_parent(task_kind=TaskKind.CLASSIFICATION),
-            schedule=_schedule(task_kind=TaskKind.CLASSIFICATION),
+            schedule=_schedule(),
+            samples=_samples(task_kind=TaskKind.CLASSIFICATION),
         )
 
 
@@ -1525,6 +1564,7 @@ def test_primary_failure_requires_consistent_dependent_reports(field: str, repor
             ),
             parent=_parent(influence_requested=True),
             schedule=_schedule(),
+            samples=_samples(),
         )
     assert f"field: {field}." in str(error.value)
 
@@ -1545,7 +1585,7 @@ def test_successful_primary_validation_requires_complete_validation_report() -> 
         validation=_report(status=ReportStatus.FAILED, failure_ids=(failure.failure_id,)),
     )
     with pytest.raises(ValueError, match="complete after successful primary validation"):
-        validate_attempt_result(result, parent=_parent(), schedule=_schedule())
+        validate_attempt_result(result, parent=_parent(), schedule=_schedule(), samples=_samples())
 
 
 @pytest.mark.parametrize(
@@ -1565,7 +1605,10 @@ def test_result_rejects_invalid_failure_coordinates(failure: FailureRecord, fiel
     """Resolve scientific provenance within the fixed parent, fold, and dataset."""
     with pytest.raises(ValueError) as error:
         validate_attempt_result(
-            replace(_validation_failed_result(), failures=(failure,)), parent=_parent(), schedule=_schedule()
+            replace(_validation_failed_result(), failures=(failure,)),
+            parent=_parent(),
+            schedule=_schedule(),
+            samples=_samples(),
         )
     assert f"failures[0].context.{field}" in str(error.value)
 
@@ -1580,7 +1623,8 @@ def test_classification_failure_requires_known_class() -> None:
         validate_attempt_result(
             result,
             parent=_parent(task_kind=TaskKind.CLASSIFICATION),
-            schedule=_schedule(task_kind=TaskKind.CLASSIFICATION),
+            schedule=_schedule(),
+            samples=_samples(task_kind=TaskKind.CLASSIFICATION),
         )
 
 
@@ -1588,7 +1632,7 @@ def test_prediction_failure_reference_requires_matching_sample() -> None:
     """Reject provenance for a different held-out sample in the same fold."""
     result = replace(_validation_failed_result(), failures=(_failure("prediction-failure", sample_id="sample-4"),))
     with pytest.raises(ValueError) as error:
-        validate_attempt_result(result, parent=_parent(), schedule=_schedule())
+        validate_attempt_result(result, parent=_parent(), schedule=_schedule(), samples=_samples())
     assert "sample 'sample-3'" in str(error.value) and "sample 'sample-4'" in str(error.value)
 
 
@@ -1603,7 +1647,7 @@ def test_prediction_unavailability_cannot_reference_report_failure() -> None:
         performance=_report(status=ReportStatus.FAILED, failure_ids=(failure.failure_id,)),
     )
     with pytest.raises(ValueError, match="expected: a fit_prediction failure"):
-        validate_attempt_result(result, parent=_parent(), schedule=_schedule())
+        validate_attempt_result(result, parent=_parent(), schedule=_schedule(), samples=_samples())
 
 
 def test_result_preserves_origin_only_failures() -> None:
@@ -1611,7 +1655,7 @@ def test_result_preserves_origin_only_failures() -> None:
     origin = _failure("fit-origin", stage="fit", sample_id=None)
     dependent = _failure("prediction-failure", origin_failure_id=origin.failure_id)
     result = replace(_validation_failed_result(), failures=(dependent, origin))
-    validate_attempt_result(result, parent=_parent(), schedule=_schedule())
+    validate_attempt_result(result, parent=_parent(), schedule=_schedule(), samples=_samples())
     assert result.failures == (dependent, origin)
     assert derive_evaluation_outcome(result) is EvaluationOutcome.VALIDATION_FAILED
 
@@ -1633,7 +1677,10 @@ def test_classification_result_resolves_independent_unavailability(unavailable_l
         _validation_failed_result(), predictions=(first, _classification_predictions()[1]), failures=(failure,)
     )
     validate_attempt_result(
-        result, parent=_parent(task_kind=TaskKind.CLASSIFICATION), schedule=_schedule(task_kind=TaskKind.CLASSIFICATION)
+        result,
+        parent=_parent(task_kind=TaskKind.CLASSIFICATION),
+        schedule=_schedule(),
+        samples=_samples(task_kind=TaskKind.CLASSIFICATION),
     )
     assert result.predictions[1] == _classification_predictions()[1]
     assert derive_evaluation_outcome(result) is EvaluationOutcome.VALIDATION_FAILED
@@ -1651,7 +1698,7 @@ def test_blocked_ordinary_report_derives_completion_with_errors(scope: FailureSc
         residual=_report(status=ReportStatus.FAILED, failure_ids=(failure.failure_id,)),
         performance=_report(status=ReportStatus.BLOCKED, failure_ids=(failure.failure_id,)),
     )
-    validate_attempt_result(result, parent=_parent(), schedule=_schedule())
+    validate_attempt_result(result, parent=_parent(), schedule=_schedule(), samples=_samples())
     assert derive_evaluation_outcome(result) is EvaluationOutcome.COMPLETED_WITH_ERRORS
     assert result.validation == _report()
 
@@ -1668,7 +1715,7 @@ def test_primary_failure_with_empty_testing_population(stage: str) -> None:
         predictions=(empty_batch, _regression_predictions()[1]),
         failures=(_failure("prediction-failure", stage=stage, sample_id=None),),
     )
-    validate_attempt_result(result, parent=_parent(), schedule=schedule)
+    validate_attempt_result(result, parent=_parent(), schedule=schedule, samples=_samples())
     assert derive_evaluation_outcome(result) is EvaluationOutcome.VALIDATION_FAILED
 
 
@@ -1687,7 +1734,7 @@ def test_ordinary_failure_does_not_block_successful_requested_influence() -> Non
         failures=(failure,),
         performance=_report(status=ReportStatus.FAILED, failure_ids=(failure.failure_id,)),
     )
-    validate_attempt_result(result, parent=_parent(influence_requested=True), schedule=_schedule())
+    validate_attempt_result(result, parent=_parent(influence_requested=True), schedule=_schedule(), samples=_samples())
     assert result.influence == _report()
     assert derive_evaluation_outcome(result) is EvaluationOutcome.COMPLETED_WITH_ERRORS
 
@@ -1731,7 +1778,7 @@ def test_result_excludes_all_operational_failure_scopes(scope: FailureScope) -> 
     )
     with pytest.raises(ValueError) as error:
         validate_attempt_result(
-            replace(_complete_result(), failures=(failure,)), parent=_parent(), schedule=_schedule()
+            replace(_complete_result(), failures=(failure,)), parent=_parent(), schedule=_schedule(), samples=_samples()
         )
     assert "failures[0].scope" in str(error.value)
     assert "scientific" in str(error.value) and scope.value in str(error.value)

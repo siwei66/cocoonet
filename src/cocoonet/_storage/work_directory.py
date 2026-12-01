@@ -247,7 +247,7 @@ def _discard_incomplete_clone(
             entry.unlink()
 
 
-def _clone_configuration_work_directory(
+def _clone_configuration_work_directory(  # noqa: C901
     source_work_dir: Path,
     target_work_dir: PathInput,
     /,
@@ -287,14 +287,7 @@ def _clone_configuration_work_directory(
         if target_preexisted and any(canonical_target.iterdir()):
             raise ValueError("Clone destination must be empty; " f"got nonempty directory {str(canonical_target)!r}.")
 
-        # Configuration cloning must never preserve links into another owner.
-        for directory, directory_names, file_names in source_layout.models_for_transfer.walk():
-            for entry_name in (*directory_names, *file_names):
-                entry = directory / entry_name
-                if entry.is_symlink() or entry.is_junction():
-                    raise ValueError(
-                        "Configuration clone source must not contain symlinks or junctions; " f"got {str(entry)!r}."
-                    )
+        # Validate only the authoritative workbooks carried by the clone.
         for configuration_file in configuration_files:
             if configuration_file.is_symlink() or configuration_file.is_junction():
                 raise ValueError(
@@ -320,13 +313,6 @@ def _clone_configuration_work_directory(
     )
 
     try:
-        shutil.copytree(
-            source_layout.models_for_transfer,
-            target_layout.models_for_transfer,
-            symlinks=True,
-            copy_function=shutil.copy2,
-            dirs_exist_ok=True,
-        )
         for source, target in zip(configuration_files, target_configuration_files, strict=True):
             if not source.exists():
                 continue

@@ -437,7 +437,8 @@ def test_list_models_returns_string_table_in_registry_order(
             "model_input": "_InMemoryModel",
         },
     ]
-    assert all(dtype == pd.StringDtype() for dtype in result.dtypes)
+    expected_dtype = pd.Series(dtype="str").dtype
+    assert all(dtype == expected_dtype for dtype in result.dtypes)
     assert result.index.equals(pd.RangeIndex(2))
     assert task._models[0].model_input is first_input
 
@@ -543,7 +544,8 @@ def test_list_models_empty_result_retains_public_schema(
         "task_kind",
         "model_input",
     ]
-    assert all(dtype == pd.StringDtype() for dtype in result.dtypes)
+    expected_dtype = pd.Series(dtype="str").dtype
+    assert all(dtype == expected_dtype for dtype in result.dtypes)
     assert result.index.equals(pd.RangeIndex(0))
 
 
@@ -596,7 +598,7 @@ def test_list_models_rejects_boolean_limit(
         ("family", 1, TypeError, "family"),
         ("model_input", 1, TypeError, "model_input"),
         ("use_regex", 1, TypeError, "use_regex"),
-        ("suppress_return", 1, TypeError, "suppress_return"),
+        ("suppress_return", True, TypeError, "suppress_return"),
         ("tabular_return", 1, TypeError, "tabular_return"),
         ("limit", 1.5, TypeError, "limit"),
         ("limit", 0, ValueError, "positive"),
@@ -671,29 +673,6 @@ def test_list_models_returns_none_for_empty_reference_result(
     )
 
     assert result is None
-
-
-def test_list_models_returns_none_when_suppressed(
-    tmp_path: Path,
-) -> None:
-    """Suppress the public representation after filtering."""
-    task = EvaluationTask(tmp_path / "work-dir")
-    task.add_model(
-        _InMemoryModel(),
-        model_label="baseline",
-        family="sklearn",
-        task_kind="regression",
-    )
-    before = task.__dict__.copy()
-
-    result = task.list_models(
-        label="baseline",
-        use_regex=False,
-        suppress_return=True,
-    )
-
-    assert result is None
-    assert task.__dict__ == before
 
 
 def test_remove_model_returns_reference_and_preserves_survivor_order(
@@ -835,7 +814,8 @@ def test_add_models_commits_in_order_and_returns_only_new_models(
         "_InMemoryModel",
         "_InMemoryModel",
     ]
-    assert all(dtype == pd.StringDtype() for dtype in result.dtypes)
+    expected_dtype = pd.Series(dtype="str").dtype
+    assert all(dtype == expected_dtype for dtype in result.dtypes)
     assert [model.model_label for model in task._models] == [
         "existing",
         "first",

@@ -262,7 +262,7 @@ def _models_to_dataframe(
     models: tuple[_RegisteredModel, ...],
     /,
 ) -> "pd.DataFrame":
-    """Build the public string-typed model registry table."""
+    """Build the public model registry table with pandas str dtype."""
     import pandas as pd
 
     rows = (
@@ -275,7 +275,7 @@ def _models_to_dataframe(
         )
         for registered in models
     )
-    return pd.DataFrame(rows, columns=_MODEL_TABLE_COLUMNS, dtype="string")
+    return pd.DataFrame(rows, columns=_MODEL_TABLE_COLUMNS, dtype="str")
 
 
 _WORKER_TABLE_COLUMNS = (
@@ -350,7 +350,7 @@ def _workers_to_dataframe(
     workers: tuple[WorkerConfiguration, ...],
     /,
 ) -> "pd.DataFrame":
-    """Build the public string-typed worker registry table."""
+    """Build the public worker registry table with pandas str dtype."""
     import pandas as pd
 
     rows = (
@@ -366,7 +366,7 @@ def _workers_to_dataframe(
         )
         for worker in workers
     )
-    return pd.DataFrame(rows, columns=_WORKER_TABLE_COLUMNS, dtype="string")
+    return pd.DataFrame(rows, columns=_WORKER_TABLE_COLUMNS, dtype="str")
 
 
 def _consolidation_after_evaluation_edit(
@@ -680,15 +680,10 @@ class EvaluationTask:
 
         Notes
         -----
-        Parent identity, consolidation state, execution status, persisted
-        progress, and transient worker availability are not cloned. Registry
-        containers are independent; all owned prospective-configuration
-        persistence is copied into the destination, copied managed paths are
-        rebound, and external opaque model inputs remain shared references.
-
-        File-backed model inputs inside the source work directory are copied
-        into the destination and rebound to corresponding cloned paths.
-        External model-file paths remain unchanged.
+        The clone retains the original model and dataset inputs and owns
+        independent registry containers. Existing dataset-reference and partition
+        workbooks are copied. Generated transfer files, execution progress,
+        parent identity, and transient worker availability are excluded.
 
         Node usage scope: Root - Reuses prospective configuration in fresh
         independently owned root storage.
@@ -699,19 +694,6 @@ class EvaluationTask:
             dataset_sources=self._dataset_sources,
         )
 
-        # Rebind copied managed model inputs while retaining external references.
-        cloned_models: list[_RegisteredModel] = []
-        for registered in self._models:
-            model_input = registered.model_input
-            if isinstance(model_input, Path) and model_input.is_relative_to(self._work_dir):
-                model_input = layout.work_dir / model_input.relative_to(self._work_dir)
-            cloned_models.append(
-                _RegisteredModel(
-                    reference=registered.reference,
-                    model_input=model_input,
-                )
-            )
-
         cloned = object.__new__(EvaluationTask)
         cloned._work_dir = layout.work_dir
         cloned._consolidation_state = ConsolidationState.INITIALIZED
@@ -720,7 +702,7 @@ class EvaluationTask:
         cloned._data_partition = self._data_partition
         cloned._evaluation_config = self._evaluation_config
         cloned._dataset_sources = self._dataset_sources
-        cloned._models = cloned_models
+        cloned._models = list(self._models)
         cloned._workers = list(self._workers)
         cloned._next_model_number = self._next_model_number
         return cloned
@@ -933,7 +915,6 @@ class EvaluationTask:
         model_input: str | None = None,
         *,
         use_regex: bool = True,
-        suppress_return: bool = False,
         tabular_return: bool = False,
         limit: int = 1000,
     ) -> "tuple[ModelReference, ...] | pd.DataFrame | None":
@@ -951,8 +932,6 @@ class EvaluationTask:
         use_regex : bool, default=True
             Whether criteria use case-sensitive full regular-expression
             matching instead of exact string equality.
-        suppress_return : bool, default=False
-            Whether to return no representation of matching models.
         tabular_return : bool, default=False
             Whether to return a detached string-typed table instead of
             immutable model references.
@@ -965,7 +944,7 @@ class EvaluationTask:
             Matching models in registry order. Tabular mode returns a
             string-typed DataFrame, including an empty DataFrame when no model
             matches. Reference mode returns an immutable tuple, or ``None``
-            when no model matches. Suppressed returns are always ``None``.
+            when no model matches.
 
         Raises
         ------
@@ -1011,8 +990,6 @@ class EvaluationTask:
         )
 
         # Keep authoritative matches independent from the selected presentation.
-        if suppress_return:
-            return None
         if not tabular_return:
             if not matches:
                 return None
@@ -1318,7 +1295,6 @@ class EvaluationTask:
         device: str | None = None,
         *,
         use_regex: bool = True,
-        suppress_return: bool = False,
         tabular_return: bool = False,
         limit: int = 1000,
     ) -> "tuple[WorkerConfiguration, ...] | pd.DataFrame | None":
@@ -1339,8 +1315,6 @@ class EvaluationTask:
         use_regex : bool, default=True
             Whether criteria use case-sensitive full regular-expression
             matching instead of exact string equality.
-        suppress_return : bool, default=False
-            Whether to return no representation of matching workers.
         tabular_return : bool, default=False
             Whether to return a detached string-typed table instead of an
             immutable tuple of worker configurations.
@@ -1352,8 +1326,7 @@ class EvaluationTask:
         tuple[WorkerConfiguration, ...] | pandas.DataFrame | None
             Matching available workers in snapshot order. Tabular mode returns
             an empty DataFrame when no worker matches. Configuration mode
-            returns ``None`` when no worker matches. Suppressed returns are
-            always ``None``.
+            returns ``None`` when no worker matches.
 
         Raises
         ------
@@ -1397,8 +1370,6 @@ class EvaluationTask:
         )
 
         # Keep authoritative matches independent from the selected presentation.
-        if suppress_return:
-            return None
         if not tabular_return:
             if not matches:
                 return None
@@ -1422,7 +1393,6 @@ class EvaluationTask:
         device: str | None = None,
         *,
         use_regex: bool = True,
-        suppress_return: bool = False,
         tabular_return: bool = False,
         limit: int = 1000,
     ) -> "tuple[WorkerConfiguration, ...] | pd.DataFrame | None":
@@ -1443,8 +1413,6 @@ class EvaluationTask:
         use_regex : bool, default=True
             Whether criteria use case-sensitive full regular-expression
             matching instead of exact string equality.
-        suppress_return : bool, default=False
-            Whether to return no representation of matching workers.
         tabular_return : bool, default=False
             Whether to return a detached string-typed table instead of an
             immutable tuple of worker configurations.
@@ -1456,8 +1424,7 @@ class EvaluationTask:
         tuple[WorkerConfiguration, ...] | pandas.DataFrame | None
             Matching task-registered workers in registry order. Tabular mode
             returns an empty DataFrame when no worker matches. Configuration
-            mode returns ``None`` when no worker matches. Suppressed returns
-            are always ``None``.
+            mode returns ``None`` when no worker matches.
 
         Raises
         ------
@@ -1495,8 +1462,6 @@ class EvaluationTask:
         )
 
         # Keep authoritative matches independent from the selected presentation.
-        if suppress_return:
-            return None
         if not tabular_return:
             if not matches:
                 return None

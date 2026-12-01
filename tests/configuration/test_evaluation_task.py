@@ -538,7 +538,7 @@ def test_clone_configuration_failure_preserves_source_and_destination(
     retained = destination / "retained.txt"
     retained.write_text("retained", encoding="utf-8")
 
-    with pytest.raises(ValueError, match=r"must be empty when overwrite=False"):
+    with pytest.raises(ValueError, match=r"Clone destination must be empty"):
         task.clone_configuration(destination)
 
     assert task.__dict__ == source_fields

@@ -1,6 +1,7 @@
 """Dataset and partition records for internal component contracts."""
 
 from dataclasses import dataclass
+from typing import Literal
 
 import numpy as np
 
@@ -18,6 +19,7 @@ from cocoonet._type_validation import validate_declared_types
 
 # Logical paths carry no row locator or filesystem behavior.
 type SourceReference = str
+type FeatureValues = tuple[np.float16, ...] | tuple[np.float32, ...] | tuple[np.float64, ...]
 
 
 def validate_source_reference(value: SourceReference) -> None:
@@ -64,7 +66,7 @@ def validate_source_reference(value: SourceReference) -> None:
 
 @dataclass(frozen=True, kw_only=True, slots=True)
 class SampleRecord:
-    """Associate a sample's identity, metadata, target, and source references.
+    """Associate a sample's identity, metadata, target, and feature payload.
 
     Parameters
     ----------
@@ -81,16 +83,16 @@ class SampleRecord:
     target : TargetValue
         Standardized string classification target or finite floating-point
         regression target, preserving its scalar type and value.
-    sources : tuple[SourceReference, ...]
-        Logical dataset-relative path strings for the sample's source files.
+    sources : SourceReference | FeatureValues
+        One dataset-relative logical file path or a tuple of inline features
+        of one supported NumPy float precision.
 
     Notes
     -----
     Training and testing populations use this same record structure.
     Construction does not normalize or validate candidate field values.
-    Inline samples reference their input table; file-backed samples reference
-    their X-bearing files. Managed reference/metadata tables are not sources.
-    Feature data and computed predictions are represented separately.
+    Inline source provenance belongs to the dataset reference.
+    Computed predictions are represented separately.
     Node usage scope: Shared - Used by both root and worker nodes.
     """
 
@@ -100,7 +102,7 @@ class SampleRecord:
     train_mask: int
     test_mask: int
     target: TargetValue
-    sources: tuple[SourceReference, ...]
+    sources: SourceReference | FeatureValues
 
 
 def validate_sample_record(value: SampleRecord) -> None:
@@ -109,7 +111,7 @@ def validate_sample_record(value: SampleRecord) -> None:
     Parameters
     ----------
     value : SampleRecord
-        Candidate identity, labels, masks, target, and logical source paths.
+        Candidate identity, labels, masks, target, and file or inline payload.
 
     Raises
     ------
@@ -117,7 +119,7 @@ def validate_sample_record(value: SampleRecord) -> None:
         If the record or a field has an incorrect runtime type.
     ValueError
         If the identity is empty, a mask is not 0 or 1, a floating target
-        is nonfinite, or sources are empty, invalid, or duplicated.
+        is nonfinite, or the logical file reference is invalid.
 
     Notes
     -----
@@ -125,8 +127,7 @@ def validate_sample_record(value: SampleRecord) -> None:
     files, or enforce dataset-wide sample-ID or sample-label uniqueness.
     It accepts standardized string or finite floating-point targets without
     conversion. Consumers with evaluation context enforce task compatibility
-    and classification class membership. Source references must be unique
-    within each sample, but are not compared across samples.
+    and classification class membership.
     Node usage scope: Shared - Used by both root and worker nodes.
     """
     # Check the outer record; field validity belongs to the checks below.
@@ -153,22 +154,14 @@ def validate_sample_record(value: SampleRecord) -> None:
         if mask not in (0, 1):
             raise ValueError(f"{field} must be exactly 0 or 1; got {mask!r}.")
 
-    # Validate the container without recursively checking its source strings.
-    validate_declared_types(value.sources, expected_type=tuple, field="sources")
-    if not value.sources:
-        raise ValueError("sources must contain at least one path; got an empty tuple.")
-
-    # Validate each path once; duplicate diagnostics use a bounded string prefix.
-    source_paths: set[str] = set()
-    for index, source in enumerate(value.sources):
+    # Paths and inline values follow separate validation rules.
+    if isinstance(value.sources, str):
         try:
-            validate_source_reference(source)
-        except (TypeError, ValueError) as error:
-            raise type(error)(f"sources[{index}] is invalid: {error}") from error
-
-        if source in source_paths:
-            raise ValueError(f"sources[{index}] must be unique; duplicate path prefix: {source!r}.")
-        source_paths.add(source)
+            validate_source_reference(value.sources)
+        except ValueError as error:
+            raise ValueError(f"sources is invalid: {error}") from error
+    else:
+        validate_declared_types(value.sources, expected_type=FeatureValues, field="sources")
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
@@ -219,16 +212,59 @@ class FoldRecord:
     testing_sample_ids: tuple[SampleId, ...]
 
 
+type ValidationMethod = Literal[
+    "train-test-split",
+    "k-fold",
+    "stratified-k-fold",
+    "leave-one-out",
+    "group-train-test-split",
+    "group-k-fold",
+    "leave-one-group-out",
+]
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class PartitionConfiguration:
+    """Describe the configuration associated with a realized partition.
+
+    Parameters
+    ----------
+    method : ValidationMethod
+        Validation strategy used to realize the partition.
+    n_splits : int or None, default=None
+        Requested fold count for an applicable strategy.
+    train_size : int, float or None, default=None
+        Requested training size as a count or fraction.
+    test_size : int, float or None, default=None
+        Requested testing size as a count or fraction.
+    shuffle : bool, default=False
+        Whether shuffling was requested.
+    random_state : int or None, default=None
+        Seed associated with the split configuration.
+
+    Notes
+    -----
+    Node usage scope: Shared - Carries split provenance with the schedule.
+    """
+
+    method: ValidationMethod
+    n_splits: int | None = None
+    train_size: int | float | None = None
+    test_size: int | float | None = None
+    shuffle: bool = False
+    random_state: int | None = None
+
+
 @dataclass(frozen=True, kw_only=True, slots=True)
 class PartitionSchedule:
-    """Associate a complete realized partition with its dataset sample metadata.
+    """Record a realized partition's identity, configuration, and ordered folds.
 
     Parameters
     ----------
     reference : PartitionReference
         Identities of the partition schedule and its associated dataset.
-    samples : tuple[SampleRecord, ...]
-        Ordered sample records retaining identities, labels, and groups.
+    configuration : PartitionConfiguration
+        Configuration associated with the realized folds.
     folds : tuple[FoldRecord, ...]
         Ordered folds containing the realized training and testing memberships.
 
@@ -241,17 +277,23 @@ class PartitionSchedule:
     """
 
     reference: PartitionReference
-    samples: tuple[SampleRecord, ...]
+    configuration: PartitionConfiguration
     folds: tuple[FoldRecord, ...]
 
 
-def validate_partition_schedule(value: PartitionSchedule) -> None:  # noqa: C901
+def validate_partition_schedule(  # noqa: C901
+    value: PartitionSchedule,
+    *,
+    samples: tuple[SampleRecord, ...],
+) -> None:
     """Validate a complete realized schedule and its sample associations.
 
     Parameters
     ----------
     value : PartitionSchedule
-        Candidate partition reference, sample metadata, and ordered folds.
+        Candidate partition reference, configuration, and ordered folds.
+    samples : tuple[SampleRecord, ...]
+        Standardized dataset records supplied separately from the realized schedule.
 
     Raises
     ------
@@ -282,10 +324,13 @@ def validate_partition_schedule(value: PartitionSchedule) -> None:  # noqa: C901
     validate_identifier(value.reference.partition_id, field="reference.partition_id")
     validate_identifier(value.reference.dataset_id, field="reference.dataset_id")
 
+    # Check split provenance separately from the dataset and memberships.
+    validate_declared_types(value.configuration, expected_type=PartitionConfiguration, field="configuration")
+
     # Require ordered, nonempty containers; their elements are checked below.
-    validate_declared_types(value.samples, expected_type=tuple, field="samples")
+    validate_declared_types(samples, expected_type=tuple, field="samples")
     validate_declared_types(value.folds, expected_type=tuple, field="folds")
-    if not value.samples:
+    if not samples:
         raise ValueError("samples must contain at least one record; got an empty tuple.")
     if not value.folds:
         raise ValueError("folds must contain at least one record; got an empty tuple.")
@@ -293,7 +338,7 @@ def validate_partition_schedule(value: PartitionSchedule) -> None:  # noqa: C901
     # Validate each sample once and index its independently unique ID and label.
     sample_by_id: dict[SampleId, SampleRecord] = {}
     sample_labels: set[ScalarLabel] = set()
-    for sample_index, sample in enumerate(value.samples):
+    for sample_index, sample in enumerate(samples):
         try:
             validate_sample_record(sample)
         except (TypeError, ValueError) as error:

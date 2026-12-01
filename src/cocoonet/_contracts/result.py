@@ -8,6 +8,7 @@ import numpy as np
 from cocoonet._contracts.data import (
     FoldRecord,
     PartitionSchedule,
+    SampleRecord,
     validate_partition_schedule,
 )
 from cocoonet._contracts.execution import (
@@ -340,6 +341,7 @@ def _validate_attempt_context[V, P, R, Z, I](
     *,
     parent: ParentEvaluation,
     schedule: PartitionSchedule,
+    samples: tuple[SampleRecord, ...],
 ) -> str:
     """Validate direct routing, fixed context, and task-compatible targets.
 
@@ -350,7 +352,10 @@ def _validate_attempt_context[V, P, R, Z, I](
     parent : ParentEvaluation
         Candidate fixed parent, including its model and evaluation references.
     schedule : PartitionSchedule
-        Candidate authoritative partition and standardized samples.
+        Candidate authoritative partition.
+    samples : tuple[SampleRecord, ...]
+        Full standardized dataset for the schedule, including samples outside
+        all folds.
 
     Returns
     -------
@@ -373,7 +378,7 @@ def _validate_attempt_context[V, P, R, Z, I](
     """
     # Validate the authoritative parent and schedule before checking associations.
     validate_parent_evaluation(parent)
-    validate_partition_schedule(schedule)
+    validate_partition_schedule(schedule, samples=samples)
 
     # Validate direct result identities without constructing allocation records.
     for field, identity in (
@@ -414,8 +419,8 @@ def _validate_attempt_context[V, P, R, Z, I](
     target_types = (float, np.floating) if is_regression else (str, np.str_)
     expected_target_type = float | np.floating if is_regression else ScalarLabel
     class_labels = set(parent.evaluation.class_labels)
-    for index, sample in enumerate(schedule.samples):
-        field = f"schedule.samples[{index}].target (sample_id={sample.sample_id!r})"
+    for index, sample in enumerate(samples):
+        field = f"samples[{index}].target (sample_id={sample.sample_id!r})"
         if not isinstance(sample.target, target_types):
             validate_declared_types(sample.target, expected_type=expected_target_type, field=field)
         if not is_regression and sample.target not in class_labels:
@@ -664,6 +669,7 @@ def _validate_attempt_failures[V, P, R, Z, I](
     *,
     parent: ParentEvaluation,
     schedule: PartitionSchedule,
+    samples: tuple[SampleRecord, ...],
     error_context: str,
 ) -> dict[FailureId, FailureRecord]:
     """Validate all failure records and return their identity lookup."""
@@ -672,7 +678,7 @@ def _validate_attempt_failures[V, P, R, Z, I](
 
     # Reuse schedule lookups across every failure record.
     folds_by_id = {fold.fold_id: fold for fold in schedule.folds}
-    schedule_sample_ids = {sample.sample_id for sample in schedule.samples}
+    schedule_sample_ids = {sample.sample_id for sample in samples}
 
     # Apply the result-envelope context requirements to every failure.
     for failure_index, failure in enumerate(value.failures):
@@ -1188,6 +1194,7 @@ def validate_attempt_result[V, P, R, Z, I](
     *,
     parent: ParentEvaluation,
     schedule: PartitionSchedule,
+    samples: tuple[SampleRecord, ...],
 ) -> None:
     """Validate one complete attempt result against its parent and schedule.
 
@@ -1201,6 +1208,9 @@ def validate_attempt_result[V, P, R, Z, I](
     schedule : PartitionSchedule
         Authoritative realized folds and sample memberships used by the
         attempt.
+    samples : tuple[SampleRecord, ...]
+        Full standardized dataset for the schedule, including samples outside
+        all folds.
 
     Raises
     ------
@@ -1224,7 +1234,7 @@ def validate_attempt_result[V, P, R, Z, I](
     Report-only or sample-influence failures after successful primary
     validation produce ``completed_with_errors``.
 
-    Every schedule target must match the parent's task and class vocabulary,
+    Every dataset target must match the parent's task and class vocabulary,
     including masked samples and reconstruction-failure results.
 
     This validator resolves envelope relationships only. It does not inspect
@@ -1238,7 +1248,7 @@ def validate_attempt_result[V, P, R, Z, I](
         validate_declared_types(value, expected_type=AttemptResult)
 
     # Validate fixed context and all targets before any failure-only return.
-    error_context = _validate_attempt_context(value, parent=parent, schedule=schedule)
+    error_context = _validate_attempt_context(value, parent=parent, schedule=schedule, samples=samples)
 
     # Validate the prediction container; batch validators own its records.
     validate_declared_types(value.predictions, expected_type=tuple, field="predictions")
@@ -1248,6 +1258,7 @@ def validate_attempt_result[V, P, R, Z, I](
         value,
         parent=parent,
         schedule=schedule,
+        samples=samples,
         error_context=error_context,
     )
 

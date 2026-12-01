@@ -531,7 +531,8 @@ def test_list_available_workers_returns_only_availability_snapshot(
         "available-one",
         "available-two",
     ]
-    assert all(dtype == pd.StringDtype() for dtype in result.dtypes)
+    expected_dtype = pd.Series(dtype="str").dtype
+    assert all(dtype == expected_dtype for dtype in result.dtypes)
 
 
 def test_list_available_workers_combines_regex_criteria(
@@ -581,20 +582,18 @@ def test_list_available_workers_default_return_is_not_limited(
     assert result == expected
 
 
-def test_list_available_workers_handles_absent_and_suppressed_snapshot(
+def test_list_available_workers_handles_absent_snapshot(
     tmp_path: Path,
 ) -> None:
-    """Treat an uninitialized snapshot as empty and support suppression."""
+    """Treat an uninitialized snapshot as empty."""
     task = EvaluationTask(tmp_path / "work-dir")
 
     table = task.list_available_workers(tabular_return=True)
     configurations = task.list_available_workers()
-    suppressed = task.list_available_workers(suppress_return=True)
 
     assert isinstance(table, pd.DataFrame)
     assert table.empty
     assert configurations is None
-    assert suppressed is None
 
 
 def test_list_available_workers_warns_when_limit_truncates(
@@ -623,7 +622,7 @@ def test_list_available_workers_warns_when_limit_truncates(
         ({"kind": 1}, TypeError, "kind"),
         ({"device": 1}, TypeError, "device"),
         ({"use_regex": 1}, TypeError, "use_regex"),
-        ({"suppress_return": 1}, TypeError, "suppress_return"),
+        ({"suppress_return": True}, TypeError, "suppress_return"),
         ({"tabular_return": 1}, TypeError, "tabular_return"),
         ({"limit": True}, TypeError, "limit"),
         ({"limit": 0}, ValueError, "positive"),
@@ -687,7 +686,8 @@ def test_list_workers_returns_public_table_in_registry_order(
         "shared-label",
     ]
     assert result["cpu_capacity"].tolist() == ["8", ""]
-    assert all(dtype == pd.StringDtype() for dtype in result.dtypes)
+    expected_dtype = pd.Series(dtype="str").dtype
+    assert all(dtype == expected_dtype for dtype in result.dtypes)
 
 
 def test_list_workers_combines_regex_criteria(
@@ -739,10 +739,10 @@ def test_list_workers_default_return_is_not_limited(
     assert result == expected
 
 
-def test_list_workers_handles_empty_and_suppressed_returns(
+def test_list_workers_handles_empty_returns(
     tmp_path: Path,
 ) -> None:
-    """Distinguish an empty table, absent tuple, and suppressed return."""
+    """Distinguish an empty table from an absent configuration tuple."""
     task = EvaluationTask(tmp_path / "work-dir")
     task._workers.append(_worker("abc123"))
 
@@ -755,12 +755,10 @@ def test_list_workers_handles_empty_and_suppressed_returns(
         worker_id="missing",
         use_regex=False,
     )
-    suppressed = task.list_workers(suppress_return=True)
 
     assert isinstance(table, pd.DataFrame)
     assert table.empty
     assert references is None
-    assert suppressed is None
 
 
 @pytest.mark.parametrize(
@@ -772,7 +770,7 @@ def test_list_workers_handles_empty_and_suppressed_returns(
         ({"kind": 1}, TypeError, "kind"),
         ({"device": 1}, TypeError, "device"),
         ({"use_regex": 1}, TypeError, "use_regex"),
-        ({"suppress_return": 1}, TypeError, "suppress_return"),
+        ({"suppress_return": True}, TypeError, "suppress_return"),
         ({"tabular_return": 1}, TypeError, "tabular_return"),
         ({"limit": True}, TypeError, "limit"),
         ({"limit": 0}, ValueError, "limit"),

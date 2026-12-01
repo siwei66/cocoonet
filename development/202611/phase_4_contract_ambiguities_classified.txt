@@ -1,0 +1,82 @@
+The remaining decisions are mostly about persistence and lifecycle. Your choices on inline values, fold-only schedules, internally selected schemas, global shape, and rejection of empty folds are settled. The current files still need to express those choices consistently.
+
+The numbers in parentheses refer to the findings in my last report. This is a read-only proposal based on the current files and your clarifications.
+
+## 1. Open contract decisions that need your choice
+
+1. **Dataset and split lifecycle (18).** The separate APIs allow a dataset to exist before it has a split. The contract needs to specify what survives replacement and removal, including what happens to the files for an earlier fixed parent. I recommend that replacing or removing the dataset clears its active split, while replacing or removing the split preserves the dataset. A failed operation preserves the previous configuration and files. Existing models stay registered, and an incompatible dataset replacement raises. For the current flat workbook layout, treat the two workbooks as *active configuration*. If an earlier parent must remain resumable after those workbooks change, it needs its own retained references and artifacts. That is a separate persistence choice. [Dataset and split APIs](E:/swectral_new/cocoonet/contracts.md:281) · [Root layout](E:/swectral_new/cocoonet/contracts.md:503)
+
+2. **Source and loader boundary (7, 9–10, 12).** The public declaration accepts one configuration table and describes one `path` per file-backed row. It does not specify the accepted formats, the base for relative paths, or how inline values are restored from a reference workbook. I recommend starting with one table and one file per row, resolving file references relative to the table’s directory, and explicitly listing the supported table and X-file formats. On any reopen from managed metadata, validate the retained source and restore the original ID-to-label mapping before rebuilding the records. The inline table supplies the feature values. A worker uses its synchronized artifact and its own path base. [Input layouts](E:/swectral_new/cocoonet/contracts.md:166) · [Data-reference layouts](E:/swectral_new/cocoonet/contracts.md:195)
+
+3. **Empty-state and listing behavior (19–20).** `dataset_source`, `feature_float_precision`, `validation_method`, and `data_split_config` have nonoptional returns. That leaves two viable interpretations when the relevant configuration is absent: raise or return `None`. I recommend `None` for those properties and for `list_dataset()` before loading. Once loaded, return the records in dataset order, or a detached DataFrame containing `sample_id`. Apply `limit` only in tabular mode, consistent with the existing model and worker listings. The inline table example is `sample_id, sample_label, target_value, group, train_mask, test_mask, x1, …, xn`. [Properties](E:/swectral_new/cocoonet/contracts.md:258) · [`list_dataset`](E:/swectral_new/cocoonet/contracts.md:293)
+
+4. **Split workbook encoding and round-trip (3, 14, 16).** Your one-row-per-fold layout now has a single place in the contract. The open choice is how to encode its four collection cells and preserve the types of configuration fields. I recommend JSON arrays in the existing cells, for example `["1","3"]` and `["A","C"]`. Write labels from the dataset and verify every ID-to-label pair when loading. Store the named `PartitionConfiguration` fields as metadata, using JSON scalars for optional values so `2`, `0.2`, and `null` stay distinguishable. If a population cannot fit in one XLSX cell, reject the export explicitly. If large folds must round-trip in Phase 4, choose an overflow representation before implementing the codec. [Split workbook](E:/swectral_new/cocoonet/contracts.md:218)
+
+5. **Split identity and external save behavior (18).** The identifier format is settled. The remaining case is two independent configuration clones preserving the same `dataset_id` and each allocating the next decimal `partition_id`. I recommend allocation within each task’s history and rejection on import when a known `(dataset_id, partition_id)` refers to different memberships. Also specify whether `save_as` may overwrite an existing file. I recommend rejecting an occupied export path and preserving the active split if a requested export fails. [Split APIs](E:/swectral_new/cocoonet/contracts.md:303) · [Identifier table](E:/swectral_new/cocoonet/contracts.md:594)
+
+6. **Transfer reuse and drift evidence (13, 22).** I recommend keeping the authoritative source inventory in the root workbook and using one disposable manifest beside the prepared files. This lets a configuration clone retain the drift baseline while skipping the transfer cache. Example persistence contract:
+
+   ```text
+   root_data_reference.xlsx
+     metadata    field,value
+                 includes dataset_id and dataset_sha256
+     sources     source_reference,size_bytes,sha256
+
+   dataset_for_transfer/dataset_<dataset_id>/
+     transfer_manifest.csv
+       preparation_version,dataset_sha256,artifact_position,artifact_kind,
+       artifact_reference,artifact_size_bytes,artifact_sha256
+   ```
+
+   Include the original configuration table and every distinct X-bearing file in `sources`. Use paths relative to the dataset root there, and paths relative to the manifest directory for prepared artifacts. Use lowercase SHA-256 hex and let `preparation_version` identify the preparation format and settings. Specify how each artifact maps back to sample IDs, preferably by carrying those IDs in prepared tabular data. For synchronization, validate the original-source baseline and the expected artifact before use, then validate the received bytes and recheck source evidence before granting worker readiness. A changed source stops the running parent. A stale disposable cache can be rebuilt when the originals still match. Size and modification time can help detect changes cheaply, but cannot establish byte equality on their own. [Deferred reuse layout](E:/swectral_new/cocoonet/contracts.md:579) · [Synchronization policy](E:/swectral_new/cocoonet/roadmap.md:380)
+
+## 2. Inconsistencies inside `contracts.md`
+
+1. **Inline target header (6).** `InlineDatasetSchema` declares `y`, while both input layouts use `target_value`. Choose one fixed header. I recommend `target_value` for both kinds. [Schema](E:/swectral_new/cocoonet/contracts.md:132) · [Input tables](E:/swectral_new/cocoonet/contracts.md:166)
+
+2. **Global shape and the leftover string rule (8).** The API accepts one global tuple, and the input tables have no shape column. The statement requiring a shape string has no clear owner. Remove it from the input-table section and give the managed workbook one explicit encoding, such as `[3,224,224]` in the `shape` metadata cell. An empty metadata value represents `None`. [Shape prose](E:/swectral_new/cocoonet/contracts.md:179) · [`load_dataset`](E:/swectral_new/cocoonet/contracts.md:281)
+
+3. **Split configuration has two forms (16–17).** `PartitionConfiguration` defines named fields, but `split_data()` accepts a method plus a positional parameter union and the workbook still names `validation_method_params`. I recommend using the named record for the API and persistence so a caller can supply `shuffle` and `random_state` and recover them on load. If the positional API is intentional, it needs an explicit mapping and a way to supply those fields. [Configuration record](E:/swectral_new/cocoonet/contracts.md:115) · [`split_data`](E:/swectral_new/cocoonet/contracts.md:303) · [Metadata fields](E:/swectral_new/cocoonet/contracts.md:235)
+
+   ```python
+   def split_data(
+       self,
+       configuration: PartitionConfiguration,
+       *,
+       save_as: Path | str | None = None,
+       suppress_return: bool = False,
+       replace: bool = False,
+   ) -> PartitionSchedule | None: ...
+   ```
+
+4. **Reference-table numbering and removed map wording (11, 20).** The reference layout gives `sample_id` and `sample_label` the same ordinal. Use positions 1–7 for `sample_id, sample_label, target, group, train_mask, test_mask, source`. Remove both references to `configuration_map`, since the current record owns `records`. These are editorial fixes once the listing behavior in Class 1 is chosen. [Reference layout and map wording](E:/swectral_new/cocoonet/contracts.md:192) · [Listing declaration](E:/swectral_new/cocoonet/contracts.md:293)
+
+5. **Typed excerpt convention (26).** The introduction says imports are omitted, but a partial import block follows. Remove that block to restore the stated convention. The separate `TaskKind` finding (5) does not require a decision. A public string literal and an internal enum can coexist, as they do for model registration. Keep the current public annotation and normalize at the implementation boundary. [Declaration convention](E:/swectral_new/cocoonet/contracts.md:11) · [Model registration declaration](E:/swectral_new/cocoonet/contracts.md:329)
+
+## 3. Settled behavior that requires implementation and test revisions
+
+1. **Inline and file-backed `SampleRecord` values (1).** Implement the current `sources: SourceReference | FeatureValues` declaration. Keep logical-path validation for the file branch and validate the feature tuple for the inline branch. Check feature count, selected precision, and input-kind agreement at the dataset boundary. Update the existing fixtures that pass path tuples, and add coverage for an inline tuple, a file path, and mixed payload rejection. Inline provenance can still appear in the reference workbook as the configuration table’s path. [Current declaration](E:/swectral_new/cocoonet/contracts.md:90) · [Implemented validator](E:/swectral_new/cocoonet/src/cocoonet/_contracts/data.py:106) · [Data tests](E:/swectral_new/cocoonet/tests/contracts/test_data.py:170)
+
+2. **Fold-only `PartitionSchedule` (2).** Replace schedule-owned `samples` with the declared `configuration`. Pass dataset records explicitly to the validators that need them. Update the existing result validation call sites as part of the migration. They currently read `schedule.samples` for target validation and sample-reference checks. Keep their existing coverage, including validation of targets for samples outside all folds. [Schedule declaration](E:/swectral_new/cocoonet/contracts.md:124) · [Implemented schedule validator](E:/swectral_new/cocoonet/src/cocoonet/_contracts/data.py:248) · [Result validation](E:/swectral_new/cocoonet/src/cocoonet/_contracts/result.py:376) · [Result tests](E:/swectral_new/cocoonet/tests/contracts/test_result.py:1307)
+
+3. **Public typing with internal definitions (4).** As the Phase 4 APIs land, add stable `cocoonet.types` re-exports for the types callers need to annotate returns or construct public arguments, such as `DatasetConfiguration`, `PartitionSchedule`, and `PartitionConfiguration` if adopted as the split argument. Add an import-surface test and keep their implementation modules internal. [Current exports](E:/swectral_new/cocoonet/src/cocoonet/types.py:1)
+
+4. **Remove `suppress_return` from the three existing list methods (24).** Remove the parameter, early return, and associated docstring text from `list_models`, `list_available_workers`, and `list_workers`. Replace suppression-specific cases with checks that the removed keyword is rejected. Preserve tests for filtering, order, empty results, and tabular limits. The bulk mutation signatures still declare suppression. [List declarations](E:/swectral_new/cocoonet/contracts.md:349) · [Worker list declarations](E:/swectral_new/cocoonet/contracts.md:407) · [Model tests](E:/swectral_new/cocoonet/tests/configuration/test_models.py:676) · [Worker tests](E:/swectral_new/cocoonet/tests/configuration/test_workers.py:584)
+
+5. **Model and worker table dtype (25).** The current tables label the field `dtype` and specify `str`, while both builders explicitly request `"string"`. Taking the new physical dtype declaration literally, change the two builders to request `"str"` and update their dtype assertions for populated and empty tables. If `str` was intended as a description of cell values, label the contract column `value type` and retain the existing builders and tests. [Table declarations](E:/swectral_new/cocoonet/contracts.md:465) · [Model builder](E:/swectral_new/cocoonet/src/cocoonet/evaluation_task.py:261) · [Worker builder](E:/swectral_new/cocoonet/src/cocoonet/evaluation_task.py:349)
+
+6. **Configuration carry-forward (23).** Remove the transfer-tree copy and traversal from the configuration-clone helper, and retain original model inputs instead of rebasing them into the empty destination transfer directory. Use the already revised clone tests for that behavior. For `initialize()`, stage whichever authoritative workbooks exist before switching to the destination, including the dataset-only case. Cover successful carry-forward and failure before switching task ownership. If Class 1 keeps replaceable flat workbooks, the writer also needs a narrowly scoped publication change. The current publication helper permits replacement only for `execution_state.csv`. [Clone helper](E:/swectral_new/cocoonet/src/cocoonet/_storage/work_directory.py:275) · [`initialize`](E:/swectral_new/cocoonet/src/cocoonet/evaluation_task.py:811) · [Publication guard](E:/swectral_new/cocoonet/src/cocoonet/_storage/publication.py:122) · [Clone tests](E:/swectral_new/cocoonet/tests/configuration/test_evaluation_task.py:422)
+
+## 4. Settled behavior that requires roadmap corrections
+
+1. **Separate dataset loading from partition preparation (21).** Replace the first sentence of the Phase 4 intention with: “Load and validate one active dataset, then realize or load one authoritative partition schedule for it.” Replace the registration and batch rows with the three rows below. [Phase 4 intention](E:/swectral_new/cocoonet/roadmap.md:114) · [Component map](E:/swectral_new/cocoonet/roadmap.md:124)
+
+   | Unit | Component names | Intention |
+   | --- | --- | --- |
+   | Dataset loading | `EvaluationTask.load_dataset` | Validate and register the active dataset. |
+   | Partition preparation | `EvaluationTask.split_data`, `EvaluationTask.load_split` and the existing partition helpers | Realize or load the active dataset’s authoritative ordered schedule. |
+   | Dataset and split management | `EvaluationTask.list_dataset`, `EvaluationTask.remove_dataset`, `EvaluationTask.list_split`, `EvaluationTask.remove_split` | Inspect or clear prospective configuration through the existing edit lifecycle. |
+
+2. **Record the global-shape and nonempty-fold decisions (8–9, 15).** Replace the sentence listing open shape and population decisions with: “Apply one dataset-wide shape where required and validate it for every file-backed sample before dataset consolidation. Realized and loaded schedules require nonempty training and testing populations in every fold.” Keep the existing group-separation and mask-eligibility wording. If the current single `input_kind` is also intended to rule out mixed rows, add: “Each dataset uses a single input kind.” [Phase 4 technical route](E:/swectral_new/cocoonet/roadmap.md:120)
+
+The Phase 4 roadmap can be aligned now on the split workflow, global shape, and nonempty folds. The codec and replacement work depends on the Class 1 choices, particularly the lifetime of an earlier parent’s workbooks and the format of the transfer manifest.
