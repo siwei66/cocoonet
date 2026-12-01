@@ -1,7 +1,7 @@
 ## Phase initial prompt schema:
 
 ```text
-Read `AGENTS.md` and `roadmap.md`, and the corresponding part of `contracts.md`, continue with proposing the first unit of phase 1.
+Read `AGENTS.md` and `roadmap.md`, and the corresponding part of `contracts.md`, list the units to implement for this phase, and continue with proposing the first unit of phase 4.
 
 Propose only. The proposal requirements are:
 
