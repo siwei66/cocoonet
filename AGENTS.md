@@ -19,7 +19,7 @@ The project values scientific auditability, human interpretability, transparency
 ### Unit-wise development
 - Unit definition: A unit is normally one production function, one class method, or one declaration, together with its directly corresponding tests, typing, docstrings, and minimal supporting edits.
 - A bounded set of tightly coupled helpers may form one unit only when the user explicitly approves the named bundle.
-- Present the exact proposed unit and obtain explicit user approval before implementation.
+- Present the exact proposed unit in code or text block with filename and line number to insert. Obtain explicit user approval before implementation.
 - Review necessity, scope, and complexity before proposing a unit. Inspect the relevant source and tests, resolve current uncertainties through the conversation, and follow the exact agreed contracts. Broad phase approval does not authorize successive units or unrequested redesign.
 - Complete and verify the approved unit, report the outcome, and stop before the next unit. An additional change revealed by validation needs its own approval.
 - Keep changes within the requested scope. Avoid speculative abstractions, dependencies, wrappers, duplicated state, and unrelated restructuring.
