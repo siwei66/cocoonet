@@ -2,19 +2,68 @@
 
 FOR AGENTS: DO NOT MODIFY THIS FILE WITHOUT EXPLICIT USER APPROVAL. DO NOT AUTOMATICALLY APPROVE THE MODIFICATION OF THIS FILE.
 
+
+
 ## 1 Public APIs
 
 ### 1.1 Declaration set
 
-The declarations below are typed API excerpts rather than standalone executable modules. Referenced record, enum, path, typing, and pandas names use their audited runtime definitions; imports are intentionally omitted.
+The declarations below are typed API excerpts rather than standalone executable modules. Referenced record, enum, path, typing, and pandas names use their audited runtime definitions; imports are for interpretation only.
 
 ```python
+from dataclasses import dataclass
+from enum import StrEnum
+from pathlib import Path
+from typing import Literal, NewType, Sequence
+
+import numpy as np
+import pandas as pd
+from numpy.typing import ArrayLike
+
+from cocoonet._contracts.execution import ConsolidationState, ModelingSnapshot
+from cocoonet._storage.paths import PathInput
+
+
+type ScalarLabel = str | np.str_
+
+
+DatasetId = NewType("DatasetId", str)
+SampleId = NewType("SampleId", str)
+ModelId = NewType("ModelId", str)
+ParentId = NewType("ParentId", str)
+AttemptId = NewType("AttemptId", str)
+FoldId = NewType("FoldId", str)
+WorkerId = NewType("WorkerId", str)
+PartitionId = NewType("PartitionId", str)
+EvaluationConfigId = NewType("EvaluationConfigId", str)
+FailureId = NewType("FailureId", str)
+OperationId = NewType("OperationId", str)
+ArtifactId = NewType("ArtifactId", str)
+
+
+class ModelFamily(StrEnum):
+    SKLEARN = "sklearn"
+    SKLEARN_LIKE = "sklearn-like"
+    PYTORCH = "pytorch"
+    COCOONET = "cocoonet"
+
+
+class TaskKind(StrEnum):
+    REGRESSION = "regression"
+    CLASSIFICATION = "classification"
+
+
 @dataclass(frozen=True, kw_only=True, slots=True)
 class ModelReference:
     model_id: ModelId
     model_label: ScalarLabel
     family: ModelFamily
     task_kind: TaskKind
+
+
+class WorkerKind(StrEnum):
+    ROOT_LOCAL = "root-local"
+    ONLINE = "online"
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
@@ -27,7 +76,126 @@ class WorkerConfiguration:
     n_attempt: int = 1
     n_cpu_per_attempt: int = 1
     memory_reserve_pct: float = 20.0
+
+
+type DatasetInputKind = Literal["inline", "file"]
+type FloatingPrecision = Literal["float16", "float32", "float64"]
+type SourceReference = str
+type TargetValue = ScalarLabel | float | np.floating
+type FeatureValues = tuple[np.float16, ...] | tuple[np.float32, ...] | tuple[np.float64, ...]
+type ValidationMethod = Literal[
+    "train-test-split",
+    "k-fold",
+    "stratified-k-fold",
+    "leave-one-out",
+    "group-train-test-split",
+    "group-k-fold",
+    "leave-one-group-out",
+]
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class SampleRecord:
+    sample_id: SampleId
+    sample_label: ScalarLabel
+    group: ScalarLabel
+    train_mask: int
+    test_mask: int
+    target: TargetValue
+    sources: SourceReference | FeatureValues
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class FoldRecord:
+    fold_id: FoldId
+    training_sample_ids: tuple[SampleId, ...]
+    testing_sample_ids: tuple[SampleId, ...]
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class PartitionReference:
+    partition_id: PartitionId
+    dataset_id: DatasetId
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class PartitionConfiguration:
+    method: ValidationMethod
+    n_splits: int | None = None
+    train_size: int | float | None = None
+    test_size: int | float | None = None
+    shuffle: bool = False
+    random_state: int | None = None
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class PartitionSchedule:
+    reference: PartitionReference
+    configuration: PartitionConfiguration
+    folds: tuple[FoldRecord, ...]
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class InlineDatasetSchema:  # Fixed schema for inline input kind dataset configuration table
+    sample_label_column: str = "sample_label"
+    target_column: str = "target_value"
+    group_column: str | None = "group"
+    train_mask_column: str | None = "train_mask"
+    test_mask_column: str | None = "test_mask"
+    feature_columns: tuple[str, ...] = ()  # For the rest of the columns following test_mask column in the table, whose column names starting with `"x"` i.e. from `"x1"` to `xn`, n is the total feature number, which should be validated and clarified in docstring.
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class FileDatasetSchema:  # Fixed schema for file input kind dataset configuration table
+    sample_label_column: str = "sample_label"
+    target_column: str = "target_value"
+    group_column: str | None = "group"
+    train_mask_column: str | None = "train_mask"
+    test_mask_column: str | None = "test_mask"
+    file_source_column: str = "path"
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class DatasetConfiguration:
+    dataset_id: DatasetId
+    input_kind: DatasetInputKind
+    task_kind: Literal["regression", "classification"]
+    shape: tuple[int, ...] | None
+    schema: InlineDatasetSchema | FileDatasetSchema  # Decided according to input_kind
+    configuration_source: Path | None
+    floating_precision: FloatingPrecision
+    records: tuple[SampleRecord, ...]  # Content of the dataset configuration table of the used `schema`
 ```
+
+Every inline sample must have exactly len(schema.feature_columns) feature values.
+When shape is configured, product(shape) must equal len(schema.feature_columns).
+
+- Dataset configuration table layout for tabular X stored in configuration table directly i.e. `DatasetInputKind="inline"`:
+
+| Column order | Column | dtype |
+| --- | --- | --- |
+| 1 | `sample_label` | str |
+| 2 | `target_value` | str or float |
+| 3 | `group` | str |
+| 4 | `train_mask` | int |
+| 5 | `test_mask` | int |
+| 6 | `x1` | float |
+| ... | ... | ... |
+| n+5 | `xn` | float |
+
+- Dataset configuration table layout for tensor X stored in configuration table directly i.e. `DatasetInputKind="file"`:
+
+| Column order | Column | dtype |
+| --- | --- | --- |
+| 1 | `sample_label` | str |
+| 2 | `target_value` | str or float |
+| 3 | `group` | str |
+| 4 | `train_mask` | int |
+| 5 | `test_mask` | int |
+| 6 | `path` | str |
+
+`path` contains exactly one nonempty data-file path per sample.
+
 
 ### 1.2 Root node evaluation task
 
@@ -49,7 +217,20 @@ class EvaluationTask:
     @property
     def parent_id(self) -> ParentId | None: ...
 
-    def snapshot(self) -> ModelingSnapshot: ...
+    @property
+    def dataset_id(self) -> DatasetId | None: ...
+
+    @property
+    def dataset_source(self) -> Path | None: ...
+
+    @property
+    def feature_float_precision(self) -> FloatingPrecision | None: ...
+
+    @property
+    def validation_method(self) -> ValidationMethod | None: ...
+
+    @property
+    def data_split_config(self) -> PartitionConfiguration | None: ...
 
     def initialize(
         self,
@@ -58,6 +239,56 @@ class EvaluationTask:
         overwrite: bool = False,
     ) -> None: ...
 
+    # Dataset management APIs
+    def load_dataset(
+        self,
+        source: PathInput | pd.DataFrame | ArrayLike,
+        input_kind: Literal["inline", "file"],
+        task_kind: Literal["regression", "classification"],
+        *,
+        shape: tuple[int, ...] | None = None,  # None for one-dimensional feature variable vector i.e. (some_var_num_k, ) for k-feature X of a sample, must be provided for file input kind, and used for reshaping target shape for inline input kind if not None
+        feature_float_precision: Literal["float16", "float32", "float64"] = "float32",  # feature X float precision for dataset transfer preparation and model training
+        suppress_return: bool = True,
+        replace: bool = False,  # if True, replace existing set dataset, if False, raise error loudly when dataset is already set
+    ) -> DatasetConfiguration | None: ...
+
+    def list_dataset(
+        self,
+        tabular_return: bool = False,
+        limit: int = 1000,
+    ) -> pd.DataFrame | tuple[SampleRecord, ...] | None: ...
+
+    def remove_dataset(
+        self,
+    ) -> None: ...
+
+    def split_data(
+        self,
+        validation_method: ValidationMethod,
+        validation_method_params: tuple[float | int, float | int] | int | None = None,
+        *,
+        save_as: Path | str | None = None,  # Optional external backup destination.
+        suppress_return: bool = False,
+        replace: bool = False,  # if True, replace existing set partition, if False, raise error loudly when partition is already set
+    ) -> PartitionSchedule | None: ...
+
+    def load_split(  # Load from a saved partition schedule table with metadata validated
+        self,
+        path: Path | str,
+        *,
+        suppress_return: bool = True,
+        replace: bool = False,  # if True, replace existing set partition, if False, raise error loudly when partition is already set
+    ) -> PartitionSchedule | None: ...
+
+    def list_split(
+        self,
+    ) -> PartitionSchedule | None: ...
+
+    def remove_split(
+        self,
+    ) -> None: ...
+
+    # Model management APIs
     def add_model(
         self,
         model_input: object,
@@ -84,7 +315,6 @@ class EvaluationTask:
         model_input: str | None = None,
         *,
         use_regex: bool = True,
-        suppress_return: bool = False,
         tabular_return: bool = False,
         limit: int = 1000,
     ) -> tuple[ModelReference, ...] | pd.DataFrame | None: ...
@@ -106,6 +336,9 @@ class EvaluationTask:
         limit: int = 1000,
     ) -> tuple[ModelReference, ...] | pd.DataFrame | None: ...
 
+    def snapshot(self) -> ModelingSnapshot: ...
+
+    # Worker management APIs
     def add_worker(
         self,
         worker_id: str | None = None,
@@ -142,7 +375,6 @@ class EvaluationTask:
         device: str | None = None,
         *,
         use_regex: bool = True,
-        suppress_return: bool = False,
         tabular_return: bool = False,
         limit: int = 1000,
     ) -> tuple[WorkerConfiguration, ...] | pd.DataFrame | None: ...
@@ -156,7 +388,6 @@ class EvaluationTask:
         device: str | None = None,
         *,
         use_regex: bool = True,
-        suppress_return: bool = False,
         tabular_return: bool = False,
         limit: int = 1000,
     ) -> tuple[WorkerConfiguration, ...] | pd.DataFrame | None: ...
@@ -197,35 +428,36 @@ Public model-table return layout:
 
 | Column order | Column | dtype |
 | --- | --- | --- |
-| 1 | `model_id` | pandas string |
-| 2 | `model_label` | pandas string |
-| 3 | `family` | pandas string |
-| 4 | `task_kind` | pandas string |
-| 5 | `model_input` | pandas string |
+| 1 | `model_id` | str |
+| 2 | `model_label` | str |
+| 3 | `family` | str |
+| 4 | `task_kind` | str |
+| 5 | `model_input` | str |
 
 Public worker-table return layout:
 
 | Column order | Column | dtype |
 | --- | --- | --- |
-| 1 | `worker_id` | pandas string |
-| 2 | `worker_label` | pandas string |
-| 3 | `kind` | pandas string |
-| 4 | `device` | pandas string |
-| 5 | `cpu_capacity` | pandas string |
-| 6 | `n_attempt` | pandas string |
-| 7 | `n_cpu_per_attempt` | pandas string |
-| 8 | `memory_reserve_pct` | pandas string |
+| 1 | `worker_id` | str |
+| 2 | `worker_label` | str |
+| 3 | `kind` | str |
+| 4 | `device` | str |
+| 5 | `cpu_capacity` | str |
+| 6 | `n_attempt` | str |
+| 7 | `n_cpu_per_attempt` | str |
+| 8 | `memory_reserve_pct` | str |
+
 
 ### 1.3 Public API declarations still deferred
 
 | Public capability | Declaration status |
 | --- | --- |
-| Dataset registration, split preparation, inspection, removal, and bulk forms | Exact signatures deferred. |
 | Evaluation settings and PyTorch reconstruction/training inputs | Exact signatures deferred. |
 | Execution, optional preflight, interruption, and recovery | Exact signatures deferred. |
 | Worker service startup, connection configuration, runtime inspection, cleanup, and release | Exact signatures deferred. |
 | Delivery, retry, retention, compression, and runtime authentication settings | Exact signatures deferred. |
 | Additional copy modes and independent-directory copying | Declarations unresolved in the current phase notes. |
+
 
 
 ## 2 Managed persistence layouts
@@ -266,6 +498,11 @@ Public worker-table return layout:
     root_error.log
 ```
 
+`root_data_reference.xlsx` represents the active dataset.
+`partition_schedules.xlsx` represents its active split.
+Each workbook is present only while its corresponding configuration is set.
+
+
 ### 2.2 Worker working directory
 
 ```text
@@ -304,35 +541,55 @@ Public worker-table return layout:
 
 Worker default location: `<worker_service_console_work_dir>/cocoonet/`.
 
+
 ### 2.3 Dataset transfer preparation beside source data
 
 ```text
 <source_dataset_root_dir>/
   <original_source_files>
   dataset_for_transfer/
+    dataset_<dataset_id>/
+      transfer_manifest.csv
     <source_stem>_compressed.parquet
     cocoonet_dataset_shard_<zero-padded-one-based-number>.parquet
     dataset_<dataset_id>.<archive_extension>
     dataset_<dataset_id>_<tile_id>.<archive_extension>
 ```
 
+
 ### 2.4 Path and format variants
 
-| Entry | Layout variants |
+- Identifier format/ownership contracts:
+
+| Identifier | Creation owner and event | Persisted form and scope |
+| --- | --- | --- |
+| `DatasetId` | Root assigns it when accepting a dataset configuration. | The first 12 lowercase hexadecimal characters of the SHA-256 of the original file count, sizes, and modification timestamps for file-based configuration tables, or of `original_dataset_sha256` for Python-table inputs. The assigned value is preserved on clone and reload. |
+| `SampleId` | Root assigns it according to normalized configuration-table row order. | One-based decimal text without leading zeros, unique within and preserved for its `DatasetId`. |
+| `PartitionId` | Root assigns it when realizing a new partition. | One-based decimal text without leading zeros, unique within its `DatasetId` and preserved when loaded or cloned. |
+| `FoldId` | Root assigns it according to realized fold order. | One-based decimal text without leading zeros, unique within and preserved for its `PartitionId`. |
+| `ModelId` | Root assigns it when registering a model. | One-based decimal text without leading zeros, unique within the task model registry. |
+| `ParentId` | Root creates it when fixing an execution configuration. | 16 random lowercase hexadecimal characters preserved throughout the parent lifecycle. |
+| `AttemptId` | Root coordinator assigns it when creating an attempt. | One-based decimal text without leading zeros, allocated monotonically within its `ParentId`, including retries. |
+| `WorkerId` | Worker creates it when initializing its persistent identity. | Exactly six lowercase ASCII letters or decimal digits preserved across restarts and reconnections. |
+
+- Persistence identifier format/ownership contracts:
+
+| Entry | Layout variant |
 | --- | --- |
-| Dataset directory identifier | `dataset_` followed by 12 lowercase hexadecimal characters |
-| Worker parent directory identifier | `parent_` followed by 16 lowercase hexadecimal characters |
-| Model and archive tile identifiers | Positive decimal text, beginning at `1`, without zero padding |
-| Trusted PyTorch model extension | `.pt` |
-| Trusted standard scikit-learn model extension | `.joblib` |
-| Trusted scikit-learn-like model extension | One selected extension: `.joblib`, `.pkl`, or `.dill` |
-| Dataset/model archive | Untiled archive or numbered tiled archives; archive extension deferred |
-| Public model specification and supplied-weight files | Declarative specification and Parquet model-data artifacts; exact names/layout deferred |
-| Result package for online delivery | `.tar.zst`; exact temporary package pathname deferred |
-| Conditional bundle members | Task-specific performance workbook; optional influence, visualization data, rendered root plots, and error logs |
-| File staging entry | `<filename>.partial`, beside its final file |
-| Bundle staging entry | `model_<model_id>.staging`, beside `model_<model_id>/` |
-| Transfer preparation reuse-state artifact | Exact filename and schema deferred |
+| Dataset directory identifier | `dataset_<dataset_id>`, where `<dataset_id>` is the associated `DatasetId`. |
+| Worker parent directory identifier | `parent_<parent_id>`, where `<parent_id>` is the associated `ParentId`. |
+| Model and archive tile identifiers | One-based decimal text without leading zeros. |
+| Trusted PyTorch model extension | `.pt`. |
+| Trusted standard scikit-learn model extension | `.joblib`. |
+| Trusted scikit-learn-like model extension | One selected extension from `.joblib`, `.pkl`, or `.dill`. |
+| Dataset/model archive | An untiled archive or numbered tiled archives with a deferred archive extension. |
+| Public model specification and supplied-weight files | Declarative specifications and Parquet model-data artifacts with deferred names and layouts. |
+| Result package for online delivery | `.tar.zst` with a deferred temporary package pathname. |
+| Conditional bundle members | Task-specific performance workbook with optional influence, visualization, rendered-plot, and error-log artifacts. |
+| File staging entry | `<filename>.partial` beside its final file. |
+| Bundle staging entry | `model_<model_id>.staging` beside `model_<model_id>/`. |
+| Transfer preparation reuse-state artifact | `dataset_for_transfer/dataset_<dataset_id>/transfer_manifest.csv` |
+
 
 ### 2.5 Persisted file structures
 
@@ -345,10 +602,15 @@ Worker default location: `<worker_service_console_work_dir>/cocoonet/`.
 | `root_model_<model_id>_reference.csv` | `field,value`; includes `model_id`, `model_label`, `model_path` |
 | `worker_model_<model_id>_reference.csv` | `field,value`; includes `model_id`, `model_label`, `model_path` |
 | `execution_state.csv` | `parent_id,worker_id,model_label,model_id,attempt_id,attempt_status` |
+| `transfer_manifest.csv` | `dataset_id,original_dataset_sha256,artifact_reference,artifact_size_bytes,artifact_sha256` |
 
 CSV representation: UTF-8 without BOM, comma delimiter, CSV quoting, LF line endings;
 undefined fields are empty. Metadata collections occupy hierarchical `field` keys
 with explicit counts and zero-based indices. Model paths are owner-relative logical paths.
+
+Each manifest row describes one prepared transfer file. `artifact_reference` is
+relative to `dataset_for_transfer/`. `artifact_sha256` is the SHA-256 of that
+file’s bytes. SHA-256 values are stored as 64 lowercase hexadecimal characters.
 
 `cocoonet_metadata.csv` row layout:
 
@@ -385,15 +647,60 @@ aborted
 
 #### 2.5.2 Dataset and partition workbooks
 
-| File | Data layout |
-| --- | --- |
-| `root_data_reference.xlsx` | Sample IDs, labels, groups, train/test masks, targets, source associations, and applicable tensor metadata; exact sheet/column schema deferred. |
-| `worker_data_reference.xlsx` | Corresponding sample metadata with worker-local synchronized paths; exact sheet/column schema deferred. |
-| `partition_schedules.xlsx` | Ordered columns: `partition_id`, `dataset_id`, `fold_id`, `population`, `position`, `sample_id`, `sample_label`; exact worksheet name deferred. |
+`root_data_reference.xlsx` and `worker_data_reference.xlsx`:
 
-Partition populations: `training` and `testing`; population positions are one-based.
-Fold order is the first-occurrence order of fold identities; training rows precede
-testing rows within a fold.
+| Worksheet | Ordered columns |
+| --- | --- |
+| `samples` | `sample_id`, `sample_label`, `target`, `group`, `train_mask`, `test_mask`, `source` |
+| `metadata` | `field`, `value` |
+| `original_sources` (root only) | `sample_id`, `source`, `size_bytes`, `modified_time`, `sha256` |
+| `inline_features` (root only, for inline Python tables) | `sample_id`, `x1`, …, `xn` |
+
+Sample IDs, labels, groups, and source references are text. Targets are text
+for classification and numeric for regression. Masks are integers `0` or `1`.
+
+In the root workbook, `source` is the resolved configuration-table path for
+inline file input, the resolved sample file path for file-backed input, or
+empty for inline Python-table input. In the worker workbook, `source` is the
+worker-local synchronized artifact path. `modified_time` is UTC ISO 8601
+text of datetime preserving the available filesystem precision. `sha256` is
+the digest of the file `size_bytes` and `modified_time`. The `inline_features`
+sheet stores feature values as round-trip decimal text at the
+configured precision.
+
+Metadata fields are `dataset_id`, `storage_schema_version`, `cocoonet_version`,
+`last_modified_datetime`, `input_kind`, `task_kind`, `feature_float_precision`,
+and `shape`. The `shape` cell contains tuple text such as `(3, 224, 224)` or is
+empty for `None`.
+
+Root metadata also includes `original_dataset_sha256`, the fingerprint of
+the original inputs, including each file’s size, modification timestamp, and
+byte digest. For a Python table, canonical table values replace the
+configuration-table file entry in the fingerprint.
+
+`partition_schedules.xlsx` contains exactly three worksheets in order:
+`train`, `test`, and `meta`.
+
+| Worksheet | Ordered columns | Rows |
+| --- | --- | --- |
+| `train` | `sample_id`, then fold IDs in schedule order | One row per dataset sample in dataset order |
+| `test` | `sample_id`, then fold IDs in schedule order | One row per dataset sample in dataset order |
+| `meta` | `field`, `value` | One row per metadata field |
+
+The `train` and `test` sheets have identical sample IDs and fold headers,
+stored as text. A nonempty membership cell contains the sample's one-based
+integer position within that fold's training or testing population.
+An empty cell means the sample is excluded from that population. Positions
+are independent for each fold and sheet and run from `1` through the
+population size without gaps or duplicates. Each population is nonempty.
+
+Each membership sheet supports up to 1,048,575 sample rows and 16,383 fold
+columns after reserving the header row and the `sample_id` column.
+
+The `meta` sheet retains the existing `field,value` text layout and fields:
+`partition_id`, `storage_schema_version`, `cocoonet_version`,
+`last_modified_datetime`, `dataset_id`, `validation_method`, and
+`validation_method_params`.
 
 #### 2.5.3 Result workbooks
 
@@ -443,6 +750,7 @@ Regression performance contains one data row.
 | `scatter_plot.dill` | Standardized true/predicted-target rendering data; exact payload schema deferred. |
 | `residual_plot.dill` | Standardized prediction/residual rendering data; exact payload schema deferred. |
 | `rendered_plots/` | Requested root-rendered files; exact image names/formats deferred. |
+
 
 
 ## 3 Computational specifications
@@ -555,6 +863,7 @@ D_bar_i = sum_{f in F_i} D_{f,i} / M_i
 ```
 
 `M_i` counts every held-out prediction comparison, including zero changes and repeated comparisons. It is not the fold count or training size minus one; fold-specific MSE is not replaced by pooled MSE. A sample never used in training has no influence metric, rather than an observed zero. A held-out sample has no removal evaluation in that fold.
+
 
 ### 3.2 External dependency methods
 

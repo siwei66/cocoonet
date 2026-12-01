@@ -1,0 +1,98 @@
+1. SampleRecord.sources conflicts with the implemented Phase 1 contract
+
+If keep reference only, how do you include inline dataset? The phase 4 public API will need this, or you must load it and combine into the public API. And the inline dataset has no source for sample record, it is embedded in configuration table.
+
+2. PartitionSchedule.samples was removed  
+
+It should not include samples to avoid duplicated records, the partition schedule include fold and train and test sample id for the folds only.
+
+3. DatasetConfiguration.record represents only one sample
+
+Updated.
+
+4. Public versus internal records remains unresolved
+
+Used internal will be added in files, while others although defined as public, they are kept internal. They are declared in the public part simply because public APIs is typed using them, and the typing is public for users.
+
+5. FeatureValues contains a nonexistent NumPy type
+
+Updated.
+
+6. Feature-vector length is not a SampleRecord invariant
+
+Recommendated statement added after DatasetConfiguration
+
+7. Shape ownership is contradictory
+
+Updated. Use global only. But you must validate the shape for consolidation file input source dataset, ensuring all tensors using the same shape.
+
+8. Input kind still contradicts the file-backed table
+
+Updated.
+
+9. DatasetSchema does not support multiple sample sources
+
+UPdated
+
+10. set_dataset() cannot accept DatasetSchema
+
+It must never accept dataset schema, there is no dataset schema concept for users.
+
+You apply the corresponding schema for certain input type, and clarify it in docstring for users.
+
+An user-defined arbitrary dynamic schema may lead to usage risk and instability.
+
+I have updated contracts.
+
+11. Validation-method parameters remain ambiguous
+
+Updated as recommendation
+
+12. Existing partition-artifact loading is missing
+
+Updated. Partition-artifact can be generated and stored or loaded.
+
+13. update_validation_method() remains incomplete  
+
+Revised.
+
+14. Dataset properties remain invalid for an empty task
+
+Updated.
+
+15. DatasetConfiguration.shape conflicts with set_dataset(shape=None)  
+
+updated.
+
+16. Return behavior remains unconsolidated
+
+Updated. And also updated all other contracts of public APIs. Please revise the implementation of existing functions or methods, too.
+
+17. Input metadata sheet ownership is still unclear
+
+Updated.
+
+18. Two incompatible partition workbook layouts remain
+
+Use new ones, updated.
+
+19. Empty-population persistence remains unresolved
+
+Public data split generation and registration / loading reject any fold with empty training or testing membership.
+
+20. Managed root_data_reference.xlsx remains undefined  
+
+Defined. UPdated.
+
+21. Transfer reuse and drift metadata remain deferred
+
+Propose a recommended metadata schema.
+
+22. Identifier generation remains unspecified
+
+Updated.
+
+23. Dataset APIs are still simultaneously declared and deferred
+
+UPdated.
+Inspect my updates of contracts.md, and combine them with my answers above, and then report whether there is any remaining ambiguity or inconsistent or unconsolidated contracts for phase 4.

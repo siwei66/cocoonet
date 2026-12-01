@@ -1,0 +1,564 @@
+## Conclusion
+
+Phase 4 remains unconsolidated. The latest revision fixes the shaped-inline column numbering and removes the previous invalid dataset-map dataclasses, but it now conflicts directly with implemented Phase 1 records by changing the meaning of `SampleRecord.sources` and removing `PartitionSchedule.samples`.
+
+## 1. `SampleRecord.sources` conflicts with the implemented Phase 1 contract
+
+The updated declaration allows feature values inside `sources`:
+
+```python
+sources: tuple[SourceReference | FeatureValues, ...]
+```
+
+But the implemented record defines `sources` exclusively as logical dataset-relative file references, validated one by one as strings: [data.py](E:/swectral_new/cocoonet/src/cocoonet/_contracts/data.py:66).
+
+The new union also allows heterogeneous mixtures of paths and feature tuples in one sample.
+
+Recommendation: preserve the implemented record exactly.
+
+```python
+@dataclass(frozen=True, kw_only=True, slots=True)
+class SampleRecord:
+    sample_id: SampleId
+    sample_label: ScalarLabel
+    group: ScalarLabel
+    train_mask: int
+    test_mask: int
+    target: TargetValue
+    sources: tuple[SourceReference, ...]
+```
+
+Inline feature values belong to a Phase 4 adapter-owned representation, not `SampleRecord.sources`. That internal representation belongs in audited source code rather than `contracts.md`.
+
+## 2. `PartitionSchedule.samples` was removed
+
+The updated declaration contains only:
+
+```python
+class PartitionSchedule:
+    reference: PartitionReference
+    folds: tuple[FoldRecord, ...]
+```
+
+The implemented Phase 1 contract includes the authoritative sample collection:
+
+```python
+class PartitionSchedule:
+    reference: PartitionReference
+    samples: tuple[SampleRecord, ...]
+    folds: tuple[FoldRecord, ...]
+```
+
+The validator depends on `samples` to resolve memberships, labels, masks, targets, and groups: [data.py](E:/swectral_new/cocoonet/src/cocoonet/_contracts/data.py:223).
+
+Recommendation: retain the implemented declaration unchanged.
+
+## 3. `DatasetConfiguration.record` represents only one sample
+
+At [contracts.md](E:/swectral_new/cocoonet/contracts.md:125), the field is:
+
+```python
+record: SampleRecord
+```
+
+A dataset contains multiple samples. Changing it to `tuple[SampleRecord, ...]` would duplicate `partition_schedule.samples`.
+
+Recommendation: remove `record` entirely and use a lightweight public summary:
+
+```python
+@dataclass(frozen=True, kw_only=True, slots=True)
+class DatasetConfiguration:
+    reference: PartitionReference
+    input_kind: DatasetInputKind
+    task_kind: TaskKind
+    schema: DatasetSchema
+    configuration_source: Path
+    shape: tuple[int, ...] | None
+    feature_float_precision: FloatingPrecision
+    sample_count: int
+    fold_count: int
+```
+
+The complete sample collection and realized schedule remain internally owned and available through inspection.
+
+## 4. Public versus internal records remains unresolved
+
+`SampleRecord`, `FoldRecord`, and `PartitionSchedule` are implemented as internal component contracts but are now placed in the public declaration set.
+
+Recommendation:
+
+- Public: `DatasetConfiguration`, `DatasetSchema`, `PartitionReference`.
+- Internal: `SampleRecord`, `FoldRecord`, `PartitionSchedule`.
+- Add public inspection methods for dataset and partition tables instead of exposing large internal structures directly.
+
+Example:
+
+```python
+def inspect_dataset(self) -> pd.DataFrame | None: ...
+
+def inspect_partition_schedule(self) -> pd.DataFrame | None: ...
+```
+
+## 5. `FeatureValues` contains a nonexistent NumPy type
+
+The current `cocoonet` environment uses NumPy 2.5.4, which has no `np.float8`. Therefore this alias is not resolvable:
+
+```python
+type FeatureValues = (
+    tuple[np.float8, ...]
+    | tuple[np.float16, ...]
+    | tuple[np.float32, ...]
+    | tuple[np.float64, ...]
+)
+```
+
+Recommendation:
+
+```python
+type FloatingPrecision = Literal["float16", "float32", "float64"]
+type FeatureValue = np.float16 | np.float32 | np.float64
+type FeatureValues = tuple[FeatureValue, ...]
+```
+
+If float8 is required later, its exact format and provider must be contracted rather than using generic `np.float8`.
+
+## 6. Feature-vector length is not a `SampleRecord` invariant
+
+The statement that “FeatureValues tuples must be of the same length for one SampleRecord instance” is unclear: one record normally has one feature vector.
+
+If equal feature count across samples is required, that is a dataset-wide invariant.
+
+Recommendation: place it in the inline dataset adapter’s validation contract:
+
+```text
+Every inline sample must have exactly len(schema.feature_columns) feature values.
+When shape is configured, product(shape) must equal len(schema.feature_columns).
+```
+
+This belongs in source docstrings and tests, not in the shared `SampleRecord`.
+
+## 7. Shape ownership is contradictory
+
+The current contract has:
+
+- a dataset-global `DatasetConfiguration.shape`;
+- a dataset-global `set_dataset(shape=...)`;
+- a per-row `shape` column in both shaped-inline and file-backed tables;
+- metadata fields `shape` and `shaped_inline`.
+
+These represent competing authorities.
+
+Recommendation: use one dataset-global shape for Phase 4.
+
+```python
+shape: tuple[int, ...] | None
+```
+
+Rules:
+
+- `None`: ordinary one-dimensional inline feature vector.
+- Non-`None`: every sample is reconstructed to the same shape.
+- `product(shape)` equals the flattened feature count.
+- File input requires a shape if the file loader cannot establish one independently.
+
+Remove the per-row `shape` column and `shaped_inline` duplicate metadata. If variable per-sample shapes are required, reverse this decision and remove the global API argument.
+
+## 8. Input kind still contradicts the file-backed table
+
+`DatasetInputKind` permits:
+
+```python
+Literal["inline", "file"]
+```
+
+But [contracts.md](E:/swectral_new/cocoonet/contracts.md:165) calls the file-path layout `DatasetInputKind="tensor"`.
+
+Recommendation:
+
+- `"inline"`: X values appear directly in the configuration table.
+- `"file"`: the configuration table contains paths to tensor, array, image, or other supported X files.
+
+Rename the table description to `DatasetInputKind="file"`.
+
+## 9. `DatasetSchema` does not support multiple sample sources
+
+The implemented `SampleRecord.sources` is a tuple, but `file_source_columns` is one string.
+
+Recommended declaration:
+
+```python
+@dataclass(frozen=True, kw_only=True, slots=True)
+class DatasetSchema:
+    sample_label_column: str = "sample_label"
+    target_column: str = "y"
+    group_column: str | None = "group"
+    train_mask_column: str | None = "train_mask"
+    test_mask_column: str | None = "test_mask"
+    feature_columns: tuple[str, ...] = ()
+    file_source_columns: tuple[str, ...] = ("path",)
+```
+
+Exactly one of `feature_columns` and `file_source_columns` should be nonempty.
+
+## 10. `set_dataset()` cannot accept `DatasetSchema`
+
+The contract declares configurable column names, but the method has no `schema` argument. Therefore callers cannot use the declared schema.
+
+Recommended addition:
+
+```python
+schema: DatasetSchema = DatasetSchema()
+```
+
+Complete recommended outline:
+
+```python
+def set_dataset(
+    self,
+    path: PathInput,
+    input_kind: DatasetInputKind,
+    task_kind: TaskKind,
+    partition: PartitionConfiguration | PathInput,
+    *,
+    schema: DatasetSchema = DatasetSchema(),
+    shape: tuple[int, ...] | None = None,
+    feature_float_precision: FloatingPrecision = "float32",
+    replace: bool = False,
+) -> DatasetConfiguration: ...
+```
+
+## 11. Validation-method parameters remain ambiguous
+
+The current positional union does not define tuple element meaning and still contains spelling inconsistencies:
+
+- `skfold` versus comment `skold`
+- `groupped_validation`
+- LOGO is mentioned but absent from the literal
+- grouped train/test and grouped k-fold are implicit
+
+Recommended record:
+
+```python
+type ValidationMethod = Literal[
+    "train-test-split",
+    "k-fold",
+    "stratified-k-fold",
+    "leave-one-out",
+    "group-train-test-split",
+    "group-k-fold",
+    "leave-one-group-out",
+]
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class PartitionConfiguration:
+    method: ValidationMethod
+    n_splits: int | None = None
+    train_size: int | float | None = None
+    test_size: int | float | None = None
+    shuffle: bool = False
+    random_state: int | None = None
+```
+
+Method-specific validation remains in source.
+
+## 12. Existing partition-artifact loading is missing
+
+The roadmap requires either realizing a partition or validating an existing artifact at [roadmap.md](E:/swectral_new/cocoonet/roadmap.md:120). The API still has no partition path.
+
+Recommended argument:
+
+```python
+partition: PartitionConfiguration | PathInput
+```
+
+A `PathInput` loads the saved memberships without rerunning a splitter.
+
+## 13. `update_validation_method()` remains incomplete
+
+Problems at [contracts.md](E:/swectral_new/cocoonet/contracts.md:263):
+
+- missing `self`;
+- no resulting configuration return;
+- changes a method without explicitly replacing the authoritative schedule;
+- does not define new `partition_id` ownership.
+
+Recommended API:
+
+```python
+def update_partition(
+    self,
+    partition: PartitionConfiguration | PathInput,
+) -> DatasetConfiguration: ...
+```
+
+A newly realized schedule receives a new partition identity; an accepted existing schedule retains its persisted identity.
+
+## 14. Dataset properties remain invalid for an empty task
+
+A task can have no configured dataset, but several properties return nonoptional values. `validation_method` also returns a schedule rather than a method.
+
+Recommendation:
+
+```python
+@property
+def dataset_id(self) -> DatasetId | None: ...
+
+@property
+def dataset_source(self) -> Path | None: ...
+
+@property
+def feature_float_precision(self) -> FloatingPrecision | None: ...
+
+@property
+def partition_reference(self) -> PartitionReference | None: ...
+```
+
+Alternatively, expose only:
+
+```python
+@property
+def dataset_configuration(self) -> DatasetConfiguration | None: ...
+```
+
+## 15. `DatasetConfiguration.shape` conflicts with `set_dataset(shape=None)`
+
+The record requires:
+
+```python
+shape: tuple[int, ...]
+```
+
+The method permits `None`.
+
+Recommendation:
+
+```python
+shape: tuple[int, ...] | None
+```
+
+## 16. Return behavior remains unconsolidated
+
+Current issues:
+
+- `set_dataset()` returns `DatasetConfiguration | None` through `suppress_return`.
+- `inspect_dataset()` cannot represent no configured dataset.
+- removal always returns `None`.
+
+Recommended lightweight behavior:
+
+```python
+def set_dataset(...) -> DatasetConfiguration: ...
+
+def inspect_dataset(self) -> pd.DataFrame | None: ...
+
+def remove_dataset_configuration(self) -> DatasetConfiguration | None: ...
+```
+
+A singular setter does not need `suppress_return`.
+
+## 17. Input metadata sheet ownership is still unclear
+
+The contract describes a metadata “sheet” for the user configuration table, but `path` is not restricted to workbook formats. Ordinary CSV or Parquet inputs cannot contain a second sheet.
+
+Recommendation:
+
+- User input contains only the data table.
+- Cocoonet generates metadata in managed `root_data_reference.xlsx`.
+- Do not require a metadata sheet in the user source.
+
+## 18. Two incompatible partition workbook layouts remain
+
+The public section uses one row per fold with serialized ID and label lists at [contracts.md](E:/swectral_new/cocoonet/contracts.md:189).
+
+The persistence section uses one row per membership at [contracts.md](E:/swectral_new/cocoonet/contracts.md:612).
+
+Recommendation: keep the normalized membership layout:
+
+```text
+partition_id
+dataset_id
+fold_id
+population
+position
+sample_id
+sample_label
+```
+
+This avoids unspecified list encoding and preserves exact population order.
+
+## 19. Empty-population persistence remains unresolved
+
+The internal `FoldRecord` can represent empty populations. A membership-only workbook cannot represent a fold with no rows.
+
+Recommended Phase 4 rule:
+
+- Internal records may structurally represent empty populations.
+- Public dataset registration rejects any fold with empty training or testing membership.
+
+If empty folds must be persisted, add:
+
+```text
+folds worksheet:
+position
+fold_id
+```
+
+## 20. Managed `root_data_reference.xlsx` remains undefined
+
+The persistence section still defers the exact managed workbook. The user input layouts do not define it.
+
+Recommended worksheets:
+
+`metadata`:
+
+```text
+field
+value
+```
+
+`samples`:
+
+```text
+position
+sample_id
+sample_label
+group
+train_mask
+test_mask
+target
+```
+
+`sample_sources`:
+
+```text
+sample_id
+position
+source_reference
+```
+
+`sources`:
+
+```text
+position
+source_reference
+size_bytes
+sha256
+```
+
+Metadata should include:
+
+```text
+storage_schema_version
+cocoonet_version
+dataset_id
+task_kind
+input_kind
+feature_float_precision
+shape
+configuration_source
+sample_count
+source_count
+dataset_sha256
+```
+
+## 21. Transfer reuse and drift metadata remain deferred
+
+The roadmap assigns reusable transfer preparation to Phase 4, but the reuse-state filename and schema are still deferred.
+
+Recommended layout:
+
+```text
+dataset_for_transfer/
+  dataset_<dataset_id>/
+    transfer_manifest.csv
+    <prepared parquet files>
+```
+
+Manifest columns:
+
+```text
+artifact_position
+artifact_kind
+source_reference
+source_size_bytes
+source_sha256
+artifact_reference
+artifact_size_bytes
+artifact_sha256
+```
+
+These fields support validation before and after synchronization.
+
+## 22. Identifier generation remains unspecified
+
+`dataset_id` must already be 12 lowercase hexadecimal characters for managed worker paths. `partition_id` has no generation representation.
+
+Recommended minimum:
+
+```text
+dataset_id: 12 lowercase hexadecimal characters
+partition_id: 12 lowercase hexadecimal characters
+```
+
+Newly realized schedules receive a new partition ID; loaded schedules retain their saved ID.
+
+## 23. Dataset APIs are still simultaneously declared and deferred
+
+The dataset methods are declared, but [contracts.md](E:/swectral_new/cocoonet/contracts.md:443) still says their exact signatures and bulk forms are deferred.
+
+The roadmap also still names `EvaluationTask.add_dataset` rather than `set_dataset`.
+
+Recommendation after the declarations are approved:
+
+- Remove the dataset row from the deferred table.
+- Update the roadmap to the final public names.
+- Explicitly state that Phase 4 owns one active dataset and has no dataset bulk registry.
+
+## 24. Configuration carry-forward remains inconsistent in implementation
+
+The roadmap says configuration cloning ignores transfer files, but the current helper still copies `models_for_transfer/*`: [work_directory.py](E:/swectral_new/cocoonet/src/cocoonet/_storage/work_directory.py:323).
+
+`initialize()` also retains dataset references while creating storage without carrying the dataset-reference and partition workbooks.
+
+Recommended implemented behavior:
+
+```text
+Carry:
+- root_data_reference.xlsx
+- partition_schedules.xlsx
+- original dataset/model references
+
+Ignore:
+- models_for_transfer/*
+- dataset_for_transfer/*
+- execution progress, results, and logs
+```
+
+This requires separately approved production units, not another public API declaration.
+
+## 25. Unrelated Phase 3 dtype changes remain
+
+The working copy still changes the established model and worker DataFrame dtypes from `pandas string` to `str`. The implementation creates pandas `StringDtype` columns.
+
+Recommendation: retain `pandas string`. This is unrelated to Phase 4.
+
+## 26. Declaration imports remain inconsistent
+
+The document says imports are intentionally omitted, but the declaration block contains a partial import list while still relying on `np`, `pd`, `PathInput`, `Sequence`, and other undeclared names.
+
+Recommendation: remove the partial imports and retain the existing typed-excerpt convention.
+
+## Highest-priority corrections
+
+Before further Phase 4 API refinement:
+
+1. Restore the implemented `SampleRecord` and `PartitionSchedule` declarations exactly.
+2. Remove feature values from `SampleRecord.sources`.
+3. Decide one global-versus-per-sample shape authority.
+4. Finalize `DatasetSchema` and pass it through `set_dataset()`.
+5. Replace validation tuples with an explicit partition configuration.
+6. Select one partition workbook layout.
+7. Define `root_data_reference.xlsx` and transfer reuse metadata.
+
+No files were modified. The current uncommitted `contracts.md` changes were preserved.

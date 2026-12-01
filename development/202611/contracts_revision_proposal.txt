@@ -1,0 +1,224 @@
+## §1.1 Declaration set
+
+[Lines 14–17](E:/swectral_new/cocoonet/contracts.md:14) — Replace with:
+
+These imports identify the types used in the declaration excerpts.
+
+```python
+from dataclasses import dataclass
+from enum import StrEnum
+from pathlib import Path
+from typing import Literal, NewType, Sequence
+
+import numpy as np
+import pandas as pd
+from numpy.typing import ArrayLike
+
+from cocoonet._contracts.execution import ConsolidationState, ModelingSnapshot
+from cocoonet._storage.paths import PathInput
+```
+
+[Line 148](E:/swectral_new/cocoonet/contracts.md:148) — Replace with:
+
+The singular field name reflects the one path column in the file-backed schema.
+
+```python
+    file_source_column: str = "path"
+```
+
+[Line 158](E:/swectral_new/cocoonet/contracts.md:158) — Replace with:
+
+A dataset loaded from a Python table has no configuration-table file path.
+
+```python
+    configuration_source: Path | None
+```
+
+The shape text format belongs with the workbook cell that stores it.
+
+[Line 179](E:/swectral_new/cocoonet/contracts.md:179) — Delete.
+
+[Lines 192–193](E:/swectral_new/cocoonet/contracts.md:192) — Replace with:
+
+This states the one-file-per-sample rule and removes the obsolete `configuration_map` reference.
+
+```markdown
+`path` contains exactly one nonempty data-file path per sample.
+```
+
+The managed workbook layouts belong together in the persistence section.
+
+[Lines 195–235](E:/swectral_new/cocoonet/contracts.md:195) — Delete. The replacement workbook layouts are under §2.5.2 below.
+
+## §1.2 Root node evaluation task
+
+[Lines 261–271](E:/swectral_new/cocoonet/contracts.md:261) — Replace with:
+
+The optional return types allow each accessor to return `None` when its value is unavailable.
+
+```python
+    @property
+    def dataset_source(self) -> Path | None: ...
+
+    @property
+    def feature_float_precision(self) -> FloatingPrecision | None: ...
+
+    @property
+    def validation_method(self) -> ValidationMethod | None: ...
+
+    @property
+    def data_split_config(self) -> PartitionConfiguration | None: ...
+```
+
+[Line 283](E:/swectral_new/cocoonet/contracts.md:283) — Replace with:
+
+The `source` parameter accepts either a configuration-table path or a Python table.
+
+```python
+        source: PathInput | pd.DataFrame | ArrayLike,
+```
+
+[Lines 293–297](E:/swectral_new/cocoonet/contracts.md:293) — Replace with:
+
+The listing returns records or a DataFrame when a dataset is loaded and `None` otherwise.
+
+```python
+    def list_dataset(
+        self,
+        tabular_return: bool = False,
+        limit: int = 1000,
+    ) -> pd.DataFrame | tuple[SampleRecord, ...] | None: ...
+```
+
+[Line 306](E:/swectral_new/cocoonet/contracts.md:306) — Replace with:
+
+This preserves the positional parameter type and leaves method-specific meanings to the source docstring.
+
+```python
+        validation_method_params: tuple[float | int, float | int] | int | None = None,
+```
+
+[Line 308](E:/swectral_new/cocoonet/contracts.md:308) — Replace with:
+
+The comment identifies `save_as` as the destination for an optional user backup.
+
+```python
+        save_as: Path | str | None = None,  # Optional external backup destination.
+```
+
+## §2.1 Root working directory
+
+[After the layout block](E:/swectral_new/cocoonet/contracts.md:537) — Insert:
+
+This ties the presence of each managed workbook to its active configuration.
+
+```markdown
+`root_data_reference.xlsx` represents the active dataset.
+`partition_schedules.xlsx` represents its active split.
+Each workbook is present only while its corresponding configuration is set.
+```
+
+## §2.3 Dataset transfer preparation beside source data
+
+[After line 584](E:/swectral_new/cocoonet/contracts.md:584) — Insert this entry in the existing directory tree:
+
+Each dataset has its own transfer manifest directory.
+
+```text
+    dataset_<dataset_id>/
+      transfer_manifest.csv
+```
+
+## §2.4 Path and format variants
+
+[Line 598](E:/swectral_new/cocoonet/contracts.md:598) — Replace with:
+
+This adds an ID derivation rule for Python-table inputs and preserves the assigned ID across cloning and reloading.
+
+```markdown
+| `DatasetId` | Root assigns it when accepting a dataset configuration. | The first 12 lowercase hexadecimal characters of the SHA-256 of the original file count, sizes, and modification timestamps for file-based configuration tables, or of `original_dataset_sha256` for Python-table inputs. The assigned value is preserved on clone and reload. |
+```
+
+[Line 623](E:/swectral_new/cocoonet/contracts.md:623) — Replace with:
+
+This replaces the deferred entry with the exact transfer manifest path.
+
+```markdown
+| Transfer preparation reuse-state artifact | `dataset_for_transfer/dataset_<dataset_id>/transfer_manifest.csv` |
+```
+
+## §2.5.1 Metadata, configuration, execution CSV tables
+
+[After line 636](E:/swectral_new/cocoonet/contracts.md:636) — Insert:
+
+The manifest columns record the original dataset fingerprint alongside each prepared file’s own fingerprint.
+
+```markdown
+| `transfer_manifest.csv` | `dataset_id,original_dataset_sha256,artifact_reference,artifact_size_bytes,artifact_sha256` |
+```
+
+[After line 640](E:/swectral_new/cocoonet/contracts.md:640) — Insert:
+
+This defines the manifest’s row meaning, reference base, and digest encoding.
+
+```markdown
+Each manifest row describes one prepared transfer file. `artifact_reference` is
+relative to `dataset_for_transfer/`. `artifact_sha256` is the SHA-256 of that
+file’s bytes. SHA-256 values are stored as 64 lowercase hexadecimal characters.
+```
+
+## §2.5.2 Dataset and partition workbooks
+
+[Line 677](E:/swectral_new/cocoonet/contracts.md:677) — Replace with:
+
+This consolidates the workbook layouts and specifies how they store shape, inline Python features, source fingerprints, and ordered fold memberships.
+
+```markdown
+`root_data_reference.xlsx` and `worker_data_reference.xlsx`:
+
+| Worksheet | Ordered columns |
+| --- | --- |
+| `samples` | `sample_id`, `sample_label`, `target`, `group`, `train_mask`, `test_mask`, `source` |
+| `metadata` | `field`, `value` |
+| `original_sources` (root only) | `source`, `size_bytes`, `sha256` |
+| `inline_features` (root only, for inline Python tables) | `sample_id`, `x1`, …, `xn` |
+
+Sample IDs, labels, groups, and source references are text. Targets are text
+for classification and numeric for regression. Masks are integers `0` or `1`.
+
+In the root workbook, `source` is the resolved configuration-table path for
+inline file input, the resolved sample file path for file-backed input, or
+empty for inline Python-table input. In the worker workbook, `source` is the
+worker-local synchronized artifact path. The `inline_features` sheet stores
+feature values as round-trip decimal text at the configured precision.
+
+Metadata fields are `dataset_id`, `storage_schema_version`, `cocoonet_version`,
+`last_modified_datetime`, `input_kind`, `task_kind`, `feature_float_precision`,
+and `shape`. The `shape` cell contains tuple text such as `(3, 224, 224)` or is
+empty for `None`.
+
+Root metadata also contains `original_dataset_sha256`, the SHA-256 fingerprint
+of the original configuration table and referenced sample data. For a Python
+table, the fingerprint uses its canonical table values in place of table-file
+bytes. `original_sources` contains one row per distinct original file, with a
+byte count and the SHA-256 of its bytes.
+
+`partition_schedules.xlsx`:
+
+| Worksheet | Ordered columns |
+| --- | --- |
+| `folds` | `fold_id`, `testing_sample_ids`, `testing_sample_labels`, `training_sample_ids`, `training_sample_labels` |
+| `metadata` | `field`, `value` |
+
+The `folds` sheet contains one row per fold in schedule order, with at most
+1,000,000 fold rows. The four membership columns contain ordered, nonempty
+JSON arrays of strings. Each ID array and its corresponding label array have
+equal lengths. Each cell contains at most 32,767 characters.
+
+Metadata fields are `partition_id`, `dataset_id`, `storage_schema_version`,
+`cocoonet_version`, `last_modified_datetime`, `validation_method`, `n_splits`,
+`train_size`, `test_size`, `shuffle`, and `random_state`. The five parameter
+values are stored as JSON scalars, with `null` for an unset value.
+```
+
+The 32,767-character bound is a proposed addition required by the one-row-per-fold layout. Excel enforces it independently of the worksheet row limit. [Microsoft Excel specifications and limits](https://support.microsoft.com/en-us/excel/excel-specifications-and-limits)

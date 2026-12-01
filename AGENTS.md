@@ -37,7 +37,8 @@ The project values scientific auditability, human interpretability, transparency
 - Do not commit automatically. Suggest a commit message with scope after implementation.
 
 ### Protected files
-- Never modify `AGENTS.md` or `contracts.md`; report any necessary updates in your response instead.
+- Never modify `AGENTS.md`; report any necessary updates in your response instead.
+- Never modify `contracts.md` without explicit user permission; never approve `contracts.md` modification for me.
 
 ## 4 Development documentation boundaries and ownership
 

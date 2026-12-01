@@ -1,0 +1,77 @@
+(A) Open contract decisions that need your choice
+
+1. **Dataset and split lifecycle** — Should replacing or removing a dataset clear its active split, and must earlier parents remain resumable after their dataset or split is replaced?
+
+- Replace split - Replace the existing split including corresponding file persistence in the work dir.
+- Remove split - Remove the existing split, including corresponding file persistence in the work dir.
+- Replace dataset - Replace the existing dataset configuration for the instance and update corresponding file persistence in the work dir, keeping the all input configuration table intact, keep data source intact. Remove split at the same time, because split depends on dataset.
+- Remove dataset - Remove the existing dataset configuration for the instance and remove the corresponding file persistence in the work dir, keeping the all input configuration table intact, keep data source intact. Remove split at the same time, because split depends on dataset.
+
+2. **Source and loader boundary** — Which configuration-table and data-file formats should Phase 4 accept, how many files may each sample reference, and should relative paths resolve from the configuration table’s directory?
+
+- Configuration-table: csv, xlsx uses the first sheet, any array-like or dataframe-like table in python object with the correct identifiable schema accepted by the preset schema.
+- File per sample, permit exactly one file per sample only, cannot be empty or more than one.
+- relative path of any method or properties of EvaluationTask always resolve from the instance work dir.
+
+3. **Empty-state and listing behavior** — Should dataset and split accessors return `None` when unset, and should `list_dataset()` apply `limit` only in tabular mode?
+
+Yes. Returns None if not set. Limit only apply for tabular mode.
+
+4. **Split workbook encoding** — Should the workbook store ordered IDs and labels as JSON arrays and reject folds that exceed the XLSX cell limit, or must Phase 4 support an overflow format?
+
+No need to make a second copy. Reject a split entirely if the split leads to a fold number over 1000000 before any persistence behavior, so that the folds never exceed XLSX row limit, there is no single cell limit for xlsx. No need to support overflow format.
+
+5. **Split identity and external saving** — May independent clones allocate partition IDs within their own histories and reject conflicting imports, and should a failed `save_as` export leave the active split unchanged?
+
+`save_as` serves as a copy behavior, check the availability of save_as path, only continue to the entire operation if all path is available, so copying file to the available path should not fail. Accept the result and raise error loudly when copying still fail.
+The `save_as` creates a external copy, any furthur operations do not affect and do not include the file. You can view as if the copy does not exist. Simply ignore the copy in any furthur operation, it is for the user backup only.
+
+6. **Transfer reuse and drift evidence** — Should the root workbook retain SHA-256 fingerprints for the original sources and a separate, regenerable manifest track the prepared transfer files?
+
+Use two independent fingerprints for each, because the dataset id is invariant for one dataset, and the transfer fingerprint is set for ensuring no unexpected change happened in the process of transferring the compressed dataset, they are used for different files for different purposes.
+
+
+---
+
+
+(B) Inconsistencies inside `contracts.md`
+
+1. **Inline target header** — Which column should the inline loader require?
+   - **A.** Require `y`, as declared by `InlineDatasetSchema`.
+   - **B.** Require `target_value`, as shown in the inline input table.
+
+B. Already updated.
+
+2. **Global shape** — How should callers supply the dataset-wide shape?
+   - **A.** Accept a tuple such as `(3, 224, 224)` through `load_dataset()`, as declared by the API.
+   - **B.** Accept formatted text such as `"(3, 224, 224)"`, as stated in the input-table section.
+
+The question shows a misinterpretation of both design. For console input and internal use and storage, always use standard tuple for shape.
+However, you cannot save tuple to the xlsx cell, so the content you read from the file will be str as stated in input-table. You must validate and parse the tuple text to python tuple to use it in `load_dataset()`.
+
+3. **Split configuration** — Which form should `split_data()` accept?
+   - **A.** Accept a `PartitionConfiguration` record with named fields.
+   - **B.** Accept `validation_method` and positional `validation_method_params` as separate arguments.
+
+B. `PartitionConfiguration` is not a public API but only for user checking, users will not define a `PartitionConfiguration` instance themselves, so never require users to provide `PartitionConfiguration`.
+
+4. **Dataset listing** — Which field should supply the data returned by `list_dataset()`?
+   - **A.** Build the listing from `DatasetConfiguration.records`, as declared by the current record.
+   - **B.** Restore `configuration_map` as a separate field and return its contents, as described by the listing comment.
+
+A. Forget `configuration_map`, they are the same thing defined in different names, now use the conceptual name records instead of map.
+
+5. **Declaration imports** — Should the typed excerpts include imports?
+   - **A.** Omit imports, as stated in the section introduction.
+   - **B.** Include imports and complete the partial import block already shown.
+
+I updated the declaration. Imports in contracts serve as a clarification of the definition, you can follow if it is suitable or adapt and follow. You should of course complete it if you use, the contract imports are for interpretation only.
+
+
+
+======================================================================================================
+
+
+
+3. Settled behavior that requires implementation and test revisions
+
