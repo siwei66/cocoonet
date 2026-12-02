@@ -1,12 +1,118 @@
 """Tests for root-side dataset source acquisition."""
 
+from dataclasses import FrozenInstanceError, fields
+from inspect import Parameter, signature
 from pathlib import Path, PurePath
 
 import numpy as np
 import pandas as pd
 import pytest
 
-from cocoonet._dataset import read_dataset_source
+from cocoonet._dataset import (
+    FileDatasetSchema,
+    InlineDatasetSchema,
+    read_dataset_source,
+)
+
+
+def test_inline_dataset_schema_has_exact_contracted_defaults() -> None:
+    """Expose the fixed inline table schema and its empty feature selection."""
+    schema = InlineDatasetSchema()
+
+    assert tuple(field.name for field in fields(schema)) == (
+        "sample_label_column",
+        "target_column",
+        "group_column",
+        "train_mask_column",
+        "test_mask_column",
+        "feature_columns",
+    )
+    assert schema == InlineDatasetSchema(
+        sample_label_column="sample_label",
+        target_column="target_value",
+        group_column="group",
+        train_mask_column="train_mask",
+        test_mask_column="test_mask",
+        feature_columns=(),
+    )
+
+
+def test_inline_dataset_schema_preserves_explicit_columns() -> None:
+    """Preserve an explicitly derived inline feature-column sequence."""
+    schema = InlineDatasetSchema(
+        group_column=None,
+        train_mask_column=None,
+        test_mask_column=None,
+        feature_columns=("x1", "x2", "x3"),
+    )
+
+    assert schema.group_column is None
+    assert schema.train_mask_column is None
+    assert schema.test_mask_column is None
+    assert schema.feature_columns == ("x1", "x2", "x3")
+
+
+def test_inline_dataset_schema_is_frozen_slotted_and_keyword_only() -> None:
+    """Keep the schema immutable, compact, and explicit."""
+    schema = InlineDatasetSchema()
+
+    assert not hasattr(schema, "__dict__")
+    assert all(
+        parameter.kind is Parameter.KEYWORD_ONLY for parameter in signature(InlineDatasetSchema).parameters.values()
+    )
+
+    with pytest.raises(FrozenInstanceError):
+        schema.__setattr__("feature_columns", ("x1",))
+
+
+def test_file_dataset_schema_has_exact_contracted_defaults() -> None:
+    """Expose the fixed file-backed dataset configuration schema."""
+    schema = FileDatasetSchema()
+
+    assert tuple(field.name for field in fields(schema)) == (
+        "sample_label_column",
+        "target_column",
+        "group_column",
+        "train_mask_column",
+        "test_mask_column",
+        "file_source_column",
+    )
+    assert schema == FileDatasetSchema(
+        sample_label_column="sample_label",
+        target_column="target_value",
+        group_column="group",
+        train_mask_column="train_mask",
+        test_mask_column="test_mask",
+        file_source_column="path",
+    )
+
+
+def test_file_dataset_schema_preserves_explicit_columns() -> None:
+    """Preserve explicitly derived metadata and file-source columns."""
+    schema = FileDatasetSchema(
+        group_column=None,
+        train_mask_column=None,
+        test_mask_column=None,
+        file_source_column="source_path",
+    )
+
+    assert schema.group_column is None
+    assert schema.train_mask_column is None
+    assert schema.test_mask_column is None
+    assert schema.file_source_column == "source_path"
+
+
+def test_file_dataset_schema_is_frozen_slotted_and_keyword_only() -> None:
+    """Keep the schema immutable, compact, and explicit."""
+    schema = FileDatasetSchema()
+
+    assert not hasattr(schema, "__dict__")
+    assert all(
+        parameter.kind is Parameter.KEYWORD_ONLY for parameter in signature(FileDatasetSchema).parameters.values()
+    )
+
+    with pytest.raises(FrozenInstanceError):
+        schema.__setattr__("file_source_column", "source_path")
 
 
 def test_read_dataset_source_copies_dataframe_without_standardizing() -> None:
