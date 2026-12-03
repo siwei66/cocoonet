@@ -14,6 +14,7 @@ from cocoonet._dataset import (
     FileDatasetSchema,
     InlineDatasetSchema,
     parse_tensor_shape,
+    prepare_dataset_reference,
     read_dataset_source,
     standardize_dataset_source,
 )
@@ -285,6 +286,73 @@ def test_standardize_dataset_source_rejects_invalid_file_cells(field: str, inval
 
     with pytest.raises(ValueError, match=field):
         standardize_dataset_source(pd.DataFrame([row]), input_kind="file", task_kind="regression")
+
+
+def test_prepare_dataset_reference_resolves_file_paths_in_row_order(tmp_path: Path) -> None:
+    """Resolve relative and absolute sources independently of DataFrame index values."""
+    source_dir = tmp_path / "sources"
+    source_dir.mkdir()
+    configuration_source = source_dir / "dataset.csv"
+    first = source_dir / "first.csv"
+    second = tmp_path / "second.csv"
+    first.write_text("x\n1\n", encoding="utf-8")
+    second.write_text("x\n2\n", encoding="utf-8")
+    source = pd.DataFrame(
+        {
+            "sample_label": ["b", "a", "c"],
+            "target_value": [2.0, 1.0, 3.0],
+            "path": [str(second), first.name, first.name],
+        },
+        index=[90, 2, 90],
+    )
+    source.to_csv(configuration_source, index=False)
+    table, schema = standardize_dataset_source(source, input_kind="file", task_kind="regression")
+
+    references = prepare_dataset_reference(
+        table, schema, work_dir=tmp_path / "managed", configuration_source=configuration_source
+    )
+
+    assert list(references.items()) == [
+        ("1", second.resolve()),
+        ("2", first.resolve()),
+        ("3", first.resolve()),
+    ]
+
+
+def test_prepare_dataset_reference_uses_inline_table_provenance(tmp_path: Path) -> None:
+    """Associate inline rows with their original file when one exists."""
+    source = pd.DataFrame({"sample_label": ["a", "b"], "target_value": [1.0, 2.0], "x1": [3.0, 4.0]})
+    configuration_source = tmp_path / "dataset.csv"
+    source.to_csv(configuration_source, index=False)
+    table, schema = standardize_dataset_source(source, input_kind="inline", task_kind="regression")
+    work_dir = tmp_path / "managed"
+
+    assert prepare_dataset_reference(table, schema, work_dir=work_dir) == {}
+    assert prepare_dataset_reference(
+        table, schema, work_dir=work_dir, configuration_source=configuration_source
+    ) == dict.fromkeys(("1", "2"), configuration_source.resolve())
+
+
+def test_prepare_dataset_reference_rejects_missing_sample_file(tmp_path: Path) -> None:
+    """Identify the sample whose physical source is missing."""
+    source = pd.DataFrame({"sample_label": ["a"], "target_value": [1.0], "path": [str(tmp_path / "missing.csv")]})
+    table, schema = standardize_dataset_source(source, input_kind="file", task_kind="regression")
+
+    with pytest.raises(ValueError, match="Source for sample 1 is not a regular file"):
+        prepare_dataset_reference(table, schema, work_dir=tmp_path / "managed")
+
+
+def test_prepare_dataset_reference_rejects_sample_file_inside_work_dir(tmp_path: Path) -> None:
+    """Enforce the existing ownership boundary for each sample file."""
+    work_dir = tmp_path / "managed"
+    work_dir.mkdir()
+    sample_file = work_dir / "sample.csv"
+    sample_file.write_text("x\n1\n", encoding="utf-8")
+    source = pd.DataFrame({"sample_label": ["a"], "target_value": [1.0], "path": [str(sample_file)]})
+    table, schema = standardize_dataset_source(source, input_kind="file", task_kind="regression")
+
+    with pytest.raises(ValueError, match="must not equal or be contained within"):
+        prepare_dataset_reference(table, schema, work_dir=work_dir)
 
 
 def test_read_dataset_source_copies_dataframe_without_standardizing() -> None:

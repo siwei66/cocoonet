@@ -11,8 +11,8 @@ import pandas as pd
 from numpy.typing import ArrayLike
 
 from cocoonet._contracts.data import SampleRecord
-from cocoonet._contracts.identity import DatasetId
-from cocoonet._storage.paths import PathInput
+from cocoonet._contracts.identity import DatasetId, SampleId
+from cocoonet._storage.paths import PathInput, validate_dataset_source_ownership
 from cocoonet._type_validation import validate_args
 
 type DatasetInputKind = Literal["inline", "file"]
@@ -315,6 +315,77 @@ def standardize_dataset_source(  # noqa: C901
         else FileDatasetSchema(group_column=group, train_mask_column=train_mask, test_mask_column=test_mask)
     )
     return normalized, schema
+
+
+@validate_args
+def prepare_dataset_reference(
+    table: pd.DataFrame,
+    schema: InlineDatasetSchema | FileDatasetSchema,
+    /,
+    *,
+    work_dir: Path,
+    configuration_source: Path | None = None,
+) -> dict[SampleId, Path]:
+    """Associate standardized dataset rows with their physical source files.
+
+    Parameters
+    ----------
+    table : pandas.DataFrame
+        Standardized source table in the row order used to assign sample IDs.
+    schema : InlineDatasetSchema or FileDatasetSchema
+        Schema returned when standardizing the table.
+    work_dir : pathlib.Path
+        Managed root working directory. Source files must be outside it.
+    configuration_source : pathlib.Path or None, default=None
+        Original configuration table file, or ``None`` for an in-memory table.
+        Relative sample paths are interpreted beside the resolved configuration
+        file when supplied and relative to the current directory otherwise.
+
+    Returns
+    -------
+    dict[SampleId, pathlib.Path]
+        Resolved source files keyed by one-based sample IDs in row order.
+        For an in-memory inline table, the mapping is empty.
+
+    Raises
+    ------
+    TypeError
+        If an argument is outside its declared type.
+    ValueError
+        If a source is inside managed root storage or is not a regular file.
+    StorageError
+        If a path cannot be physically resolved.
+    OSError
+        If source file inspection fails.
+
+    Notes
+    -----
+    Multiple samples may reference the same physical file. Use the paired
+    table and schema returned by source standardization.
+
+    Node usage scope: Root - Establishes physical source provenance for the
+    root dataset reference.
+    """
+    base_dir = Path.cwd()
+    if configuration_source is not None:
+        work_dir, configuration_source = validate_dataset_source_ownership(work_dir, configuration_source)
+        if not configuration_source.is_file():
+            raise ValueError(f"Dataset configuration source is not a regular file: {str(configuration_source)!r}.")
+        base_dir = configuration_source.parent
+
+    if isinstance(schema, InlineDatasetSchema):
+        if configuration_source is None:
+            return {}
+        return {SampleId(str(number)): configuration_source for number in range(1, len(table) + 1)}
+
+    # Enumerate row order because DataFrame index values are user data, independent of sample IDs.
+    references: dict[SampleId, Path] = {}
+    for number, source in enumerate(table[schema.file_source_column], start=1):
+        _, physical_path = validate_dataset_source_ownership(work_dir, base_dir / source)
+        if not physical_path.is_file():
+            raise ValueError(f"Source for sample {number} is not a regular file: {str(physical_path)!r}.")
+        references[SampleId(str(number))] = physical_path
+    return references
 
 
 def read_dataset_source(
