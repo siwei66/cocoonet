@@ -3,11 +3,17 @@
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 import pandas as pd
 from numpy.typing import ArrayLike
 
+from cocoonet._contracts.data import SampleRecord
+from cocoonet._contracts.identity import DatasetId
 from cocoonet._storage.paths import PathInput
+
+type DatasetInputKind = Literal["inline", "file"]
+type FloatingPrecision = Literal["float16", "float32", "float64"]
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
@@ -89,6 +95,53 @@ class FileDatasetSchema:
     train_mask_column: str | None = "train_mask"
     test_mask_column: str | None = "test_mask"
     file_source_column: str = "path"
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class DatasetConfiguration:
+    """Describe one standardized prospective dataset configuration.
+
+    Parameters
+    ----------
+    dataset_id : DatasetId
+        Root-assigned identity for the accepted dataset configuration.
+    input_kind : DatasetInputKind
+        Whether sample features are stored inline or referenced by file.
+    task_kind : Literal["regression", "classification"]
+        Scientific task associated with every sample target.
+    shape : tuple[int, ...] | None
+        Dataset-wide sample feature shape, or ``None`` for an unshaped inline
+        feature vector.
+    schema : InlineDatasetSchema | FileDatasetSchema
+        Standardized source-table schema corresponding to ``input_kind``.
+    configuration_source : pathlib.Path | None
+        User-owned configuration-table path, or ``None`` when the table
+        originated from an in-memory Python value.
+    floating_precision : FloatingPrecision
+        Precision selected for standardized features and transfer preparation.
+    records : tuple[SampleRecord, ...]
+        Ordered standardized sample records preserving configuration-table row
+        order.
+
+    Notes
+    -----
+    Construction preserves a candidate configuration without validating field
+    associations. Dataset identity derivation, schema-kind agreement, shape
+    validation, sample validation, and source ownership belong to their
+    respective Phase 4 boundaries.
+
+    Node usage scope: Root - Carries a standardized prospective dataset before
+    registration and partition preparation.
+    """
+
+    dataset_id: DatasetId
+    input_kind: DatasetInputKind
+    task_kind: Literal["regression", "classification"]
+    shape: tuple[int, ...] | None
+    schema: InlineDatasetSchema | FileDatasetSchema
+    configuration_source: Path | None
+    floating_precision: FloatingPrecision
+    records: tuple[SampleRecord, ...]
 
 
 def read_dataset_source(

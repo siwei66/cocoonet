@@ -8,7 +8,9 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from cocoonet._contracts.identity import DatasetId
 from cocoonet._dataset import (
+    DatasetConfiguration,
     FileDatasetSchema,
     InlineDatasetSchema,
     read_dataset_source,
@@ -113,6 +115,85 @@ def test_file_dataset_schema_is_frozen_slotted_and_keyword_only() -> None:
 
     with pytest.raises(FrozenInstanceError):
         schema.__setattr__("file_source_column", "source_path")
+
+
+def test_dataset_configuration_preserves_exact_contracted_fields() -> None:
+    """Preserve the complete standardized prospective dataset description."""
+    schema = InlineDatasetSchema(feature_columns=("x1", "x2"))
+    source = Path("dataset.csv")
+    configuration = DatasetConfiguration(
+        dataset_id=DatasetId("0123456789ab"),
+        input_kind="inline",
+        task_kind="classification",
+        shape=(2,),
+        schema=schema,
+        configuration_source=source,
+        floating_precision="float32",
+        records=(),
+    )
+
+    assert tuple(field.name for field in fields(configuration)) == (
+        "dataset_id",
+        "input_kind",
+        "task_kind",
+        "shape",
+        "schema",
+        "configuration_source",
+        "floating_precision",
+        "records",
+    )
+    assert configuration.dataset_id == "0123456789ab"
+    assert configuration.input_kind == "inline"
+    assert configuration.task_kind == "classification"
+    assert configuration.shape == (2,)
+    assert configuration.schema is schema
+    assert configuration.configuration_source is source
+    assert configuration.floating_precision == "float32"
+    assert configuration.records == ()
+
+
+def test_dataset_configuration_accepts_file_schema() -> None:
+    """Represent the contracted file-backed configuration variant."""
+    schema = FileDatasetSchema()
+    configuration = DatasetConfiguration(
+        dataset_id=DatasetId("abcdef012345"),
+        input_kind="file",
+        task_kind="regression",
+        shape=(3, 4),
+        schema=schema,
+        configuration_source=None,
+        floating_precision="float64",
+        records=(),
+    )
+
+    assert configuration.input_kind == "file"
+    assert configuration.task_kind == "regression"
+    assert configuration.shape == (3, 4)
+    assert configuration.schema is schema
+    assert configuration.configuration_source is None
+    assert configuration.floating_precision == "float64"
+
+
+def test_dataset_configuration_is_frozen_slotted_and_keyword_only() -> None:
+    """Keep the dataset configuration immutable, compact, and explicit."""
+    configuration = DatasetConfiguration(
+        dataset_id=DatasetId("0123456789ab"),
+        input_kind="inline",
+        task_kind="regression",
+        shape=None,
+        schema=InlineDatasetSchema(),
+        configuration_source=None,
+        floating_precision="float16",
+        records=(),
+    )
+
+    assert not hasattr(configuration, "__dict__")
+    assert all(
+        parameter.kind is Parameter.KEYWORD_ONLY for parameter in signature(DatasetConfiguration).parameters.values()
+    )
+
+    with pytest.raises(FrozenInstanceError):
+        configuration.__setattr__("shape", (1,))
 
 
 def test_read_dataset_source_copies_dataframe_without_standardizing() -> None:
