@@ -13,7 +13,9 @@ from cocoonet._dataset import (
     DatasetConfiguration,
     FileDatasetSchema,
     InlineDatasetSchema,
+    parse_tensor_shape,
     read_dataset_source,
+    standardize_dataset_source,
 )
 
 
@@ -194,6 +196,95 @@ def test_dataset_configuration_is_frozen_slotted_and_keyword_only() -> None:
 
     with pytest.raises(FrozenInstanceError):
         configuration.__setattr__("shape", (1,))
+
+
+@pytest.mark.parametrize(
+    ("shape", "expected"),
+    [((3, 224, 224), (3, 224, 224)), ("(3, 224, 224)", (3, 224, 224)), ("(5,)", (5,)), ("", None), (None, None)],
+)
+def test_parse_tensor_shape_preserves_dimensions(
+    shape: tuple[object, ...] | str | None,
+    expected: tuple[int, ...] | None,
+) -> None:
+    """Normalize Python and workbook shapes without changing dimension order."""
+    assert parse_tensor_shape(shape) == expected
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [(), "(5)", "[3, 4]", "(3,", (3, 0), "(-1,)", (3, 2.5), "(True,)", ("3",)],
+)
+def test_parse_tensor_shape_rejects_invalid_dimensions_or_text(shape: tuple[object, ...] | str) -> None:
+    """Reject malformed text and shapes outside the positive-integer tuple domain."""
+    with pytest.raises(ValueError, match="positive integers"):
+        parse_tensor_shape(shape)
+
+
+def test_standardize_dataset_source_normalizes_positional_inline_table() -> None:
+    """Preserve sample associations while converting masks and inline features."""
+    source = pd.DataFrame(
+        [["002", "NA", "g", "1", "0", "2.5"], ["001", "B", "g", "0", "1", "1.5"]],
+        index=[8, 3],
+    )
+
+    normalized, schema = standardize_dataset_source(
+        source, input_kind="inline", task_kind="classification", floating_precision="float32"
+    )
+
+    expected = pd.DataFrame(
+        {
+            "sample_label": ["002", "001"],
+            "target_value": ["NA", "B"],
+            "group": ["g", "g"],
+            "train_mask": np.array([1, 0], dtype="int64"),
+            "test_mask": np.array([0, 1], dtype="int64"),
+            "x1": np.array([2.5, 1.5], dtype="float32"),
+        },
+        index=[8, 3],
+    )
+    pd.testing.assert_frame_equal(normalized, expected)
+    assert schema == InlineDatasetSchema(feature_columns=("x1",))
+    assert tuple(source.columns) == tuple(range(6))
+    assert source.iat[0, 3] == "1"
+
+
+def test_standardize_dataset_source_preserves_file_paths_and_missing_metadata() -> None:
+    """Keep raw file references and describe absent optional columns."""
+    source = pd.DataFrame(
+        {"sample_label": ["sample-a"], "target_value": ["2.5"], "path": ["measurements/sample-a.csv"]}
+    )
+
+    normalized, schema = standardize_dataset_source(source, input_kind="file", task_kind="regression")
+
+    expected = source.astype({"target_value": "float64"})
+    pd.testing.assert_frame_equal(normalized, expected)
+    assert schema == FileDatasetSchema(group_column=None, train_mask_column=None, test_mask_column=None)
+
+
+def test_standardize_dataset_source_rejects_nonconsecutive_inline_features() -> None:
+    """Reject feature names that would make positional associations ambiguous."""
+    source = pd.DataFrame({"sample_label": ["a"], "target_value": ["yes"], "x2": [1.0]})
+
+    with pytest.raises(ValueError, match="ordered inline schema"):
+        standardize_dataset_source(source, input_kind="inline", task_kind="classification")
+
+
+@pytest.mark.parametrize(
+    ("field", "invalid"),
+    [("train_mask", True), ("target_value", "inf"), ("path", "")],
+)
+def test_standardize_dataset_source_rejects_invalid_file_cells(field: str, invalid: object) -> None:
+    """Reject boolean masks, nonfinite targets, and empty file references."""
+    row: dict[str, object] = {
+        "sample_label": "a",
+        "target_value": 1.0,
+        "train_mask": 1,
+        "path": "measurements/a.csv",
+    }
+    row[field] = invalid
+
+    with pytest.raises(ValueError, match=field):
+        standardize_dataset_source(pd.DataFrame([row]), input_kind="file", task_kind="regression")
 
 
 def test_read_dataset_source_copies_dataframe_without_standardizing() -> None:

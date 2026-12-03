@@ -1,16 +1,19 @@
 """Root-side dataset source acquisition."""
 
 import os
+from ast import literal_eval
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+import numpy as np
 import pandas as pd
 from numpy.typing import ArrayLike
 
 from cocoonet._contracts.data import SampleRecord
 from cocoonet._contracts.identity import DatasetId
 from cocoonet._storage.paths import PathInput
+from cocoonet._type_validation import validate_args
 
 type DatasetInputKind = Literal["inline", "file"]
 type FloatingPrecision = Literal["float16", "float32", "float64"]
@@ -142,6 +145,176 @@ class DatasetConfiguration:
     configuration_source: Path | None
     floating_precision: FloatingPrecision
     records: tuple[SampleRecord, ...]
+
+
+@validate_args
+def parse_tensor_shape(shape: tuple[object, ...] | str | None, /) -> tuple[int, ...] | None:
+    """Parse a configured tensor shape or its persisted tuple text.
+
+    Parameters
+    ----------
+    shape : tuple of object or str or None
+        A Python shape tuple, tuple text from a dataset reference workbook,
+        or an empty string or ``None`` for an unspecified shape.
+
+    Returns
+    -------
+    tuple of int or None
+        Positive integer dimensions in their original order, or ``None``.
+
+    Raises
+    ------
+    TypeError
+        If the input is outside the declared types.
+    ValueError
+        If text is malformed or the shape is empty or contains a dimension
+        other than a positive integer.
+
+    Notes
+    -----
+    Dataset registration checks whether the input kind requires a shape and
+    whether the dimensions agree with the sample features.
+
+    Node usage scope: Shared - Parses shape metadata used by dataset
+    configuration and dataset reference workbooks.
+    """
+    if shape is None or shape == "":
+        return None
+
+    # Decode the workbook representation before applying the same dimension rules to both inputs.
+    dimensions: object = shape
+    if isinstance(shape, str):
+        try:
+            dimensions = literal_eval(shape)
+        except (SyntaxError, ValueError) as error:
+            raise ValueError("Shape text must contain a tuple of positive integers.") from error
+
+    if not isinstance(dimensions, tuple) or not dimensions:
+        raise ValueError("Shape must be a nonempty tuple of positive integers.")
+
+    # Reject boolean values because eligibility flags are distinct from tensor dimensions.
+    if any(type(dimension) is not int or dimension < 1 for dimension in dimensions):
+        raise ValueError("Shape dimensions must be positive integers.")
+
+    return dimensions
+
+
+@validate_args
+def standardize_dataset_source(  # noqa: C901
+    table: pd.DataFrame,
+    /,
+    *,
+    input_kind: DatasetInputKind,
+    task_kind: Literal["regression", "classification"],
+    floating_precision: FloatingPrecision = "float32",
+) -> tuple[pd.DataFrame, InlineDatasetSchema | FileDatasetSchema]:
+    """Normalize one acquired dataset table and describe its columns.
+
+    Parameters
+    ----------
+    table : pandas.DataFrame
+        Acquired table with canonical column names in contract order, or
+        default positional columns containing every metadata field.
+    input_kind : DatasetInputKind
+        Select consecutive inline feature columns or a single file path column.
+    task_kind : {"regression", "classification"}
+        Select numeric or text targets.
+    floating_precision : FloatingPrecision, default="float32"
+        Precision of inline features. Regression targets use float64.
+
+    Returns
+    -------
+    tuple[pandas.DataFrame, InlineDatasetSchema | FileDatasetSchema]
+        An independent table in source row order and the schema describing
+        its present columns. Omitted metadata columns are represented by
+        ``None`` in the schema.
+
+    Raises
+    ------
+    TypeError
+        If an argument is outside its declared type.
+    ValueError
+        If the layout is invalid, the table is empty, or a cell cannot be
+        represented in its required text, mask, or numeric domain.
+
+    Notes
+    -----
+    Acquisition supplies the original cell values. Dataset association assigns
+    sample identities and resolves file paths. Dataset registration validates
+    shape and applies the policy for absent metadata.
+
+    Node usage scope: Root - Standardizes a dataset table before association.
+    """
+    if table.empty:
+        raise ValueError("Dataset source table must contain at least one sample and one column.")
+
+    # Positional inputs have no names to distinguish omitted metadata from payload columns.
+    columns = tuple(table.columns)
+    positional = isinstance(table.columns, pd.RangeIndex) and columns == tuple(range(len(columns)))
+    optional = ("group", "train_mask", "test_mask")
+    present = tuple(name for name in optional if positional or name in columns)
+    metadata = ("sample_label", "target_value", *present)
+    feature_count = len(columns) - len(metadata)
+    payload = tuple(f"x{index}" for index in range(1, feature_count + 1)) if input_kind == "inline" else ("path",)
+    expected = (*metadata, *payload)
+    if not payload or len(columns) != len(expected) or (not positional and columns != expected):
+        raise ValueError(f"Dataset source columns must match the ordered {input_kind} schema.")
+
+    normalized = table.copy()
+    normalized.columns = list(expected)
+
+    # Preserve text and check path presence before later filesystem association.
+    text_columns = ["sample_label", *(name for name in ("group", "path") if name in expected)]
+    if task_kind == "classification":
+        text_columns.append("target_value")
+    for column in text_columns:
+        require_content = column == "path"
+        if not all(isinstance(value, str) and (bool(value) or not require_content) for value in normalized[column]):
+            raise ValueError(f"{column} must contain {'nonempty paths' if require_content else 'text'}.")
+
+    # Mixed positional arrays may carry masks as text. Accept only the two exact mask values.
+    for column in (name for name in present if name != "group"):
+        masks = normalized[column]
+        valid = masks.map(
+            lambda value: isinstance(value, (str, int, np.integer))
+            and not isinstance(value, bool)
+            and value in (0, 1, "0", "1")
+        )
+        if not valid.all():
+            raise ValueError(f"{column} must contain only integer masks 0 or 1.")
+        normalized[column] = masks.astype("int64")
+
+    # Use one conversion per numeric column and keep feature precision separate from target precision.
+    numeric_columns = list(payload) if input_kind == "inline" else []
+    if task_kind == "regression":
+        numeric_columns.insert(0, "target_value")
+    for column in numeric_columns:
+        values = normalized[column]
+        valid = values.map(
+            lambda value: isinstance(value, (str, int, float, np.integer, np.floating)) and not isinstance(value, bool)
+        )
+        if not valid.all():
+            raise ValueError(f"{column} must contain real numeric values.")
+        dtype = "float64" if column == "target_value" else floating_precision
+        normalized[column] = values.astype(dtype)
+
+    if task_kind == "regression" and not np.isfinite(normalized["target_value"]).all():
+        raise ValueError("target_value must contain finite regression targets.")
+
+    group = "group" if "group" in present else None
+    train_mask = "train_mask" if "train_mask" in present else None
+    test_mask = "test_mask" if "test_mask" in present else None
+    schema: InlineDatasetSchema | FileDatasetSchema = (
+        InlineDatasetSchema(
+            group_column=group,
+            train_mask_column=train_mask,
+            test_mask_column=test_mask,
+            feature_columns=payload,
+        )
+        if input_kind == "inline"
+        else FileDatasetSchema(group_column=group, train_mask_column=train_mask, test_mask_column=test_mask)
+    )
+    return normalized, schema
 
 
 def read_dataset_source(
