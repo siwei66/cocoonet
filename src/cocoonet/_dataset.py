@@ -10,8 +10,8 @@ import numpy as np
 import pandas as pd
 from numpy.typing import ArrayLike
 
-from cocoonet._contracts.data import SampleRecord
-from cocoonet._contracts.identity import DatasetId, SampleId
+from cocoonet._contracts.data import SampleRecord, validate_sample_record
+from cocoonet._contracts.identity import DatasetId, SampleId, ScalarLabel
 from cocoonet._storage.paths import PathInput, validate_dataset_source_ownership
 from cocoonet._type_validation import validate_args
 
@@ -386,6 +386,74 @@ def prepare_dataset_reference(
             raise ValueError(f"Source for sample {number} is not a regular file: {str(physical_path)!r}.")
         references[SampleId(str(number))] = physical_path
     return references
+
+
+@validate_args
+def validate_dataset_association(
+    configuration: DatasetConfiguration,
+    physical_sources: dict[SampleId, Path],
+    /,
+) -> None:
+    """Check that standardized sample records agree with prepared source references.
+
+    Parameters
+    ----------
+    configuration : DatasetConfiguration
+        Candidate configuration with records in normalized table row order
+        and a resolved configuration source when supplied.
+    physical_sources : dict[SampleId, pathlib.Path]
+        Resolved source mapping returned by dataset reference preparation.
+
+    Raises
+    ------
+    TypeError
+        If an argument or sample field has an invalid runtime type.
+    ValueError
+        If the schema, records, or source mapping disagree, or a sample
+        record fails its value checks.
+
+    Notes
+    -----
+    The configuration must originate from a nonempty standardized table.
+    Filesystem ownership and existence checks occur during preparation.
+    This check compares the resulting paths and associations in memory.
+
+    Node usage scope: Root - Checks sample and source alignment before dataset registration.
+    """
+    file_backed = configuration.input_kind == "file"
+    expected_schema = FileDatasetSchema if file_backed else InlineDatasetSchema
+    if not isinstance(configuration.schema, expected_schema):
+        raise ValueError("Dataset schema must match input_kind.")
+
+    # Physical provenance is present for every sample or absent for the whole in-memory inline table.
+    expected_ids = tuple(SampleId(str(number)) for number in range(1, len(configuration.records) + 1))
+    configuration_source = configuration.configuration_source
+    source_ids = set(expected_ids) if file_backed or configuration_source is not None else set()
+    if physical_sources.keys() != source_ids:
+        raise ValueError("Physical source keys must match the sample IDs requiring file provenance.")
+
+    if not file_backed and any(path != configuration_source for path in physical_sources.values()):
+        raise ValueError("Inline sample provenance must match the configuration source.")
+
+    # Keep label matching and logical file lookup unambiguous across the complete dataset.
+    labels: set[ScalarLabel] = set()
+    logical_paths: dict[str, Path] = {}
+    for expected_id, record in zip(expected_ids, configuration.records, strict=True):
+        validate_sample_record(record)
+        if record.sample_id != expected_id:
+            raise ValueError(f"Expected sample_id {expected_id!r} in row order, got {record.sample_id!r}.")
+        if record.sample_label in labels:
+            raise ValueError(f"Duplicate sample_label {record.sample_label!r}.")
+        labels.add(record.sample_label)
+
+        if isinstance(record.sources, str) != file_backed:
+            raise ValueError(f"Sample {expected_id!r} payload must match input_kind.")
+
+        if isinstance(record.sources, str):
+            physical_path = physical_sources[expected_id]
+            previous_path = logical_paths.setdefault(record.sources, physical_path)
+            if previous_path != physical_path:
+                raise ValueError(f"Logical source {record.sources!r} refers to multiple physical files.")
 
 
 def read_dataset_source(

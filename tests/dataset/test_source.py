@@ -1,6 +1,6 @@
 """Tests for root-side dataset source acquisition."""
 
-from dataclasses import FrozenInstanceError, fields
+from dataclasses import FrozenInstanceError, fields, replace
 from inspect import Parameter, signature
 from pathlib import Path, PurePath
 
@@ -8,7 +8,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from cocoonet._contracts.identity import DatasetId
+from cocoonet._contracts.data import SampleRecord
+from cocoonet._contracts.identity import DatasetId, SampleId
 from cocoonet._dataset import (
     DatasetConfiguration,
     FileDatasetSchema,
@@ -17,6 +18,7 @@ from cocoonet._dataset import (
     prepare_dataset_reference,
     read_dataset_source,
     standardize_dataset_source,
+    validate_dataset_association,
 )
 
 
@@ -353,6 +355,113 @@ def test_prepare_dataset_reference_rejects_sample_file_inside_work_dir(tmp_path:
 
     with pytest.raises(ValueError, match="must not equal or be contained within"):
         prepare_dataset_reference(table, schema, work_dir=work_dir)
+
+
+@pytest.fixture
+def file_dataset_configuration() -> DatasetConfiguration:
+    """Return two records that share one logical file reference."""
+    return DatasetConfiguration(
+        dataset_id=DatasetId("0123456789ab"),
+        input_kind="file",
+        task_kind="regression",
+        shape=(1,),
+        schema=FileDatasetSchema(),
+        configuration_source=None,
+        floating_precision="float32",
+        records=tuple(
+            SampleRecord(
+                sample_id=SampleId(str(number)),
+                sample_label=label,
+                group="group-a",
+                train_mask=1,
+                test_mask=1,
+                target=float(number),
+                sources="measurements/shared.csv",
+            )
+            for number, label in enumerate(("a", "b"), start=1)
+        ),
+    )
+
+
+def test_validate_dataset_association_accepts_shared_source(
+    file_dataset_configuration: DatasetConfiguration, tmp_path: Path
+) -> None:
+    """Accept ID-keyed provenance in any mapping order when the shared path agrees."""
+    path = tmp_path / "shared.csv"
+    validate_dataset_association(file_dataset_configuration, {SampleId("2"): path, SampleId("1"): path})
+
+
+def test_validate_dataset_association_rejects_reordered_records(
+    file_dataset_configuration: DatasetConfiguration, tmp_path: Path
+) -> None:
+    """Reject records whose sample IDs disagree with normalized row order."""
+    path = tmp_path / "shared.csv"
+    reordered = replace(file_dataset_configuration, records=file_dataset_configuration.records[::-1])
+
+    with pytest.raises(ValueError, match="Expected sample_id '1'"):
+        validate_dataset_association(reordered, {SampleId("1"): path, SampleId("2"): path})
+
+
+def test_validate_dataset_association_rejects_duplicate_labels(
+    file_dataset_configuration: DatasetConfiguration, tmp_path: Path
+) -> None:
+    """Reject ambiguous label matching even when sample IDs differ."""
+    path = tmp_path / "shared.csv"
+    first, second = file_dataset_configuration.records
+    duplicate = replace(file_dataset_configuration, records=(first, replace(second, sample_label=first.sample_label)))
+
+    with pytest.raises(ValueError, match="Duplicate sample_label"):
+        validate_dataset_association(duplicate, {SampleId("1"): path, SampleId("2"): path})
+
+
+def test_validate_dataset_association_rejects_missing_source(
+    file_dataset_configuration: DatasetConfiguration, tmp_path: Path
+) -> None:
+    """Require physical provenance for every file-backed sample."""
+    with pytest.raises(ValueError, match="Physical source keys must match"):
+        validate_dataset_association(file_dataset_configuration, {SampleId("1"): tmp_path / "shared.csv"})
+
+
+def test_validate_dataset_association_rejects_conflicting_logical_source(
+    file_dataset_configuration: DatasetConfiguration, tmp_path: Path
+) -> None:
+    """Reject a shared logical reference that resolves to different physical paths."""
+    with pytest.raises(ValueError, match="refers to multiple physical files"):
+        validate_dataset_association(
+            file_dataset_configuration,
+            {SampleId("1"): tmp_path / "first.csv", SampleId("2"): tmp_path / "second.csv"},
+        )
+
+
+def test_validate_dataset_association_checks_inline_provenance(tmp_path: Path) -> None:
+    """Require file provenance only when an original configuration file exists."""
+    configuration = DatasetConfiguration(
+        dataset_id=DatasetId("0123456789ab"),
+        input_kind="inline",
+        task_kind="regression",
+        shape=(1,),
+        schema=InlineDatasetSchema(feature_columns=("x1",)),
+        configuration_source=None,
+        floating_precision="float32",
+        records=(
+            SampleRecord(
+                sample_id=SampleId("1"),
+                sample_label="a",
+                group="group-a",
+                train_mask=1,
+                test_mask=1,
+                target=1.0,
+                sources=(np.float32(0.5),),
+            ),
+        ),
+    )
+    source = tmp_path / "dataset.csv"
+    file_configuration = replace(configuration, configuration_source=source)
+
+    validate_dataset_association(configuration, {})
+    validate_dataset_association(file_configuration, {SampleId("1"): source})
+    with pytest.raises(ValueError, match="Inline sample provenance"):
+        validate_dataset_association(file_configuration, {SampleId("1"): tmp_path / "other.csv"})
 
 
 def test_read_dataset_source_copies_dataframe_without_standardizing() -> None:
