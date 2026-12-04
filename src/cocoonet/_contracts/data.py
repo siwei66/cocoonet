@@ -219,6 +219,7 @@ type ValidationMethod = Literal[
     "leave-one-out",
     "group-train-test-split",
     "group-k-fold",
+    "stratified-group-k-fold",
     "leave-one-group-out",
 ]
 
