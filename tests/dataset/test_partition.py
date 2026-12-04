@@ -15,11 +15,54 @@ from cocoonet._contracts.data import (
 )
 from cocoonet._contracts.identity import DatasetId, FoldId, PartitionId, SampleId
 from cocoonet._partition import (
+    _decode_partition_configuration,
     _recover_stratified_group_test_blocks,
     realize_partition_schedule,
     validate_partition_configuration,
     validate_realized_partition_schedule,
 )
+
+
+@pytest.mark.parametrize(
+    ("method", "params", "expected"),
+    [
+        ("leave-one-out", "", PartitionConfiguration(method="leave-one-out")),
+        ("k-fold", "None", PartitionConfiguration(method="k-fold")),
+        ("stratified-group-k-fold", "3", PartitionConfiguration(method="stratified-group-k-fold", n_splits=3)),
+        (
+            "group-train-test-split",
+            "(0.75, 0.25)",
+            PartitionConfiguration(method="group-train-test-split", train_size=0.75, test_size=0.25),
+        ),
+        ("train-test-split", "(2, 1)", PartitionConfiguration(method="train-test-split", train_size=2, test_size=1)),
+    ],
+)
+def test_decode_partition_configuration_accepts_saved_parameter_forms(
+    method: str, params: str, expected: PartitionConfiguration
+) -> None:
+    """Decode omitted settings, fold counts, and both forms of holdout size."""
+    assert _decode_partition_configuration(method, params) == expected
+
+
+@pytest.mark.parametrize(
+    ("method", "params", "expected_error"),
+    [
+        ("unknown", "", "Unknown partition validation method"),
+        ("train-test-split", "(2,", "Invalid validation_method_params literal"),
+        ("train-test-split", "[2, 1]", "numeric size tuple"),
+        ("train-test-split", "(True, 1)", "numeric size tuple"),
+        ("k-fold", "True", "must be omitted, an integer"),
+        ("k-fold", "1", "n_splits must be at least two"),
+        ("leave-one-out", "3", "does not accept n_splits"),
+        ("k-fold", "(2, 1)", "does not accept train_size"),
+    ],
+)
+def test_decode_partition_configuration_rejects_malformed_or_inapplicable_settings(
+    method: str, params: str, expected_error: str
+) -> None:
+    """Reject invalid cell values and settings that do not apply to the method."""
+    with pytest.raises(ValueError, match=expected_error):
+        _decode_partition_configuration(method, params)
 
 
 @pytest.mark.parametrize(

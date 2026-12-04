@@ -1,11 +1,13 @@
 """Root-side partition preparation."""
 
+from ast import literal_eval
 from collections import Counter
 from collections.abc import Iterable
 from fractions import Fraction
 from itertools import product
 from math import ceil, floor, fsum
 from random import Random
+from typing import get_args
 
 from cocoonet._contracts.data import (
     FoldRecord,
@@ -78,6 +80,36 @@ def validate_partition_configuration(configuration: PartitionConfiguration, /) -
 
     if configuration.random_state is not None and configuration.random_state < 0:
         raise ValueError("random_state must be nonnegative.")
+
+
+@validate_args
+def _decode_partition_configuration(method_text: str, params_text: str, /) -> PartitionConfiguration:
+    """Decode saved method parameters and validate their applicability to the method."""
+    methods: tuple[ValidationMethod, ...] = get_args(ValidationMethod.__value__)
+    method = next((name for name in methods if name == method_text), None)
+    if method is None:
+        raise ValueError(f"Unknown partition validation method: {method_text!r}.")
+
+    # The workbook stores the public parameter forms as text literals.
+    try:
+        params: object = literal_eval(params_text) if params_text else None
+    except (SyntaxError, ValueError) as error:
+        raise ValueError("Invalid validation_method_params literal.") from error
+
+    match params:
+        case None:
+            configuration = PartitionConfiguration(method=method)
+        case int() as n_splits if type(n_splits) is int:
+            configuration = PartitionConfiguration(method=method, n_splits=n_splits)
+        case (int() | float() as train_size, int() | float() as test_size) if (
+            isinstance(params, tuple) and type(train_size) is not bool and type(test_size) is not bool
+        ):
+            configuration = PartitionConfiguration(method=method, train_size=train_size, test_size=test_size)
+        case _:
+            raise ValueError("validation_method_params must be omitted, an integer, or a numeric size tuple.")
+
+    validate_partition_configuration(configuration)
+    return configuration
 
 
 def validate_realized_partition_schedule(
