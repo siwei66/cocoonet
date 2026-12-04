@@ -268,6 +268,7 @@ class EvaluationTask:
         validation_method: ValidationMethod,
         validation_method_params: tuple[float | int, float | int] | int | None = None,
         *,
+        search_limit: int = 10000,
         save_as: Path | str | None = None,  # Optional external backup destination.
         suppress_return: bool = False,
         replace: bool = False,  # if True, replace existing set partition, if False, raise error loudly when partition is already set
