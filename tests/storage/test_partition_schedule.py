@@ -350,6 +350,34 @@ def test_persist_partition_schedule_round_trips_workbook(
     assert not destination.with_suffix(".xlsx.partial").exists()
 
 
+@pytest.mark.parametrize("replace", [False, True])
+def test_persist_partition_schedule_handles_existing_managed_workbook(
+    tmp_path: Path,
+    saved_partition_workbook: Path,
+    workbook_partition_samples: tuple[SampleRecord, ...],
+    replace: bool,
+) -> None:
+    """Preserve the existing file or publish the current schedule as requested."""
+    dataset_id = DatasetId("0123456789ab")
+    samples = workbook_partition_samples
+    schedule = load_partition_schedule(saved_partition_workbook, dataset_id=dataset_id, samples=samples)
+    destination = tmp_path / "managed" / "partition_schedules.xlsx"
+    destination.parent.mkdir()
+    existing_bytes = saved_partition_workbook.read_bytes()
+    destination.write_bytes(existing_bytes)
+
+    if replace:
+        persist_partition_schedule(destination, schedule, samples=samples, replace=True)
+        assert destination.read_bytes() != existing_bytes
+        assert load_partition_schedule(destination, dataset_id=dataset_id, samples=samples) == schedule
+    else:
+        with pytest.raises(ValueError, match="already exists"):
+            persist_partition_schedule(destination, schedule, samples=samples, replace=False)
+        assert destination.read_bytes() == existing_bytes
+
+    assert not destination.with_suffix(".xlsx.partial").exists()
+
+
 @pytest.mark.parametrize("occupied_stage", [False, True])
 def test_persist_partition_schedule_preserves_existing_files(
     tmp_path: Path,

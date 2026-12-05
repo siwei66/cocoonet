@@ -18,6 +18,7 @@ from cocoonet._contracts.identity import DatasetId, FoldId, PartitionId, SampleI
 from cocoonet._partition import _decode_partition_configuration, validate_realized_partition_schedule
 from cocoonet._storage.metadata import current_compatibility_metadata
 from cocoonet._storage.publication import discard_staged_file, publish_staged_file, staged_file_path
+from cocoonet._type_validation import validate_declared_types
 
 
 def _decode_partition_memberships(
@@ -262,8 +263,9 @@ def persist_partition_schedule(
     /,
     *,
     samples: tuple[SampleRecord, ...],
+    replace: bool = False,
 ) -> None:
-    """Write and atomically publish a new root partition workbook.
+    """Atomically publish a root partition workbook.
 
     Parameters
     ----------
@@ -273,11 +275,17 @@ def persist_partition_schedule(
         Realized schedule to persist.
     samples : tuple[SampleRecord, ...]
         Active dataset records in normalized row order.
+    replace : bool, default False
+        Allow the completed workbook to replace an existing managed
+        ``partition_schedules.xlsx``.
 
     Raises
     ------
+    TypeError
+        If ``replace`` is not a boolean.
     ValueError
-        If the destination, schedule, or workbook representation is invalid.
+        If the destination, schedule, or workbook representation is invalid,
+        or the destination already exists and replacement is disabled.
     OSError
         If the staging file cannot be created or written.
     StorageError
@@ -285,14 +293,15 @@ def persist_partition_schedule(
 
     Notes
     -----
-    An existing destination is preserved. The writer claims the exact
-    sibling staging path before writing and cleans it up on failure.
+    The writer claims the exact sibling staging path before writing and cleans
+    it up on failure. Replacement occurs only after the staging file is complete.
 
     Node usage scope: Root - Publishes a validated partition workbook.
     """
+    validate_declared_types(replace, expected_type=bool, field="replace")
     if path.suffix.casefold() != ".xlsx":
         raise ValueError("Partition workbook paths must use the '.xlsx' suffix.")
-    if path.exists() or path.is_symlink():
+    if path.is_symlink() or (path.exists() and not replace):
         raise ValueError(f"Partition workbook already exists: {str(path)!r}.")
 
     validate_realized_partition_schedule(schedule, samples=samples)
@@ -327,7 +336,7 @@ def persist_partition_schedule(
                 workbook.save(staging_handle)
             finally:
                 workbook.close()
-        publish_staged_file(path)
+        publish_staged_file(path, replace=replace)
     except BaseException:
         discard_staged_file(path)
         raise
