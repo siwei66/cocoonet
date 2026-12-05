@@ -613,3 +613,54 @@ def test_publish_root_dataset_reference_preserves_occupied_paths(
         assert not staging.exists()
 
     assert occupied.read_bytes() == b"existing content"
+
+
+@pytest.mark.parametrize("fail_encoding", [False, True])
+def test_publish_root_dataset_reference_replaces_only_after_encoding(
+    tmp_path: Path,
+    metadata_configuration: DatasetConfiguration,
+    fail_encoding: bool,
+) -> None:
+    """Replace the workbook on success and preserve its bytes on encoding failure."""
+    path = tmp_path / "root_data_reference.xlsx"
+    sample = SampleRecord(
+        sample_id=SampleId("1"),
+        sample_label="oak",
+        group="woods",
+        train_mask=1,
+        test_mask=1,
+        target=1.5,
+        sources=(np.float32(0.25),),
+    )
+    configuration = replace(
+        metadata_configuration,
+        schema=InlineDatasetSchema(feature_columns=("x1",)),
+        records=(sample,),
+    )
+    _publish_root_dataset_reference(
+        path, configuration, sources={}, source_metadata={}, original_dataset_sha256="a" * 64
+    )
+    original_bytes = path.read_bytes()
+    candidate = replace(
+        configuration,
+        schema=InlineDatasetSchema(feature_columns=("x1", "x2") if fail_encoding else ("x1",)),
+        records=(replace(sample, sample_label="pine"),),
+    )
+
+    if fail_encoding:
+        with pytest.raises(ValueError, match="Inline features for sample '1' must match the feature columns"):
+            _publish_root_dataset_reference(
+                path, candidate, sources={}, source_metadata={}, original_dataset_sha256="b" * 64, replace=True
+            )
+        assert path.read_bytes() == original_bytes
+    else:
+        _publish_root_dataset_reference(
+            path, candidate, sources={}, source_metadata={}, original_dataset_sha256="b" * 64, replace=True
+        )
+        workbook = load_workbook(path, read_only=True)
+        try:
+            assert workbook["samples"]["B2"].value == "pine"
+        finally:
+            workbook.close()
+
+    assert not path.with_suffix(".xlsx.partial").exists()

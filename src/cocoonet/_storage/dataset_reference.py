@@ -20,6 +20,7 @@ from cocoonet._dataset import DatasetConfiguration, InlineDatasetSchema
 from cocoonet._storage.metadata import current_compatibility_metadata
 from cocoonet._storage.paths import resolve_physical_path
 from cocoonet._storage.publication import discard_staged_file, publish_staged_file, staged_file_path
+from cocoonet._type_validation import validate_declared_types
 
 
 def _encode_root_dataset_samples(
@@ -272,9 +273,11 @@ def _publish_root_dataset_reference(
     sources: Mapping[SampleId, Path],
     source_metadata: Mapping[Path, tuple[int, int, str]],
     original_dataset_sha256: str,
+    replace: bool = False,
 ) -> None:
-    """Atomically publish a new root dataset reference workbook."""
-    if path.exists() or path.is_symlink():
+    """Atomically publish or explicitly replace the root dataset reference workbook."""
+    validate_declared_types(replace, expected_type=bool, field="replace")
+    if path.is_symlink() or (path.exists() and not replace):
         raise ValueError(f"Root dataset reference already exists: {str(path)!r}.")
 
     version = current_compatibility_metadata().cocoonet_version
@@ -291,7 +294,7 @@ def _publish_root_dataset_reference(
                 version=version,
                 modified_at=datetime.now(UTC),
             )
-        publish_staged_file(path)
+        publish_staged_file(path, replace=replace)
     except BaseException:
         discard_staged_file(path)
         raise
