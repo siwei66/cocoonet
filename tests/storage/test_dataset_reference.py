@@ -26,6 +26,7 @@ from cocoonet._storage.dataset_reference import (
     _fingerprint_canonical_python_table,
     _fingerprint_original_dataset,
     _inspect_original_source,
+    _publish_root_dataset_reference,
     _write_root_dataset_reference,
 )
 
@@ -460,3 +461,66 @@ def test_write_root_dataset_reference(
                 assert originals[1:] == (("1", str(source), 12, "1970-01-01T00:00:01.000000123+00:00", file_digest),)
         finally:
             workbook.close()
+
+
+def test_publish_root_dataset_reference(
+    tmp_path: Path,
+    metadata_configuration: DatasetConfiguration,
+) -> None:
+    """Publish a readable workbook and consume the staging file."""
+    path = tmp_path / "root_data_reference.xlsx"
+    configuration = replace(
+        metadata_configuration,
+        schema=InlineDatasetSchema(feature_columns=("x1",)),
+        records=(
+            SampleRecord(
+                sample_id=SampleId("1"),
+                sample_label="oak",
+                group="woods",
+                train_mask=1,
+                test_mask=1,
+                target=1.5,
+                sources=(np.float32(0.25),),
+            ),
+        ),
+    )
+
+    _publish_root_dataset_reference(
+        path, configuration, sources={}, source_metadata={}, original_dataset_sha256="a" * 64
+    )
+
+    workbook = load_workbook(path, read_only=True)
+    try:
+        assert tuple(workbook["samples"].values)[1] == ("1", "oak", 1.5, "woods", 1, 1, None)
+        assert tuple(workbook["inline_features"].values)[1] == ("1", "2.5e-01")
+    finally:
+        workbook.close()
+    assert not path.with_suffix(".xlsx.partial").exists()
+
+
+@pytest.mark.parametrize("occupied_stage", [False, True])
+def test_publish_root_dataset_reference_preserves_occupied_paths(
+    tmp_path: Path,
+    metadata_configuration: DatasetConfiguration,
+    occupied_stage: bool,
+) -> None:
+    """Refuse an occupied destination or stage while preserving its bytes."""
+    path = tmp_path / "root_data_reference.xlsx"
+    staging = path.with_suffix(".xlsx.partial")
+    occupied = staging if occupied_stage else path
+    occupied.write_bytes(b"existing content")
+
+    if occupied_stage:
+        with pytest.raises(FileExistsError):
+            _publish_root_dataset_reference(
+                path, metadata_configuration, sources={}, source_metadata={}, original_dataset_sha256="a" * 64
+            )
+        assert not path.exists()
+    else:
+        with pytest.raises(ValueError, match="already exists"):
+            _publish_root_dataset_reference(
+                path, metadata_configuration, sources={}, source_metadata={}, original_dataset_sha256="a" * 64
+            )
+        assert not staging.exists()
+
+    assert occupied.read_bytes() == b"existing content"

@@ -15,6 +15,8 @@ from openpyxl import Workbook
 from cocoonet._contracts.data import SampleRecord
 from cocoonet._contracts.identity import DatasetId, SampleId
 from cocoonet._dataset import DatasetConfiguration, InlineDatasetSchema
+from cocoonet._storage.metadata import current_compatibility_metadata
+from cocoonet._storage.publication import discard_staged_file, publish_staged_file, staged_file_path
 
 
 def _encode_root_dataset_samples(
@@ -231,3 +233,36 @@ def _write_root_dataset_reference(
         workbook.save(destination)
     finally:
         workbook.close()
+
+
+def _publish_root_dataset_reference(
+    path: Path,
+    configuration: DatasetConfiguration,
+    /,
+    *,
+    sources: Mapping[SampleId, Path],
+    source_metadata: Mapping[Path, tuple[int, int, str]],
+    original_dataset_sha256: str,
+) -> None:
+    """Atomically publish a new root dataset reference workbook."""
+    if path.exists() or path.is_symlink():
+        raise ValueError(f"Root dataset reference already exists: {str(path)!r}.")
+
+    version = current_compatibility_metadata().cocoonet_version
+    # Claim staging before entering cleanup so an occupied stage remains untouched.
+    staging = staged_file_path(path).open("xb")
+    try:
+        with staging:
+            _write_root_dataset_reference(
+                staging,
+                configuration,
+                sources=sources,
+                source_metadata=source_metadata,
+                original_dataset_sha256=original_dataset_sha256,
+                version=version,
+                modified_at=datetime.now(UTC),
+            )
+        publish_staged_file(path)
+    except BaseException:
+        discard_staged_file(path)
+        raise
