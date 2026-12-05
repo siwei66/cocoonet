@@ -1,5 +1,6 @@
 """Test decoding of persisted partition memberships."""
 
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -11,7 +12,10 @@ from cocoonet._storage.metadata import current_compatibility_metadata
 from cocoonet._storage.partition_schedule import (
     _decode_partition_memberships,
     _decode_partition_metadata,
+    _encode_partition_memberships,
+    _encode_partition_metadata,
     load_partition_schedule,
+    persist_partition_schedule,
 )
 
 
@@ -217,3 +221,157 @@ def test_load_partition_schedule_rejects_invalid_workbook(
             dataset_id=DatasetId("0123456789ab"),
             samples=workbook_partition_samples,
         )
+
+
+def test_load_partition_schedule_rejects_membership_beyond_header(
+    tmp_path: Path,
+    saved_partition_workbook: Path,
+    workbook_partition_samples: tuple[SampleRecord, ...],
+) -> None:
+    """Reject an extra membership cell in a worksheet without stored dimensions."""
+    source = load_workbook(saved_partition_workbook, read_only=True)
+    workbook = Workbook(write_only=True)
+    for name in source.sheetnames:
+        sheet = workbook.create_sheet(name)
+        for row_number, row in enumerate(source[name].iter_rows(values_only=True), start=1):
+            sheet.append((*row, 1) if name == "train" and row_number == 2 else row)
+    source.close()
+
+    path = tmp_path / "extra_membership.xlsx"
+    workbook.save(path)
+    workbook.close()
+
+    with pytest.raises(ValueError, match="Membership row 2 must match dataset sample '1'"):
+        load_partition_schedule(
+            path,
+            dataset_id=DatasetId("0123456789ab"),
+            samples=workbook_partition_samples,
+        )
+
+
+@pytest.mark.parametrize(
+    ("configuration", "expected_params"),
+    [
+        (PartitionConfiguration(method="leave-one-out"), ""),
+        (PartitionConfiguration(method="stratified-group-k-fold", n_splits=3), "3"),
+        (PartitionConfiguration(method="train-test-split", train_size=2, test_size=1), "(2, 1)"),
+    ],
+)
+def test_encode_partition_metadata_round_trips_supported_settings(
+    configuration: PartitionConfiguration, expected_params: str
+) -> None:
+    """Write reader-compatible metadata with UTC modification time."""
+    dataset_id = DatasetId("0123456789ab")
+    reference = PartitionReference(partition_id=PartitionId("3"), dataset_id=dataset_id)
+    modified_at = datetime(2026, 12, 5, 8, tzinfo=timezone(timedelta(hours=8)))
+
+    header, *rows = _encode_partition_metadata(reference, configuration, version="0.3.0", modified_at=modified_at)
+
+    assert ("last_modified_datetime", "2026-12-05T00:00:00+00:00") in rows
+    assert _decode_partition_metadata(header, tuple(rows), dataset_id=dataset_id, expected_version="0.3.0") == (
+        reference,
+        configuration.method,
+        expected_params,
+    )
+
+
+@pytest.mark.parametrize(
+    "configuration",
+    [
+        PartitionConfiguration(method="k-fold", n_splits=3, shuffle=True, random_state=7),
+        PartitionConfiguration(method="train-test-split", train_size=2),
+    ],
+)
+def test_encode_partition_metadata_rejects_lossy_configuration(
+    configuration: PartitionConfiguration,
+) -> None:
+    """Reject configurations the loader could not recover faithfully."""
+    reference = PartitionReference(partition_id=PartitionId("3"), dataset_id=DatasetId("0123456789ab"))
+
+    with pytest.raises(ValueError, match="cannot be represented"):
+        _encode_partition_metadata(
+            reference, configuration, version="0.3.0", modified_at=datetime(2026, 12, 5, tzinfo=UTC)
+        )
+
+
+def test_encode_partition_memberships_round_trips_population_order() -> None:
+    """Encode dataset-ordered rows with independent positions for each fold."""
+    sample_ids = (SampleId("1"), SampleId("2"), SampleId("3"))
+    first, second, third = sample_ids
+    memberships: dict[FoldId, tuple[SampleId, ...]] = {
+        FoldId("1"): (third, first),
+        FoldId("2"): (second, third),
+    }
+
+    header, *rows = _encode_partition_memberships(memberships, sample_ids=sample_ids)
+
+    assert header == ("sample_id", "1", "2")
+    assert rows == [("1", 2, None), ("2", None, 1), ("3", 1, 2)]
+    assert _decode_partition_memberships(header, tuple(rows), sample_ids=sample_ids) == memberships
+
+
+@pytest.mark.parametrize("fold_ids", [(), ("2",), ("1", "3")])
+def test_encode_partition_memberships_rejects_noncanonical_fold_ids(fold_ids: tuple[str, ...]) -> None:
+    """Reject headers that the membership reader cannot accept."""
+    sample_id = SampleId("1")
+    memberships: dict[FoldId, tuple[SampleId, ...]] = dict.fromkeys(
+        (FoldId(fold_id) for fold_id in fold_ids), (sample_id,)
+    )
+
+    with pytest.raises(ValueError, match="require consecutive fold IDs"):
+        next(_encode_partition_memberships(memberships, sample_ids=(sample_id,)))
+
+
+def test_encode_partition_memberships_rejects_excess_fold_columns() -> None:
+    """Reserve one worksheet column for the sample ID."""
+    sample_id = SampleId("1")
+    memberships: dict[FoldId, tuple[SampleId, ...]] = dict.fromkeys(
+        (FoldId(str(number)) for number in range(1, 16_385)), (sample_id,)
+    )
+
+    with pytest.raises(ValueError, match="exceeds Excel row or column limits"):
+        next(_encode_partition_memberships(memberships, sample_ids=(sample_id,)))
+
+
+def test_persist_partition_schedule_round_trips_workbook(
+    tmp_path: Path,
+    saved_partition_workbook: Path,
+    workbook_partition_samples: tuple[SampleRecord, ...],
+) -> None:
+    """Publish a complete workbook preserving the loaded schedule exactly."""
+    dataset_id = DatasetId("0123456789ab")
+    samples = workbook_partition_samples
+    schedule = load_partition_schedule(saved_partition_workbook, dataset_id=dataset_id, samples=samples)
+    destination = tmp_path / "export.xlsx"
+
+    persist_partition_schedule(destination, schedule, samples=samples)
+
+    assert load_partition_schedule(destination, dataset_id=dataset_id, samples=samples) == schedule
+    assert not destination.with_suffix(".xlsx.partial").exists()
+
+
+@pytest.mark.parametrize("occupied_stage", [False, True])
+def test_persist_partition_schedule_preserves_existing_files(
+    tmp_path: Path,
+    saved_partition_workbook: Path,
+    workbook_partition_samples: tuple[SampleRecord, ...],
+    occupied_stage: bool,
+) -> None:
+    """Reject an occupied destination or staging path and preserve its bytes."""
+    samples = workbook_partition_samples
+    schedule = load_partition_schedule(saved_partition_workbook, dataset_id=DatasetId("0123456789ab"), samples=samples)
+    destination = tmp_path / "export.xlsx"
+    staging = destination.with_suffix(".xlsx.partial")
+    occupied = staging if occupied_stage else destination
+    occupied.write_bytes(b"existing content")
+
+    if occupied_stage:
+        with pytest.raises(FileExistsError):
+            persist_partition_schedule(destination, schedule, samples=samples)
+        assert not destination.exists()
+    else:
+        with pytest.raises(ValueError, match="already exists"):
+            persist_partition_schedule(destination, schedule, samples=samples)
+        assert not staging.exists()
+
+    assert occupied.read_bytes() == b"existing content"
