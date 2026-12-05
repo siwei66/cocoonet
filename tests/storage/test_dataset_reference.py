@@ -11,10 +11,16 @@ import numpy as np
 import pandas as pd
 import pytest
 from openpyxl import load_workbook
+from openpyxl.worksheet._writer import ALL_TEMP_FILES
 
 from cocoonet._contracts.data import FeatureValues, SampleRecord
 from cocoonet._contracts.identity import DatasetId, SampleId, TargetValue
-from cocoonet._dataset import DatasetConfiguration, InlineDatasetSchema
+from cocoonet._dataset import (
+    DatasetConfiguration,
+    InlineDatasetSchema,
+    prepare_dataset_reference,
+    standardize_dataset_source,
+)
 from cocoonet._storage.dataset_reference import (
     _collect_original_sources,
     _derive_dataset_identity,
@@ -263,6 +269,28 @@ def test_collect_original_sources_accepts_in_memory_inline_input() -> None:
     assert _collect_original_sources({}, configuration_source=None) == {}
 
 
+def test_collect_original_sources_deduplicates_configuration_path_alias(tmp_path: Path) -> None:
+    """Count one original when an inline sample shares the configuration file."""
+    configuration = tmp_path / "input.csv"
+    configuration.write_text("sample_label,target_value,x1\noak,1.0,0.25\n", encoding="utf-8")
+    alias_parent = tmp_path / "sub"
+    alias_parent.mkdir()
+    alias = alias_parent / ".." / configuration.name
+    work_dir = tmp_path / "managed"
+    work_dir.mkdir()
+    table = pd.DataFrame({"sample_label": ["oak"], "target_value": [1.0], "x1": [0.25]})
+    sources = prepare_dataset_reference(
+        table,
+        InlineDatasetSchema(feature_columns=("x1",)),
+        work_dir=work_dir,
+        configuration_source=alias,
+    )
+
+    inspected = _collect_original_sources(sources, configuration_source=alias)
+
+    assert list(inspected) == [sources[SampleId("1")]]
+
+
 def test_derive_file_dataset_id_hashes_count_and_ordered_metadata(tmp_path: Path) -> None:
     """Pin the canonical encoding and verify that paths and byte digests are excluded."""
     configuration = ((13, 1_000_000_123, "a" * 64), "b" * 64)
@@ -352,6 +380,30 @@ def test_fingerprint_canonical_python_table_preserves_distinct_float64_values() 
     changed = table.assign(x1=[np.nextafter(1.0, 2.0)])
 
     assert _fingerprint_canonical_python_table(changed) != _fingerprint_canonical_python_table(table)
+
+
+@pytest.mark.parametrize(
+    "features",
+    [
+        pd.Series([1, 2], dtype="Int64"),
+        pd.Series([1.0, 2.0], dtype="Float32"),
+        pd.Series([np.int64(1), np.float32(2)], dtype="object"),
+    ],
+)
+def test_fingerprint_canonical_python_table_after_standardization(features: pd.Series) -> None:
+    """Hash equivalent feature values consistently after source standardization."""
+    raw = pd.DataFrame(
+        {
+            "sample_label": ["oak", "pine"],
+            "target_value": [1.0, 2.0],
+            "x1": features,
+        }
+    )
+    ordinary = raw.assign(x1=[1.0, 2.0])
+    normalized, _ = standardize_dataset_source(raw, input_kind="inline", task_kind="regression")
+    expected, _ = standardize_dataset_source(ordinary, input_kind="inline", task_kind="regression")
+
+    assert _fingerprint_canonical_python_table(normalized) == _fingerprint_canonical_python_table(expected)
 
 
 def test_derive_dataset_identity_uses_file_metadata_id(tmp_path: Path) -> None:
@@ -463,6 +515,41 @@ def test_write_root_dataset_reference(
             workbook.close()
 
 
+def test_write_root_dataset_reference_cleans_up_after_encoding_failure(
+    metadata_configuration: DatasetConfiguration,
+) -> None:
+    """Remove temporary worksheet files when a feature row cannot be encoded."""
+    sample = SampleRecord(
+        sample_id=SampleId("1"),
+        sample_label="oak",
+        group="woods",
+        train_mask=1,
+        test_mask=1,
+        target=1.5,
+        sources=(np.float32(0.25),),
+    )
+    configuration = replace(
+        metadata_configuration,
+        schema=InlineDatasetSchema(feature_columns=("x1", "x2")),
+        records=(sample,),
+    )
+    temporary_files = set(ALL_TEMP_FILES)
+
+    with BytesIO() as destination:
+        with pytest.raises(ValueError, match="Inline features for sample '1' must match the feature columns"):
+            _write_root_dataset_reference(
+                destination,
+                configuration,
+                sources={},
+                source_metadata={},
+                original_dataset_sha256="a" * 64,
+                version="0.3.0",
+                modified_at=datetime(2026, 12, 6, tzinfo=timezone.utc),
+            )
+
+    assert set(ALL_TEMP_FILES) == temporary_files
+
+
 def test_publish_root_dataset_reference(
     tmp_path: Path,
     metadata_configuration: DatasetConfiguration,
@@ -491,7 +578,9 @@ def test_publish_root_dataset_reference(
 
     workbook = load_workbook(path, read_only=True)
     try:
-        assert tuple(workbook["samples"].values)[1] == ("1", "oak", 1.5, "woods", 1, 1, None)
+        header, row = tuple(workbook["samples"].values)
+        assert header == ("sample_id", "sample_label", "target", "group", "train_mask", "test_mask", "source")
+        assert row + (None,) * max(0, len(header) - len(row)) == ("1", "oak", 1.5, "woods", 1, 1, None)
         assert tuple(workbook["inline_features"].values)[1] == ("1", "2.5e-01")
     finally:
         workbook.close()

@@ -1,6 +1,7 @@
 """Encode root dataset reference workbook rows."""
 
 from collections.abc import Iterable, Iterator, Mapping
+from contextlib import ExitStack
 from datetime import UTC, datetime
 from hashlib import file_digest, sha256
 from json import dumps
@@ -11,11 +12,13 @@ from typing import BinaryIO
 import numpy as np
 import pandas as pd
 from openpyxl import Workbook
+from openpyxl.cell import WriteOnlyCell
 
 from cocoonet._contracts.data import SampleRecord
 from cocoonet._contracts.identity import DatasetId, SampleId
 from cocoonet._dataset import DatasetConfiguration, InlineDatasetSchema
 from cocoonet._storage.metadata import current_compatibility_metadata
+from cocoonet._storage.paths import resolve_physical_path
 from cocoonet._storage.publication import discard_staged_file, publish_staged_file, staged_file_path
 
 
@@ -123,10 +126,11 @@ def _collect_original_sources(
     *,
     configuration_source: Path | None,
 ) -> dict[Path, tuple[tuple[int, int, str], str]]:
-    """Inspect each distinct original file in configuration-first source order."""
+    """Inspect resolved sample paths and the canonical configuration path once each."""
     inspected: dict[Path, tuple[tuple[int, int, str], str]] = {}
     if configuration_source is not None:
-        inspected[configuration_source] = _inspect_original_source(configuration_source)
+        canonical_source = resolve_physical_path(configuration_source)
+        inspected[canonical_source] = _inspect_original_source(canonical_source)
 
     for path in sources.values():
         if path not in inspected:
@@ -182,11 +186,29 @@ def _derive_dataset_identity(
     *,
     python_table: pd.DataFrame | None = None,
 ) -> tuple[DatasetId, str]:
-    """Return the dataset ID and full fingerprint for the configuration table's origin."""
+    """Return the dataset ID and fingerprint using a standardized Python table when supplied."""
     table_digest = None if python_table is None else _fingerprint_canonical_python_table(python_table)
     fingerprint = _fingerprint_original_dataset(originals, canonical_table_sha256=table_digest)
     dataset_id = _derive_file_dataset_id(originals) if python_table is None else DatasetId(fingerprint[:12])
     return dataset_id, fingerprint
+
+
+def _discard_unfinished_dataset_worksheets(workbook: Workbook, error: BaseException, /) -> None:
+    """Remove temporary worksheet files left by a failed write-only save."""
+    for sheet in workbook.worksheets:
+        # openpyxl removes these files during save and exposes no workbook abort API.
+        writer = sheet._writer
+        if writer is None or not Path(writer.out).exists():
+            continue
+
+        try:
+            with ExitStack() as cleanup:
+                cleanup.callback(writer.cleanup)
+                cleanup.callback(writer.close)
+                if not sheet.closed:
+                    sheet.close()
+        except Exception as cleanup_error:
+            error.add_note(f"Could not clean up worksheet {sheet.title!r}: {cleanup_error}")
 
 
 def _write_root_dataset_reference(
@@ -219,18 +241,25 @@ def _write_root_dataset_reference(
             configuration.records, feature_columns=schema.feature_columns
         )
 
-    workbook = Workbook()
+    workbook = Workbook(write_only=True)
     try:
-        workbook.remove(workbook.active)
         # Force text cells so Excel preserves labels that resemble formulas or errors.
         for name, rows in worksheet_rows.items():
             sheet = workbook.create_sheet(name)
-            for row_number, row in enumerate(rows, start=1):
-                for column_number, value in enumerate(row, start=1):
-                    cell = sheet.cell(row=row_number, column=column_number, value=value)
+            for row in rows:
+                cells = []
+                for value in row:
                     if isinstance(value, str):
+                        cell = WriteOnlyCell(sheet, value=value)
                         cell.data_type = "s"
+                        cells.append(cell)
+                    else:
+                        cells.append(value)
+                sheet.append(cells)
         workbook.save(destination)
+    except BaseException as error:
+        _discard_unfinished_dataset_worksheets(workbook, error)
+        raise
     finally:
         workbook.close()
 
