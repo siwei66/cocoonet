@@ -841,6 +841,46 @@ def _validate_class_value(
         )
 
 
+def _matches_numpy_array_like(
+    value: object,
+    numpy_types: tuple[type[object], ...],
+    active_sequences: set[int],
+    /,
+) -> bool:
+    """Check array-like inputs without converting them."""
+    if isinstance(value, (bool, int, float, complex, str, bytes, collections_abc.Buffer, *numpy_types)):
+        return True
+
+    # Check the default call signature without binding or invoking the descriptor.
+    hook = inspect.getattr_static(type(value), "__array__", None)
+    arguments: tuple[object, ...] = (value,)
+    if isinstance(hook, staticmethod):
+        hook = hook.__func__
+        arguments = ()
+    elif isinstance(hook, classmethod):
+        hook = hook.__func__
+        arguments = (type(value),)
+
+    if inspect.isfunction(hook):
+        try:
+            inspect.signature(hook, follow_wrapped=False, eval_str=False).bind(*arguments)
+        except (TypeError, ValueError):
+            pass
+        else:
+            return True
+
+    # Track only the active branch so shared sublists are accepted and cycles are rejected.
+    identity = id(value)
+    if not isinstance(value, collections_abc.Sequence) or identity in active_sequences:
+        return False
+
+    active_sequences.add(identity)
+    try:
+        return all(_matches_numpy_array_like(item, numpy_types, active_sequences) for item in value)
+    finally:
+        active_sequences.remove(identity)
+
+
 def _validate_alias_or_variable(
     value: object,
     expected_type: object,
@@ -866,7 +906,14 @@ def _validate_alias_or_variable(
         Whether this helper recognized and validated the annotation.
     """
     if isinstance(expected_type, TypeAliasType):
-        _validate(value, expected_type.__value__, path, visited)
+        numpy_typing = sys.modules.get("numpy.typing")
+        if numpy_typing is not None and expected_type is numpy_typing.ArrayLike:
+            numpy = _loaded_scientific_dependency("numpy")
+            numpy_types: tuple[type[object], ...] = () if numpy is None else (numpy.ndarray, numpy.generic)
+            if not _matches_numpy_array_like(value, numpy_types, set()):
+                _fail(path, expected_type, value)
+        else:
+            _validate(value, expected_type.__value__, path, visited)
         return True
 
     if _is_new_type(expected_type):

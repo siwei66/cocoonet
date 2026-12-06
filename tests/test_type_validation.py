@@ -30,6 +30,7 @@ import numpy as np
 import pandas as pd
 import pytest
 import torch
+from numpy.typing import ArrayLike
 
 import cocoonet._type_validation as type_validation
 from cocoonet._storage.paths import PathInput
@@ -879,6 +880,63 @@ def test_numpy_dtype_annotation_preserves_union_fallback() -> None:
         [1, 2],
         expected_type=np.ndarray[Any, np.dtype[np.float32]] | list[int],
     )
+
+
+@pytest.mark.parametrize("annotation", [ArrayLike, PathInput | ArrayLike])
+@pytest.mark.parametrize(
+    "value",
+    [
+        pd.DataFrame({"value": [1.0]}),
+        pd.Series([1.0]),
+        pd.Index([1]),
+        np.array([[1.0]]),
+        np.float32(1.0),
+        memoryview(b"data"),
+        [[1.0], [2.0]],
+    ],
+)
+def test_validate_declared_types_accepts_numpy_array_like(value: object, annotation: object) -> None:
+    """Accept named tables, arrays, buffers, and nested sequences directly or in a union."""
+    validate_declared_types(value, expected_type=annotation, field="source")
+
+
+@pytest.mark.parametrize("value", [object(), {"value": 1.0}, [[object()]]])
+def test_validate_declared_types_rejects_unsupported_array_like(value: object) -> None:
+    """Reject unsupported objects and sequence elements."""
+    with pytest.raises(TypeError, match="path: source"):
+        validate_declared_types(value, expected_type=ArrayLike, field="source")
+
+
+def test_validate_declared_types_rejects_cyclic_array_like() -> None:
+    """Reject recursive sequences while allowing repeated sublists."""
+    shared = [1.0]
+    validate_declared_types([shared, shared], expected_type=ArrayLike, field="source")
+
+    cyclic: list[object] = []
+    cyclic.append(cyclic)
+    with pytest.raises(TypeError, match="path: source"):
+        validate_declared_types(cyclic, expected_type=ArrayLike, field="source")
+
+
+def test_validate_declared_types_checks_array_method_without_calling_it() -> None:
+    """Accept a compatible custom method without running its body."""
+
+    class ArrayProvider:
+        def __array__(self, dtype: object = None, copy: bool | None = None) -> np.ndarray[Any, Any]:
+            raise AssertionError("Validation must not call __array__.")
+
+    validate_declared_types(ArrayProvider(), expected_type=ArrayLike, field="source")
+
+
+def test_validate_declared_types_rejects_array_method_with_required_argument() -> None:
+    """Reject a custom method that cannot be called with default arguments."""
+
+    class ArrayProvider:
+        def __array__(self, required: object) -> np.ndarray[Any, Any]:
+            raise AssertionError("Validation must not call __array__.")
+
+    with pytest.raises(TypeError, match="path: source"):
+        validate_declared_types(ArrayProvider(), expected_type=ArrayLike, field="source")
 
 
 @pytest.mark.parametrize(

@@ -263,7 +263,7 @@ def _filter_registered_models(
 def _models_to_dataframe(
     models: tuple[_RegisteredModel, ...],
     /,
-) -> "pd.DataFrame":
+) -> pd.DataFrame:
     """Build the public model registry table with pandas str dtype."""
     import pandas as pd
 
@@ -351,7 +351,7 @@ def _filter_workers(
 def _workers_to_dataframe(
     workers: tuple[WorkerConfiguration, ...],
     /,
-) -> "pd.DataFrame":
+) -> pd.DataFrame:
     """Build the public worker registry table with pandas str dtype."""
     import pandas as pd
 
@@ -1021,7 +1021,7 @@ class EvaluationTask:
         use_regex: bool = True,
         tabular_return: bool = False,
         limit: int = 1000,
-    ) -> "tuple[ModelReference, ...] | pd.DataFrame | None":
+    ) -> tuple[ModelReference, ...] | pd.DataFrame | None:
         """Return registered models matching all supplied criteria.
 
         Parameters
@@ -1217,7 +1217,7 @@ class EvaluationTask:
         suppress_return: bool = False,
         tabular_return: bool = False,
         limit: int = 1000,
-    ) -> "tuple[WorkerConfiguration, ...] | pd.DataFrame | None":
+    ) -> tuple[WorkerConfiguration, ...] | pd.DataFrame | None:
         """Atomically add matching available workers to task allocation.
 
         Parameters
@@ -1401,7 +1401,7 @@ class EvaluationTask:
         use_regex: bool = True,
         tabular_return: bool = False,
         limit: int = 1000,
-    ) -> "tuple[WorkerConfiguration, ...] | pd.DataFrame | None":
+    ) -> tuple[WorkerConfiguration, ...] | pd.DataFrame | None:
         """Return available workers matching supplied criteria.
 
         Parameters
@@ -1499,7 +1499,7 @@ class EvaluationTask:
         use_regex: bool = True,
         tabular_return: bool = False,
         limit: int = 1000,
-    ) -> "tuple[WorkerConfiguration, ...] | pd.DataFrame | None":
+    ) -> tuple[WorkerConfiguration, ...] | pd.DataFrame | None:
         """Return task-registered workers matching supplied criteria.
 
         Parameters
@@ -1645,7 +1645,7 @@ class EvaluationTask:
         suppress_return: bool = False,
         tabular_return: bool = False,
         limit: int = 1000,
-    ) -> "tuple[WorkerConfiguration, ...] | pd.DataFrame | None":
+    ) -> tuple[WorkerConfiguration, ...] | pd.DataFrame | None:
         """Atomically remove all workers matching supplied criteria.
 
         Parameters
@@ -1826,7 +1826,7 @@ class EvaluationTask:
         suppress_return: bool = False,
         tabular_return: bool = False,
         limit: int = 1000,
-    ) -> "tuple[ModelReference, ...] | pd.DataFrame | None":
+    ) -> tuple[ModelReference, ...] | pd.DataFrame | None:
         """Atomically add multiple opaque models in supplied order.
 
         Parameters
@@ -1957,7 +1957,7 @@ class EvaluationTask:
         suppress_return: bool = False,
         tabular_return: bool = False,
         limit: int = 1000,
-    ) -> "tuple[ModelReference, ...] | pd.DataFrame | None":
+    ) -> tuple[ModelReference, ...] | pd.DataFrame | None:
         """Atomically remove all models matching the supplied criteria.
 
         Parameters
