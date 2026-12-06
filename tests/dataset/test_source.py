@@ -14,6 +14,8 @@ from cocoonet._dataset import (
     DatasetConfiguration,
     FileDatasetSchema,
     InlineDatasetSchema,
+    _build_sample_records,
+    _validate_file_sample_shapes,
     parse_tensor_shape,
     prepare_dataset_reference,
     read_dataset_source,
@@ -288,6 +290,85 @@ def test_standardize_dataset_source_rejects_invalid_file_cells(field: str, inval
 
     with pytest.raises(ValueError, match=field):
         standardize_dataset_source(pd.DataFrame([row]), input_kind="file", task_kind="regression")
+
+
+@pytest.mark.parametrize("with_metadata", [False, True])
+def test_build_inline_sample_records_preserves_order_and_eligibility(with_metadata: bool) -> None:
+    """Preserve explicit metadata and apply defaults only to omitted columns."""
+    table = pd.DataFrame(
+        {
+            "sample_label": ["pine", "oak"],
+            "target_value": [1.5, 2.5],
+            "x1": [0.25, 0.5],
+            "x2": [1.0, 2.0],
+        },
+        index=[12, 4],
+    )
+    if with_metadata:
+        table.insert(2, "group", ["woods", "woods"])
+        table.insert(3, "train_mask", [1, 0])
+        table.insert(4, "test_mask", [0, 1])
+
+    normalized, schema = standardize_dataset_source(table, input_kind="inline", task_kind="regression")
+    assert isinstance(schema, InlineDatasetSchema)
+
+    first, second = _build_sample_records(normalized, schema, shape=(2,), physical_sources={})
+
+    assert (first.sample_id, second.sample_id) == (SampleId("1"), SampleId("2"))
+    assert (first.sample_label, second.sample_label) == ("pine", "oak")
+    assert (first.group, second.group) == (("woods", "woods") if with_metadata else ("pine", "oak"))
+    assert (first.train_mask, second.train_mask) == ((1, 0) if with_metadata else (1, 1))
+    assert (first.test_mask, second.test_mask) == ((0, 1) if with_metadata else (1, 1))
+    assert (first.target, second.target) == (1.5, 2.5)
+    assert first.sources == (np.float32(0.25), np.float32(1.0))
+    assert second.sources == (np.float32(0.5), np.float32(2.0))
+    assert isinstance(first.sources, tuple)
+    assert all(type(value) is np.float32 for value in first.sources)
+
+
+def test_build_inline_sample_records_rejects_mismatched_shape() -> None:
+    """Reject a shape that cannot contain the standardized feature row."""
+    table = pd.DataFrame({"sample_label": ["oak"], "target_value": [1.0], "x1": [0.25]})
+    normalized, schema = standardize_dataset_source(table, input_kind="inline", task_kind="regression")
+    assert isinstance(schema, InlineDatasetSchema)
+
+    with pytest.raises(ValueError, match="shape must match the number of feature columns"):
+        _build_sample_records(normalized, schema, shape=(2,), physical_sources={})
+
+
+def test_build_sample_records_distinguishes_files_and_preserves_shared_sources(tmp_path: Path) -> None:
+    """Assign one logical reference per resolved file, even when basenames match."""
+    first = tmp_path / "first" / "sample.csv"
+    second = tmp_path / "second" / "sample.csv"
+    for path in (first, second):
+        path.parent.mkdir()
+        path.write_text("x\n1\n", encoding="utf-8")
+    table = pd.DataFrame(
+        {
+            "sample_label": ["pine", "oak", "birch"],
+            "target_value": [1.5, 2.5, 3.5],
+            "path": [str(first), str(second), str(first)],
+        },
+        index=[90, 2, 90],
+    )
+    normalized, schema = standardize_dataset_source(table, input_kind="file", task_kind="regression")
+    references = prepare_dataset_reference(normalized, schema, work_dir=tmp_path / "managed")
+
+    records = _build_sample_records(normalized, schema, shape=(1,), physical_sources=references)
+
+    assert tuple(record.sample_id for record in records) == (SampleId("1"), SampleId("2"), SampleId("3"))
+    assert tuple(record.sources for record in records) == ("1/sample.csv", "2/sample.csv", "1/sample.csv")
+    assert tuple(record.group for record in records) == ("pine", "oak", "birch")
+    assert tuple((record.train_mask, record.test_mask) for record in records) == ((1, 1), (1, 1), (1, 1))
+
+
+def test_build_sample_records_rejects_missing_file_shape() -> None:
+    """Require a declared shape before constructing file-backed records."""
+    table = pd.DataFrame({"sample_label": ["oak"], "target_value": [1.0], "path": ["sample.csv"]})
+    normalized, schema = standardize_dataset_source(table, input_kind="file", task_kind="regression")
+
+    with pytest.raises(ValueError, match="File-backed datasets require a sample shape"):
+        _build_sample_records(normalized, schema, shape=None, physical_sources={})
 
 
 def test_prepare_dataset_reference_resolves_file_paths_in_row_order(tmp_path: Path) -> None:
@@ -569,3 +650,111 @@ def test_read_dataset_source_rejects_non_tabular_array() -> None:
         match="must be representable as a two-dimensional table",
     ):
         read_dataset_source(source)
+
+
+def test_validate_file_sample_shapes_accepts_distinct_npy_files(tmp_path: Path) -> None:
+    """Accept matching multidimensional arrays at distinct paths."""
+    first = tmp_path / "first.npy"
+    second = tmp_path / "second.npy"
+    np.save(first, np.zeros((2, 3), dtype=np.float32))
+    np.save(second, np.ones((2, 3), dtype=np.float64))
+
+    _validate_file_sample_shapes(
+        {SampleId("1"): first, SampleId("2"): second},
+        sample_labels={SampleId("1"): "oak", SampleId("2"): "pine"},
+        shape=(2, 3),
+    )
+
+
+def test_validate_file_sample_shapes_rejects_reused_npy_path(tmp_path: Path) -> None:
+    """Reject two rows that reference the same single-array file."""
+    path = tmp_path / "sample.npy"
+    np.save(path, np.zeros((2, 3), dtype=np.float32))
+
+    with pytest.raises(ValueError, match=r"sample '2' reuses a \.npy source"):
+        _validate_file_sample_shapes(
+            {SampleId("1"): path, SampleId("2"): path},
+            sample_labels={SampleId("1"): "oak", SampleId("2"): "pine"},
+            shape=(2, 3),
+        )
+
+
+def test_validate_file_sample_shapes_rejects_reordered_dimensions(tmp_path: Path) -> None:
+    """Reject a later file whose dimensions disagree despite the same element count."""
+    first = tmp_path / "first.npy"
+    second = tmp_path / "second.npy"
+    np.save(first, np.zeros((2, 3), dtype=np.float32))
+    np.save(second, np.zeros((3, 2), dtype=np.float32))
+
+    with pytest.raises(ValueError, match=r"sample '2' has shape \(3, 2\), expected \(2, 3\)"):
+        _validate_file_sample_shapes(
+            {SampleId("1"): first, SampleId("2"): second},
+            sample_labels={SampleId("1"): "oak", SampleId("2"): "pine"},
+            shape=(2, 3),
+        )
+
+
+def test_validate_file_sample_shapes_selects_npz_arrays_by_label(tmp_path: Path) -> None:
+    """Select named members from a shared archive independently of member order."""
+    path = tmp_path / "samples.npz"
+    np.savez(
+        path,
+        unused=np.zeros((1,)),
+        pine=np.ones((2, 3), dtype=np.float32),
+        oak=np.zeros((2, 3), dtype=np.float64),
+    )
+
+    _validate_file_sample_shapes(
+        {SampleId("1"): path, SampleId("2"): path},
+        sample_labels={SampleId("1"): "oak", SampleId("2"): "pine"},
+        shape=(2, 3),
+    )
+
+
+@pytest.mark.parametrize(
+    ("label", "message"),
+    [
+        ("missing", "sample '2' has no array key 'missing'"),
+        ("pine", r"sample '2' at key 'pine' has shape \(3, 2\), expected \(2, 3\)"),
+    ],
+)
+def test_validate_file_sample_shapes_rejects_invalid_npz_members(
+    tmp_path: Path,
+    label: str,
+    message: str,
+) -> None:
+    """Reject missing keys and mismatched shapes in selected archive members."""
+    path = tmp_path / "samples.npz"
+    np.savez(path, oak=np.zeros((2, 3)), pine=np.zeros((3, 2)))
+
+    with pytest.raises(ValueError, match=message):
+        _validate_file_sample_shapes(
+            {SampleId("1"): path, SampleId("2"): path},
+            sample_labels={SampleId("1"): "oak", SampleId("2"): label},
+            shape=(2, 3),
+        )
+
+
+@pytest.mark.parametrize(
+    ("filename", "message"),
+    [
+        ("source.csv", r"must use a NumPy \.npy or \.npz source"),
+        ("source.npy", "unreadable NumPy array"),
+        ("source.npz", "Unreadable NumPy archive"),
+    ],
+)
+def test_validate_file_sample_shapes_rejects_unsupported_or_corrupt_sources(
+    tmp_path: Path,
+    filename: str,
+    message: str,
+) -> None:
+    """Reject unsupported extensions and invalid array contents."""
+    path = tmp_path / filename
+    path.write_bytes(b"not a NumPy array")
+
+    with pytest.raises(ValueError, match=message):
+        _validate_file_sample_shapes(
+            {SampleId("1"): path},
+            sample_labels={SampleId("1"): "oak"},
+            shape=(1,),
+        )

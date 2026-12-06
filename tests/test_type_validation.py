@@ -9,6 +9,7 @@ import sys
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
+from os import PathLike
 from pathlib import Path
 from typing import (
     Annotated,
@@ -31,6 +32,7 @@ import pytest
 import torch
 
 import cocoonet._type_validation as type_validation
+from cocoonet._storage.paths import PathInput
 from cocoonet._type_validation import (
     validate_args,
     validate_declared_types,
@@ -476,6 +478,42 @@ def test_validate_declared_types_accepts_typing_constructs(
 ) -> None:
     """Accept supported aliases and special typing constructs."""
     validate_declared_types(value, expected_type=expected_type)
+
+
+def test_validate_args_preserves_path_input() -> None:
+    """Accept both branches of PathInput and pass through the original object."""
+
+    @validate_args
+    def retain(source: PathInput) -> PathInput:
+        """Return the validated input unchanged."""
+        return source
+
+    path = Path("samples.csv")
+    assert retain(path) is path
+    assert retain("samples.csv") == "samples.csv"
+
+
+def test_validate_declared_types_checks_path_like_representation() -> None:
+    """Validate the declared representation type of a path-like object."""
+
+    class BytesPath:
+        """Provide a bytes-valued filesystem representation."""
+
+        def __fspath__(self) -> bytes:
+            """Return the path as bytes."""
+            return b"samples.csv"
+
+    source = BytesPath()
+    validate_declared_types(source, expected_type=PathLike[bytes], field="source")
+
+    with pytest.raises(TypeError, match=r"path: source\.__fspath__\(\)"):
+        validate_declared_types(source, expected_type=PathLike[str], field="source")
+
+
+def test_validate_declared_types_rejects_plain_string_for_path_like() -> None:
+    """Require a path-like object even when a string can be passed to fspath."""
+    with pytest.raises(TypeError, match=r"path: source"):
+        validate_declared_types("samples.csv", expected_type=PathLike[str], field="source")
 
 
 def test_validate_declared_types_applies_strict_literal_matching() -> None:

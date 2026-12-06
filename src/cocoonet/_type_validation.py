@@ -9,6 +9,7 @@ from dataclasses import fields, is_dataclass
 from functools import lru_cache, wraps
 from importlib import import_module
 from itertools import islice
+from os import PathLike, fspath
 from types import ModuleType, NoneType, SimpleNamespace, UnionType
 from typing import (
     Annotated,
@@ -884,6 +885,19 @@ def _validate_alias_or_variable(
     return False
 
 
+def _validate_path_like(
+    value: object,
+    expected_type: object,
+    path: str,
+    visited: set[tuple[int, int]],
+) -> None:
+    """Check a path-like object and validate the representation it exposes."""
+    if not isinstance(value, PathLike):
+        _fail(path, expected_type, value)
+
+    _validate(fspath(value), get_args(expected_type)[0], f"{path}.__fspath__()", visited)
+
+
 def _validate_special(
     value: object,
     expected_type: object,
@@ -913,6 +927,10 @@ def _validate_special(
 
     origin = get_origin(expected_type)
     arguments = get_args(expected_type)
+
+    if origin is PathLike:
+        _validate_path_like(value, expected_type, path, visited)
+        return True
 
     if origin in (Required, NotRequired, Annotated):
         _validate(value, arguments[0], path, visited)
@@ -1412,6 +1430,10 @@ def validate_declared_types(
     inspected recursively. Type failures identify the nested path, expected
     annotation, actual qualified type, and a bounded preview of the actual
     value.
+
+    For parameterized ``os.PathLike`` annotations, validation inspects the
+    representation returned by ``os.fspath()`` against the type argument.
+    The original object is preserved and the filesystem is not accessed.
 
     Operations required to inspect user-defined values, including equality,
     attribute access, container traversal, and custom runtime type checks, may

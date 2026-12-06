@@ -10,19 +10,27 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
-from openpyxl import load_workbook
+from openpyxl import Workbook, load_workbook
 from openpyxl.worksheet._writer import ALL_TEMP_FILES
 
-from cocoonet._contracts.data import FeatureValues, SampleRecord
-from cocoonet._contracts.identity import DatasetId, SampleId, TargetValue
+from cocoonet._contracts.data import FeatureValues, PartitionConfiguration, PartitionReference, SampleRecord
+from cocoonet._contracts.identity import DatasetId, PartitionId, SampleId, TargetValue
 from cocoonet._dataset import (
     DatasetConfiguration,
+    FileDatasetSchema,
     InlineDatasetSchema,
     prepare_dataset_reference,
     standardize_dataset_source,
 )
+from cocoonet._partition import realize_partition_schedule
 from cocoonet._storage.dataset_reference import (
     _collect_original_sources,
+    _decode_root_dataset_identity,
+    _decode_root_dataset_metadata,
+    _decode_root_dataset_samples,
+    _decode_root_dataset_settings,
+    _decode_root_inline_features,
+    _decode_root_original_sources,
     _derive_dataset_identity,
     _derive_file_dataset_id,
     _encode_root_dataset_metadata,
@@ -32,9 +40,14 @@ from cocoonet._storage.dataset_reference import (
     _fingerprint_canonical_python_table,
     _fingerprint_original_dataset,
     _inspect_original_source,
+    _load_root_dataset_reference,
+    _prepare_root_dataset_registration,
     _publish_root_dataset_reference,
+    _publish_root_dataset_registration,
     _write_root_dataset_reference,
 )
+from cocoonet._storage.partition_schedule import persist_partition_schedule
+from cocoonet._storage.paths import build_root_storage_layout
 
 
 @pytest.mark.parametrize(
@@ -664,3 +677,500 @@ def test_publish_root_dataset_reference_replaces_only_after_encoding(
             workbook.close()
 
     assert not path.with_suffix(".xlsx.partial").exists()
+
+
+@pytest.fixture
+def encoded_root_metadata(
+    metadata_configuration: DatasetConfiguration,
+) -> tuple[tuple[str, str | None], ...]:
+    """Supply metadata rows from the root workbook encoder."""
+    return _encode_root_dataset_metadata(
+        metadata_configuration,
+        version="0.3.0",
+        modified_at=datetime(2026, 12, 6, tzinfo=timezone.utc),
+        original_dataset_sha256="a" * 64,
+    )
+
+
+@pytest.mark.parametrize("blank_shape", [("shape",), ("shape", None)])
+def test_decode_root_dataset_metadata_accepts_blank_shape(
+    encoded_root_metadata: tuple[tuple[str, str | None], ...],
+    blank_shape: tuple[object, ...],
+) -> None:
+    """Decode both explicit and omitted trailing blank shape cells."""
+    header, *rows = encoded_root_metadata
+    decoded = _decode_root_dataset_metadata(header, (*rows[:-2], blank_shape, rows[-1]), expected_version="0.3.0")
+    expected = dict(rows)
+    expected["shape"] = ""
+
+    assert decoded == expected
+
+
+@pytest.mark.parametrize(
+    ("row_index", "replacement", "message"),
+    [
+        (1, ("storage_schema_version", "2"), "storage_schema_version"),
+        (2, ("cocoonet_version", "0.2.0"), "cocoonet_version"),
+        (4, ("task_kind", "inline"), "unique known field"),
+        (4, ("unexpected", "inline"), "unique known field"),
+        (4, ("input_kind", None), "valid text value"),
+    ],
+)
+def test_decode_root_dataset_metadata_rejects_invalid_rows(
+    encoded_root_metadata: tuple[tuple[str, str | None], ...],
+    row_index: int,
+    replacement: tuple[object, ...],
+    message: str,
+) -> None:
+    """Reject incompatible versions, duplicate fields, and malformed values."""
+    header = encoded_root_metadata[0]
+    rows: list[tuple[object, ...]] = list(encoded_root_metadata[1:])
+    rows[row_index] = replacement
+
+    with pytest.raises(ValueError, match=message):
+        _decode_root_dataset_metadata(header, tuple(rows), expected_version="0.3.0")
+
+
+@pytest.mark.parametrize(
+    ("settings", "expected_shape"),
+    [
+        (("inline", "regression", "float32", ""), None),
+        (("inline", "classification", "float16", "(3,)"), (3,)),
+        (("file", "classification", "float64", "(2, 3)"), (2, 3)),
+    ],
+)
+def test_decode_root_dataset_settings(
+    settings: tuple[str, str, str, str],
+    expected_shape: tuple[int, ...] | None,
+) -> None:
+    """Restore supported dataset settings and positive shape dimensions."""
+    input_kind, task_kind, precision, shape_text = settings
+
+    assert _decode_root_dataset_settings(
+        {
+            "input_kind": input_kind,
+            "task_kind": task_kind,
+            "feature_float_precision": precision,
+            "shape": shape_text,
+        }
+    ) == (input_kind, task_kind, precision, expected_shape)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"input_kind": "other"}, "input_kind"),
+        ({"task_kind": "other"}, "task_kind"),
+        ({"feature_float_precision": "int32"}, "feature_float_precision"),
+        ({"shape": "(0,)"}, "Shape dimensions must be positive integers"),
+        ({"input_kind": "file"}, "shape is required for file-backed input"),
+    ],
+)
+def test_decode_root_dataset_settings_rejects_invalid_values(
+    overrides: dict[str, str],
+    message: str,
+) -> None:
+    """Reject unsupported settings, invalid dimensions, and missing file shapes."""
+    metadata = {
+        "input_kind": "inline",
+        "task_kind": "regression",
+        "feature_float_precision": "float32",
+        "shape": "",
+    }
+    metadata.update(overrides)
+
+    with pytest.raises(ValueError, match=message):
+        _decode_root_dataset_settings(metadata)
+
+
+@pytest.mark.parametrize("scalar_type", [np.float16, np.float32, np.float64])
+def test_decode_root_inline_features_at_configured_precision[Scalar: (np.float16, np.float32, np.float64)](
+    scalar_type: type[Scalar],
+) -> None:
+    """Recover sample order, scalar precision, and signed zero."""
+    first, second = SampleId("1"), SampleId("2")
+
+    columns, decoded = _decode_root_inline_features(
+        ("sample_id", "x1", "x2"),
+        (("1", "2.5e-01", "-0e+00"), ("2", "1.5e+00", "2e+00")),
+        sample_ids=(first, second),
+        scalar_type=scalar_type,
+    )
+
+    assert columns == ("x1", "x2")
+    assert list(decoded) == [first, second]
+    assert decoded[first] == (scalar_type(0.25), scalar_type(-0.0))
+    assert decoded[second] == (scalar_type(1.5), scalar_type(2.0))
+    assert all(type(value) is scalar_type for features in decoded.values() for value in features)
+    assert decoded[first][1].tobytes() == scalar_type(-0.0).tobytes()
+
+
+@pytest.mark.parametrize(
+    ("header", "rows", "message"),
+    [
+        (("sample_id", "x2"), (("1", "1"),), "consecutive x columns"),
+        (("sample_id", "x1"), (), "one row per sample"),
+        (("sample_id", "x1"), (("2", "1"),), "must match sample '1'"),
+        (("sample_id", "x1"), (("1", "1", "2"),), "feature columns"),
+        (("sample_id", "x1"), (("1", 1.0),), "must contain decimal text"),
+        (("sample_id", "x1"), (("1", "invalid"),), "invalid decimal text"),
+    ],
+)
+def test_decode_root_inline_features_rejects_malformed_rows(
+    header: tuple[object, ...],
+    rows: tuple[tuple[object, ...], ...],
+    message: str,
+) -> None:
+    """Reject malformed feature layout and values before registration."""
+    with pytest.raises(ValueError, match=message):
+        _decode_root_inline_features(header, rows, sample_ids=(SampleId("1"),), scalar_type=np.float32)
+
+
+def test_decode_root_original_sources_round_trips_shared_path(tmp_path: Path) -> None:
+    """Recover nanosecond metadata for a file referenced by two samples."""
+    path = tmp_path / "source.csv"
+    sources = {SampleId("1"): path, SampleId("2"): path}
+    digest = sha256(b"12:1000000123").hexdigest()
+    metadata = {path: (12, 1_000_000_123, digest)}
+    header, *rows = _encode_root_original_sources(sources, source_metadata=metadata)
+
+    assert _decode_root_original_sources(header, tuple(rows), sources=sources) == metadata
+    assert _decode_root_original_sources(header, (), sources={}) == {}
+
+
+@pytest.mark.parametrize(
+    ("column", "value", "message"),
+    [
+        (1, "other.csv", "must match the path"),
+        (2, True, "nonnegative integer size"),
+        (3, "1970-01-01T00:00:01.000000123+01:00", "UTC ISO 8601 timestamp"),
+        (4, "0" * 64, "mismatched metadata digest"),
+    ],
+)
+def test_decode_root_original_sources_rejects_malformed_rows(
+    tmp_path: Path,
+    column: int,
+    value: object,
+    message: str,
+) -> None:
+    """Reject invalid associations, sizes, timestamps, and digests."""
+    path = tmp_path / "source.csv"
+    sources = {SampleId("1"): path}
+    digest = sha256(b"12:1000000123").hexdigest()
+    header, row = _encode_root_original_sources(sources, source_metadata={path: (12, 1_000_000_123, digest)})
+    changed = (*row[:column], value, *row[column + 1 :])
+
+    with pytest.raises(ValueError, match=message):
+        _decode_root_original_sources(header, (changed,), sources=sources)
+
+
+def test_decode_root_dataset_samples_recovers_text_and_blank_cells() -> None:
+    """Preserve text targets and recover empty text and omitted source cells."""
+    header = ("sample_id", "sample_label", "target", "group", "train_mask", "test_mask", "source")
+    rows = (("1", "=oak", "#N/A", "woods", 1, 0), ("2", None, None, None, 0, 1, None))
+
+    assert _decode_root_dataset_samples(header, rows, task_kind="classification") == (
+        (SampleId("1"), "=oak", "#N/A", "woods", 1, 0, None),
+        (SampleId("2"), "", "", "", 0, 1, None),
+    )
+
+
+def test_decode_root_dataset_samples_restores_numeric_target_and_path(tmp_path: Path) -> None:
+    """Restore a numeric regression target and its physical source path."""
+    header = ("sample_id", "sample_label", "target", "group", "train_mask", "test_mask", "source")
+    source = tmp_path / "source.npy"
+    rows = (("1", "oak", 2, "woods", 1, 1, str(source)),)
+
+    (sample,) = _decode_root_dataset_samples(header, rows, task_kind="regression")
+
+    assert sample == (SampleId("1"), "oak", 2.0, "woods", 1, 1, source)
+    assert type(sample[2]) is float
+
+
+@pytest.mark.parametrize(
+    ("row", "message"),
+    [
+        (("2", "oak", 1.0, "woods", 1, 1), "must match sample '1'"),
+        (("1", "oak", 1.0, "woods", 1, 1, None, "extra"), "and the header"),
+        (("1", "oak", 1.0, "woods", True, 1), "integer masks 0 or 1"),
+        (("1", "oak", 1.0, "woods", 1, 2), "integer masks 0 or 1"),
+        (("1", "oak", 1.0, "woods", 1, 1, 7), "text source or a blank source"),
+        (("1", "oak", "1.0", "woods", 1, 1), "invalid regression target"),
+        (("1", "oak", float("inf"), "woods", 1, 1), "invalid regression target"),
+    ],
+)
+def test_decode_root_dataset_samples_rejects_malformed_rows(
+    row: tuple[object, ...],
+    message: str,
+) -> None:
+    """Reject invalid sample order, row width, masks, source cells, and targets."""
+    header = ("sample_id", "sample_label", "target", "group", "train_mask", "test_mask", "source")
+
+    with pytest.raises(ValueError, match=message):
+        _decode_root_dataset_samples(header, (row,), task_kind="regression")
+
+
+def test_decode_root_dataset_identity_preserves_saved_values(
+    encoded_root_metadata: tuple[tuple[str, str | None], ...],
+) -> None:
+    """Recover the saved ID and fingerprint from encoder-produced metadata."""
+    header, *rows = encoded_root_metadata
+    metadata = _decode_root_dataset_metadata(header, tuple(rows), expected_version="0.3.0")
+
+    assert _decode_root_dataset_identity(metadata) == (DatasetId("0123456789ab"), "a" * 64)
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("dataset_id", "0123456789AB", "dataset_id must be exactly 12 lowercase hexadecimal characters"),
+        ("original_dataset_sha256", "a" * 63, "original_dataset_sha256 must contain 64"),
+        ("last_modified_datetime", "invalid", "last_modified_datetime must be an ISO 8601 timestamp"),
+        ("last_modified_datetime", "2026-12-06T00:00:00", "last_modified_datetime must include a timezone"),
+    ],
+)
+def test_decode_root_dataset_identity_rejects_invalid_values(
+    encoded_root_metadata: tuple[tuple[str, str | None], ...],
+    field: str,
+    value: str,
+    message: str,
+) -> None:
+    """Reject malformed identity, fingerprint, and timestamp values."""
+    header, *rows = encoded_root_metadata
+    metadata = _decode_root_dataset_metadata(header, tuple(rows), expected_version="0.3.0")
+    metadata[field] = value
+
+    with pytest.raises(ValueError, match=message):
+        _decode_root_dataset_identity(metadata)
+
+
+@pytest.mark.parametrize("file_backed", [False, True])
+def test_load_root_dataset_reference_recovers_saved_contents(
+    tmp_path: Path,
+    metadata_configuration: DatasetConfiguration,
+    file_backed: bool,
+) -> None:
+    """Recover persisted records and provenance for inline and file-backed samples."""
+    sample_id = SampleId("1")
+    source = tmp_path / "source.npy"
+    sample = SampleRecord(
+        sample_id=sample_id,
+        sample_label="oak",
+        group="woods",
+        train_mask=1,
+        test_mask=0,
+        target=1.5,
+        sources="source.npy" if file_backed else (np.float32(0.25),),
+    )
+    configuration = replace(
+        metadata_configuration,
+        input_kind="file" if file_backed else "inline",
+        schema=FileDatasetSchema() if file_backed else InlineDatasetSchema(feature_columns=("x1",)),
+        shape=(1,),
+        records=(sample,),
+    )
+    digest = sha256(b"12:1000000123").hexdigest()
+    sources = {sample_id: source} if file_backed else {}
+    source_metadata = {source: (12, 1_000_000_123, digest)} if file_backed else {}
+    path = tmp_path / "root_data_reference.xlsx"
+    _publish_root_dataset_reference(
+        path,
+        configuration,
+        sources=sources,
+        source_metadata=source_metadata,
+        original_dataset_sha256="a" * 64,
+    )
+
+    loaded = _load_root_dataset_reference(path)
+
+    assert loaded.dataset_id == configuration.dataset_id
+    assert loaded.original_dataset_sha256 == "a" * 64
+    assert loaded.input_kind == configuration.input_kind
+    assert loaded.task_kind == "regression"
+    assert loaded.floating_precision == "float32"
+    assert loaded.shape == (1,)
+    assert loaded.samples == ((sample_id, "oak", 1.5, "woods", 1, 0, source if file_backed else None),)
+    assert loaded.original_sources == source_metadata
+    assert loaded.inline_feature_columns == (() if file_backed else ("x1",))
+    if file_backed:
+        assert loaded.inline_features == {}
+    else:
+        assert loaded.inline_features == {sample_id: (np.float32(0.25),)}
+        assert type(loaded.inline_features[sample_id][0]) is np.float32
+
+
+def test_load_root_dataset_reference_rejects_missing_worksheets(tmp_path: Path) -> None:
+    """Reject a workbook without the required root reference worksheets."""
+    path = tmp_path / "root_data_reference.xlsx"
+    workbook = Workbook()
+    try:
+        workbook.save(path)
+    finally:
+        workbook.close()
+
+    with pytest.raises(ValueError, match="invalid worksheet names"):
+        _load_root_dataset_reference(path)
+
+
+def test_prepare_root_dataset_registration_for_inline_python_table(tmp_path: Path) -> None:
+    """Prepare inline records and identity without creating a workbook."""
+    table = pd.DataFrame({"sample_label": ["oak"], "target_value": [1.5], "x1": [0.25]})
+    work_dir = tmp_path / "managed"
+
+    configuration, sources, metadata, fingerprint = _prepare_root_dataset_registration(
+        table,
+        work_dir=work_dir,
+        input_kind="inline",
+        task_kind="regression",
+        shape=(1,),
+        floating_precision="float32",
+    )
+
+    assert configuration.dataset_id == DatasetId(fingerprint[:12])
+    assert configuration.configuration_source is None
+    assert configuration.shape == (1,)
+    assert configuration.records == (
+        SampleRecord(
+            sample_id=SampleId("1"),
+            sample_label="oak",
+            group="oak",
+            train_mask=1,
+            test_mask=1,
+            target=1.5,
+            sources=(np.float32(0.25),),
+        ),
+    )
+    assert sources == {}
+    assert metadata == {}
+    assert not work_dir.exists()
+
+
+def test_prepare_root_dataset_registration_for_shared_npz_source(tmp_path: Path) -> None:
+    """Resolve a shared archive and validate both selected sample keys."""
+    configuration_source = tmp_path / "dataset.csv"
+    archive_path = tmp_path / "samples.npz"
+    configuration_source.write_text(
+        "sample_label,target_value,path\noak,1.5,samples.npz\npine,2.5,samples.npz\n",
+        encoding="utf-8",
+    )
+    np.savez(archive_path, pine=np.ones((2, 3)), oak=np.zeros((2, 3)))
+    work_dir = tmp_path / "managed"
+
+    configuration, sources, metadata, fingerprint = _prepare_root_dataset_registration(
+        configuration_source,
+        work_dir=work_dir,
+        input_kind="file",
+        task_kind="regression",
+        shape=(2, 3),
+        floating_precision="float32",
+    )
+
+    resolved_configuration = configuration_source.resolve()
+    resolved_archive = archive_path.resolve()
+    assert configuration.configuration_source == resolved_configuration
+    assert configuration.shape == (2, 3)
+    assert tuple(record.sample_label for record in configuration.records) == ("oak", "pine")
+    assert tuple(record.sources for record in configuration.records) == ("1/samples.npz", "1/samples.npz")
+    assert sources == {SampleId("1"): resolved_archive, SampleId("2"): resolved_archive}
+    assert list(metadata) == [resolved_configuration, resolved_archive]
+    assert len(fingerprint) == 64
+    assert not work_dir.exists()
+
+
+def test_prepare_root_dataset_registration_rejects_missing_npz_key(tmp_path: Path) -> None:
+    """Reject a sample label that does not select an array in its archive."""
+    archive_path = tmp_path / "samples.npz"
+    np.savez(archive_path, pine=np.zeros((2, 3)))
+    table = pd.DataFrame({"sample_label": ["oak"], "target_value": [1.5], "path": [str(archive_path)]})
+    work_dir = tmp_path / "managed"
+
+    with pytest.raises(ValueError, match="sample '1' has no array key 'oak'"):
+        _prepare_root_dataset_registration(
+            table,
+            work_dir=work_dir,
+            input_kind="file",
+            task_kind="regression",
+            shape=(2, 3),
+            floating_precision="float32",
+        )
+
+    assert not work_dir.exists()
+
+
+@pytest.mark.parametrize("fail_publication", [False, True])
+def test_publish_root_dataset_registration_preserves_split_on_failure(
+    tmp_path: Path,
+    fail_publication: bool,
+) -> None:
+    """Clear the old split on success and restore it if publication fails."""
+    layout = build_root_storage_layout(tmp_path)
+    table = pd.DataFrame(
+        {
+            "sample_label": ["oak", "pine", "birch"],
+            "target_value": [1.5, 2.5, 3.5],
+            "x1": [0.25, 0.5, 0.75],
+        }
+    )
+    configuration, sources, metadata, fingerprint = _prepare_root_dataset_registration(
+        table,
+        work_dir=layout.work_dir,
+        input_kind="inline",
+        task_kind="regression",
+        shape=(1,),
+        floating_precision="float32",
+    )
+    _publish_root_dataset_reference(
+        layout.root_data_reference_xlsx,
+        configuration,
+        sources=sources,
+        source_metadata=metadata,
+        original_dataset_sha256=fingerprint,
+    )
+    schedule = realize_partition_schedule(
+        PartitionReference(partition_id=PartitionId("1"), dataset_id=configuration.dataset_id),
+        PartitionConfiguration(method="train-test-split", train_size=2, test_size=1),
+        samples=configuration.records,
+    )
+    split = layout.partition_schedules_xlsx
+    persist_partition_schedule(split, schedule, samples=configuration.records)
+    original_split = split.read_bytes()
+    original_dataset = layout.root_data_reference_xlsx.read_bytes()
+
+    candidate, sources, metadata, fingerprint = _prepare_root_dataset_registration(
+        table.assign(x1=[1.0, 2.0, 3.0]),
+        work_dir=layout.work_dir,
+        input_kind="inline",
+        task_kind="regression",
+        shape=(1,),
+        floating_precision="float32",
+    )
+    staging = layout.root_data_reference_xlsx.with_suffix(".xlsx.partial")
+
+    if fail_publication:
+        staging.write_bytes(b"occupied")
+        with pytest.raises(FileExistsError):
+            _publish_root_dataset_registration(
+                layout,
+                candidate,
+                sources=sources,
+                source_metadata=metadata,
+                original_dataset_sha256=fingerprint,
+                replace=True,
+            )
+        assert split.read_bytes() == original_split
+        assert layout.root_data_reference_xlsx.read_bytes() == original_dataset
+        assert staging.read_bytes() == b"occupied"
+    else:
+        _publish_root_dataset_registration(
+            layout,
+            candidate,
+            sources=sources,
+            source_metadata=metadata,
+            original_dataset_sha256=fingerprint,
+            replace=True,
+        )
+        assert not split.exists()
+        assert not staging.exists()
+        assert _load_root_dataset_reference(layout.root_data_reference_xlsx).dataset_id == candidate.dataset_id
+
+    assert not list(layout.work_dir.glob(".dataset-split-*"))

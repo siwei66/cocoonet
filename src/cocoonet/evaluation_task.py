@@ -6,10 +6,10 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Literal
+from typing import Literal
 
-if TYPE_CHECKING:
-    import pandas as pd
+import pandas as pd
+from numpy.typing import ArrayLike
 
 from cocoonet._contracts.data import PartitionReference
 from cocoonet._contracts.execution import (
@@ -25,7 +25,9 @@ from cocoonet._contracts.execution import (
 )
 from cocoonet._contracts.identity import ModelId, ParentId, ScalarLabel
 from cocoonet._contracts.state import ExecutionStatus
-from cocoonet._storage.paths import PathInput, resolve_physical_path
+from cocoonet._dataset import DatasetConfiguration
+from cocoonet._storage.dataset_reference import _prepare_root_dataset_registration, _publish_root_dataset_registration
+from cocoonet._storage.paths import PathInput, build_root_storage_layout, resolve_physical_path
 from cocoonet._storage.work_directory import (
     _clone_configuration_work_directory,
     _clone_work_directory,
@@ -529,6 +531,7 @@ class EvaluationTask:
     _execution_status: ExecutionStatus
     _data_partition: PartitionReference | None
     _evaluation_config: EvaluationReference | None
+    _dataset_configuration: DatasetConfiguration | None
     _dataset_sources: tuple[Path, ...]
     _models: list[_RegisteredModel]
     _available_workers: list[WorkerConfiguration]
@@ -554,6 +557,7 @@ class EvaluationTask:
         self._execution_status = ExecutionStatus.NOT_STARTED
         self._data_partition = None
         self._evaluation_config = None
+        self._dataset_configuration = None
         self._dataset_sources = ()
         self._models = []
         self._workers = []
@@ -701,6 +705,7 @@ class EvaluationTask:
         cloned._execution_status = ExecutionStatus.NOT_STARTED
         cloned._data_partition = self._data_partition
         cloned._evaluation_config = self._evaluation_config
+        cloned._dataset_configuration = self._dataset_configuration
         cloned._dataset_sources = self._dataset_sources
         cloned._models = list(self._models)
         cloned._workers = list(self._workers)
@@ -784,6 +789,7 @@ class EvaluationTask:
         cloned._execution_status = self._execution_status
         cloned._data_partition = self._data_partition
         cloned._evaluation_config = self._evaluation_config
+        cloned._dataset_configuration = self._dataset_configuration
         cloned._dataset_sources = self._dataset_sources
         cloned._models = cloned_models
         cloned._workers = list(self._workers)
@@ -838,6 +844,104 @@ class EvaluationTask:
         self._consolidation_state = ConsolidationState.INITIALIZED
         self._parent_id = None
         self._execution_status = ExecutionStatus.NOT_STARTED
+
+    @validate_args
+    def load_dataset(
+        self,
+        source: PathInput | pd.DataFrame | ArrayLike,
+        input_kind: Literal["inline", "file"],
+        task_kind: Literal["regression", "classification"],
+        *,
+        shape: tuple[int, ...] | None = None,
+        feature_float_precision: Literal["float16", "float32", "float64"] = "float32",
+        suppress_return: bool = True,
+        replace: bool = False,
+    ) -> DatasetConfiguration | None:
+        """Validate and register the active dataset.
+
+        Parameters
+        ----------
+        source : PathInput, pandas.DataFrame, or array-like
+            Dataset reference table or a path to its CSV file. For file-backed
+            input, each row's ``path`` must point to a NumPy ``.npy`` or ``.npz``
+            file. A ``.npy`` file supplies one sample and must have a unique
+            resolved path across rows. A ``.npz`` archive may supply several
+            samples, each selected by an exact ``sample_label`` key match.
+        input_kind : {"inline", "file"}
+            Whether sample features are stored in the table or referenced by file.
+        task_kind : {"regression", "classification"}
+            Scientific task that determines the target value type.
+        shape : tuple of int or None, default=None
+            Sample feature shape. File-backed input requires an exact shape.
+            For inline input, a supplied shape must match the feature count.
+        feature_float_precision : {"float16", "float32", "float64"}, default="float32"
+            Floating-point precision for standardized inline features and later
+            transfer preparation.
+        suppress_return : bool, default=True
+            Whether to return ``None`` after registration.
+        replace : bool, default=False
+            Whether to replace an existing dataset and clear its active split.
+
+        Returns
+        -------
+        DatasetConfiguration or None
+            The accepted configuration when ``suppress_return`` is false.
+
+        Raises
+        ------
+        RuntimeError
+            If execution is running.
+        TypeError
+            If an argument has an incorrect runtime type.
+        ValueError
+            If the dataset is invalid or an existing dataset cannot be replaced.
+        OSError
+            If a source or workbook cannot be read, staged, or written.
+        StorageError
+            If managed storage resolution or publication fails.
+
+        Examples
+        --------
+        Register a file-backed CSV whose sample labels select arrays in an
+        archive and whose samples each have shape ``(2, 3)``.
+
+        >>> configuration = task.load_dataset(
+        ...     "samples.csv", "file", "regression", shape=(2, 3), suppress_return=False
+        ... )
+
+        Notes
+        -----
+        User-owned source files are read in place. The managed workbook is
+        published before the active in-memory configuration changes.
+        Node usage scope: Root - Registers the prospective dataset for evaluation.
+        """
+        _require_configuration_editable(self._execution_status)
+        if self._dataset_configuration is not None and not replace:
+            raise ValueError("An active dataset already exists.")
+
+        layout = build_root_storage_layout(self._work_dir)
+        configuration, sources, metadata, fingerprint = _prepare_root_dataset_registration(
+            source,
+            work_dir=layout.work_dir,
+            input_kind=input_kind,
+            task_kind=task_kind,
+            shape=shape,
+            floating_precision=feature_float_precision,
+        )
+        _publish_root_dataset_registration(
+            layout,
+            configuration,
+            sources=sources,
+            source_metadata=metadata,
+            original_dataset_sha256=fingerprint,
+            replace=replace,
+        )
+
+        self._dataset_configuration = configuration
+        self._dataset_sources = tuple(metadata)
+        self._data_partition = None
+        self._consolidation_state = _consolidation_after_evaluation_edit(self._consolidation_state)
+        return None if suppress_return else configuration
 
     def add_model(
         self,

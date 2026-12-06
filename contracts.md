@@ -195,8 +195,9 @@ When shape is configured, product(shape) must equal len(schema.feature_columns).
 | 5 | `test_mask` | int |
 | 6 | `path` | str |
 
-`path` contains exactly one nonempty data-file path per sample.
-
+`path` contains one nonempty path to a NumPy `.npy` or `.npz` file per sample.
+A `.npy` path is unique across rows and its array is the sample.
+A `.npz` path may occur in multiple rows. Each row's `sample_label` must match an array key in that archive, and the selected array is the sample.
 
 ### 1.2 Root node evaluation task
 

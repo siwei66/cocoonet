@@ -2,15 +2,20 @@
 
 import os
 from ast import literal_eval
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from itertools import repeat
+from math import prod
 from pathlib import Path
 from typing import Literal
+from zipfile import BadZipFile
 
 import numpy as np
 import pandas as pd
+from numpy.lib.npyio import NpzFile
 from numpy.typing import ArrayLike
 
-from cocoonet._contracts.data import SampleRecord, validate_sample_record
+from cocoonet._contracts.data import FeatureValues, SampleRecord, validate_sample_record
 from cocoonet._contracts.identity import DatasetId, SampleId, ScalarLabel
 from cocoonet._storage.paths import PathInput, validate_dataset_source_ownership
 from cocoonet._type_validation import validate_args
@@ -315,6 +320,135 @@ def standardize_dataset_source(  # noqa: C901
         else FileDatasetSchema(group_column=group, train_mask_column=train_mask, test_mask_column=test_mask)
     )
     return normalized, schema
+
+
+def _build_sample_records(
+    table: pd.DataFrame,
+    schema: InlineDatasetSchema | FileDatasetSchema,
+    /,
+    *,
+    shape: tuple[int, ...] | None,
+    physical_sources: Mapping[SampleId, Path],
+) -> tuple[SampleRecord, ...]:
+    """Build ordered sample records from a standardized table and prepared source paths."""
+    payloads: Iterable[FeatureValues | str]
+    if isinstance(schema, InlineDatasetSchema):
+        if shape is not None and prod(shape) != len(schema.feature_columns):
+            raise ValueError("Inline dataset shape must match the number of feature columns.")
+
+        # The standardized feature columns share one NumPy dtype, which the row tuples preserve.
+        feature_rows = table.loc[:, list(schema.feature_columns)].to_numpy()
+        payloads = (tuple(features) for features in feature_rows)
+    else:
+        if shape is None:
+            raise ValueError("File-backed datasets require a sample shape.")
+
+        # Use the first sample number to distinguish basenames and preserve shared file associations.
+        logical_by_path: dict[Path, str] = {}
+        logical_sources: list[str] = []
+        for number in range(1, len(table) + 1):
+            sample_id = SampleId(str(number))
+            path = physical_sources.get(sample_id)
+            if path is None:
+                raise ValueError(f"File-backed sample {sample_id!r} is missing its prepared source.")
+            logical_sources.append(logical_by_path.setdefault(path, f"{sample_id}/{path.name}"))
+        payloads = logical_sources
+
+    labels = table[schema.sample_label_column]
+    groups = labels if schema.group_column is None else table[schema.group_column]
+    train_masks = repeat(1, len(table)) if schema.train_mask_column is None else table[schema.train_mask_column]
+    test_masks = repeat(1, len(table)) if schema.test_mask_column is None else table[schema.test_mask_column]
+    targets = table[schema.target_column]
+
+    return tuple(
+        SampleRecord(
+            sample_id=SampleId(str(number)),
+            sample_label=label,
+            group=group,
+            train_mask=train_mask,
+            test_mask=test_mask,
+            target=target,
+            sources=payload,
+        )
+        for number, (label, group, train_mask, test_mask, target, payload) in enumerate(
+            zip(labels, groups, train_masks, test_masks, targets, payloads, strict=True),
+            start=1,
+        )
+    )
+
+
+def _validate_file_sample_shapes(
+    physical_sources: Mapping[SampleId, Path],
+    /,
+    *,
+    sample_labels: Mapping[SampleId, ScalarLabel],
+    shape: tuple[int, ...],
+) -> None:
+    """Check shapes for unique .npy files and label-keyed arrays in .npz archives."""
+    checked_npy: set[Path] = set()
+    archive_samples: dict[Path, list[tuple[SampleId, str]]] = {}
+
+    for sample_id, path in physical_sources.items():
+        suffix = path.suffix.casefold()
+        if suffix == ".npz":
+            archive_samples.setdefault(path, []).append((sample_id, str(sample_labels[sample_id])))
+            continue
+        if suffix != ".npy":
+            raise ValueError(f"File-backed sample {sample_id!r} must use a NumPy .npy or .npz source: {str(path)!r}.")
+        if path in checked_npy:
+            raise ValueError(f"File-backed sample {sample_id!r} reuses a .npy source: {str(path)!r}.")
+
+        try:
+            actual_shape = np.lib.format.open_memmap(path, mode="r").shape
+        except ValueError as error:
+            raise ValueError(
+                f"File-backed sample {sample_id!r} has an unreadable NumPy array: {str(path)!r}."
+            ) from error
+        if actual_shape != shape:
+            raise ValueError(
+                f"File-backed sample {sample_id!r} has shape {actual_shape!r}, expected {shape!r}: {str(path)!r}."
+            )
+
+        checked_npy.add(path)
+
+    # Open a shared archive once and validate each label against its own array.
+    for path, samples in archive_samples.items():
+        _validate_npz_sample_shapes(path, samples, shape=shape)
+
+
+def _validate_npz_sample_shapes(
+    path: Path,
+    samples: list[tuple[SampleId, str]],
+    /,
+    *,
+    shape: tuple[int, ...],
+) -> None:
+    """Validate the selected arrays in one NumPy archive."""
+    try:
+        archive = np.load(path, allow_pickle=False)
+    except (ValueError, BadZipFile) as error:
+        raise ValueError(f"Unreadable NumPy archive: {str(path)!r}.") from error
+    if not isinstance(archive, NpzFile):
+        raise ValueError(f"Expected a NumPy .npz archive: {str(path)!r}.")
+
+    with archive:
+        keys = set(archive.files)
+        for sample_id, label in samples:
+            if label not in keys:
+                raise ValueError(f"File-backed sample {sample_id!r} has no array key {label!r} in {str(path)!r}.")
+            try:
+                array = archive[label]
+            except (ValueError, BadZipFile) as error:
+                raise ValueError(
+                    f"File-backed sample {sample_id!r} has an unreadable array at key {label!r} in {str(path)!r}."
+                ) from error
+            if not isinstance(array, np.ndarray):
+                raise ValueError(f"Archive key {label!r} for sample {sample_id!r} is not an array in {str(path)!r}.")
+            if array.shape != shape:
+                raise ValueError(
+                    f"File-backed sample {sample_id!r} at key {label!r} has shape "
+                    f"{array.shape!r}, expected {shape!r}: {str(path)!r}."
+                )
 
 
 @validate_args

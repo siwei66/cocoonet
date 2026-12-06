@@ -7,6 +7,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, get_type_hints
 
+import pandas as pd
 import pytest
 
 from cocoonet._contracts.data import PartitionReference
@@ -26,6 +27,12 @@ from cocoonet._contracts.identity import (
     WorkerId,
 )
 from cocoonet._contracts.state import ExecutionStatus
+from cocoonet._dataset import DatasetConfiguration
+from cocoonet._storage.dataset_reference import (
+    _load_root_dataset_reference,
+    _prepare_root_dataset_registration,
+    _publish_root_dataset_reference,
+)
 from cocoonet.configuration import (
     WorkerConfiguration,
     WorkerKind,
@@ -37,7 +44,7 @@ from cocoonet.evaluation_task import (
 
 
 def test_evaluation_task_declares_exact_owned_fields() -> None:
-    """Declare the complete Phase 3 configuration ownership boundary."""
+    """Declare the complete root configuration ownership boundary."""
     assert get_type_hints(EvaluationTask) == {
         "_work_dir": Path,
         "_consolidation_state": ConsolidationState,
@@ -45,6 +52,7 @@ def test_evaluation_task_declares_exact_owned_fields() -> None:
         "_execution_status": ExecutionStatus,
         "_data_partition": PartitionReference | None,
         "_evaluation_config": EvaluationReference | None,
+        "_dataset_configuration": DatasetConfiguration | None,
         "_dataset_sources": tuple[Path, ...],
         "_models": list[_RegisteredModel],
         "_available_workers": list[WorkerConfiguration],
@@ -73,6 +81,7 @@ def test_evaluation_task_constructs_missing_work_dir_with_empty_configuration(
     assert task._execution_status is ExecutionStatus.NOT_STARTED
     assert task._data_partition is None
     assert task._evaluation_config is None
+    assert task._dataset_configuration is None
     assert task._dataset_sources == ()
     assert task._models == []
     assert task._workers == []
@@ -644,3 +653,107 @@ def test_clone_rejects_running_before_destination_mutation(
         task.clone(destination)
 
     assert not destination.exists()
+
+
+@pytest.mark.parametrize("with_progress", [False, True])
+def test_clone_retains_active_dataset_configuration(tmp_path: Path, with_progress: bool) -> None:
+    """Retain the accepted dataset and its workbook in both clone modes."""
+    task = EvaluationTask(tmp_path / "source-work-dir")
+    table = pd.DataFrame({"sample_label": ["oak"], "target_value": [1.5], "x1": [0.25]})
+    configuration, sources, metadata, fingerprint = _prepare_root_dataset_registration(
+        table,
+        work_dir=task.work_dir,
+        input_kind="inline",
+        task_kind="regression",
+        shape=(1,),
+        floating_precision="float32",
+    )
+    workbook = task.work_dir / "root_data_reference.xlsx"
+    _publish_root_dataset_reference(
+        workbook,
+        configuration,
+        sources=sources,
+        source_metadata=metadata,
+        original_dataset_sha256=fingerprint,
+    )
+    task._dataset_configuration = configuration
+
+    destination = tmp_path / "clone"
+    destination.mkdir()
+    cloned = task.clone(destination) if with_progress else task.clone_configuration(destination)
+
+    assert cloned._dataset_configuration is configuration
+    assert (cloned.work_dir / workbook.name).read_bytes() == workbook.read_bytes()
+    cloned._dataset_configuration = None
+    assert task._dataset_configuration is configuration
+
+
+def test_load_dataset_registers_csv_source_and_preserves_existing_dataset_by_default(tmp_path: Path) -> None:
+    """Publish a dataset and reject a second load unless replacement is enabled."""
+    source = tmp_path / "source.csv"
+    source.write_text("sample_label,target_value,x1\noak,1.5,0.25\n", encoding="utf-8")
+    task = EvaluationTask(tmp_path / "managed")
+    workbook = task.work_dir / "root_data_reference.xlsx"
+
+    assert task.load_dataset(source, "inline", "regression") is None
+    original = task._dataset_configuration
+    assert original is not None
+    assert original.configuration_source == source.resolve()
+    assert task._dataset_sources == (source.resolve(),)
+    assert _load_root_dataset_reference(workbook).dataset_id == original.dataset_id
+    original_bytes = workbook.read_bytes()
+    replacement = pd.DataFrame({"sample_label": ["pine"], "target_value": [2.5], "x1": [0.5]})
+
+    with pytest.raises(ValueError, match="An active dataset already exists"):
+        task.load_dataset(replacement, "inline", "regression")
+
+    assert task._dataset_configuration is original
+    assert workbook.read_bytes() == original_bytes
+
+
+def test_load_dataset_replacement_updates_state_only_after_publication(tmp_path: Path) -> None:
+    """Keep the original dataset and split reference until replacement succeeds."""
+    task = EvaluationTask(tmp_path / "managed")
+    table = pd.DataFrame({"sample_label": ["oak"], "target_value": [1.5], "x1": [0.25]})
+    original = task.load_dataset(table, "inline", "regression", suppress_return=False)
+    assert original is not None
+    split = PartitionReference(partition_id=PartitionId("1"), dataset_id=original.dataset_id)
+    task._data_partition = split
+    task._consolidation_state = ConsolidationState.CONSOLIDATED
+    workbook = task.work_dir / "root_data_reference.xlsx"
+    original_bytes = workbook.read_bytes()
+    staging = workbook.with_suffix(".xlsx.partial")
+    staging.write_bytes(b"occupied")
+    replacement = table.assign(x1=[0.5])
+
+    with pytest.raises(FileExistsError):
+        task.load_dataset(replacement, "inline", "regression", replace=True)
+
+    assert task._dataset_configuration is original
+    assert task._data_partition is split
+    assert task.state is ConsolidationState.CONSOLIDATED
+    assert workbook.read_bytes() == original_bytes
+    assert staging.read_bytes() == b"occupied"
+
+    staging.unlink()
+    accepted = task.load_dataset(replacement, "inline", "regression", replace=True, suppress_return=False)
+
+    assert accepted is not None
+    assert accepted.dataset_id != original.dataset_id
+    assert task._dataset_configuration is accepted
+    assert task._data_partition is None
+    assert task.state is ConsolidationState.UNCONSOLIDATED
+    assert _load_root_dataset_reference(workbook).dataset_id == accepted.dataset_id
+
+
+def test_load_dataset_rejects_running_execution(tmp_path: Path) -> None:
+    """Reject dataset publication while execution is running."""
+    task = EvaluationTask(tmp_path / "managed")
+    task._execution_status = ExecutionStatus.RUNNING
+    table = pd.DataFrame({"sample_label": ["oak"], "target_value": [1.5], "x1": [0.25]})
+
+    with pytest.raises(RuntimeError, match="Configuration cannot be changed while execution is running"):
+        task.load_dataset(table, "inline", "regression")
+
+    assert task._dataset_configuration is None
+    assert not (task.work_dir / "root_data_reference.xlsx").exists()

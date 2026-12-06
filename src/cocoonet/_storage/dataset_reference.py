@@ -2,23 +2,40 @@
 
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import ExitStack
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import file_digest, sha256
 from json import dumps
-from os import fstat
+from math import isfinite
+from os import PathLike, fstat
 from pathlib import Path
-from typing import BinaryIO
+from re import fullmatch
+from tempfile import TemporaryDirectory
+from typing import BinaryIO, Literal
 
 import numpy as np
 import pandas as pd
-from openpyxl import Workbook
+from numpy.typing import ArrayLike
+from openpyxl import Workbook, load_workbook
 from openpyxl.cell import WriteOnlyCell
 
-from cocoonet._contracts.data import SampleRecord
+from cocoonet._contracts.data import FeatureValues, SampleRecord
 from cocoonet._contracts.identity import DatasetId, SampleId
-from cocoonet._dataset import DatasetConfiguration, InlineDatasetSchema
+from cocoonet._dataset import (
+    DatasetConfiguration,
+    DatasetInputKind,
+    FloatingPrecision,
+    InlineDatasetSchema,
+    _build_sample_records,
+    _validate_file_sample_shapes,
+    parse_tensor_shape,
+    prepare_dataset_reference,
+    read_dataset_source,
+    standardize_dataset_source,
+    validate_dataset_association,
+)
 from cocoonet._storage.metadata import current_compatibility_metadata
-from cocoonet._storage.paths import resolve_physical_path
+from cocoonet._storage.paths import PathInput, RootStorageLayout, _validate_dataset_id, resolve_physical_path
 from cocoonet._storage.publication import discard_staged_file, publish_staged_file, staged_file_path
 from cocoonet._type_validation import validate_declared_types
 
@@ -298,3 +315,444 @@ def _publish_root_dataset_reference(
     except BaseException:
         discard_staged_file(path)
         raise
+
+
+def _decode_root_dataset_metadata(
+    header: tuple[object, ...],
+    rows: tuple[tuple[object, ...], ...],
+    /,
+    *,
+    expected_version: str,
+) -> dict[str, str]:
+    """Validate root metadata fields and compatibility versions."""
+    required = {
+        "dataset_id",
+        "storage_schema_version",
+        "cocoonet_version",
+        "last_modified_datetime",
+        "input_kind",
+        "task_kind",
+        "feature_float_precision",
+        "shape",
+        "original_dataset_sha256",
+    }
+    if header != ("field", "value") or len(rows) != len(required):
+        raise ValueError("Root dataset metadata must have field,value headers and exactly nine fields.")
+
+    # A read-only worksheet can omit the trailing blank value for shape.
+    values: dict[str, str] = {}
+    for row_number, row in enumerate(rows, start=2):
+        match row:
+            case ("shape",) | ("shape", None) if "shape" not in values:
+                values["shape"] = ""
+            case (str(field), str(value)) if field in required and field not in values and (value or field == "shape"):
+                values[field] = value
+            case _:
+                raise ValueError(
+                    f"Root dataset metadata row {row_number} must contain a unique known field and valid text value."
+                )
+
+    if values["storage_schema_version"] != "1":
+        raise ValueError("Root dataset metadata storage_schema_version must be '1'.")
+    if values["cocoonet_version"] != expected_version:
+        raise ValueError("Root dataset metadata cocoonet_version does not match the expected version.")
+    return values
+
+
+def _decode_root_dataset_settings(
+    metadata: Mapping[str, str],
+    /,
+) -> tuple[DatasetInputKind, Literal["regression", "classification"], FloatingPrecision, tuple[int, ...] | None]:
+    """Decode dataset kinds, feature precision, and shape from validated metadata rows."""
+    match metadata["input_kind"]:
+        case ("inline" | "file") as input_kind:
+            pass
+        case _:
+            raise ValueError("Root dataset metadata input_kind must be 'inline' or 'file'.")
+
+    match metadata["task_kind"]:
+        case ("regression" | "classification") as task_kind:
+            pass
+        case _:
+            raise ValueError("Root dataset metadata task_kind must be 'regression' or 'classification'.")
+
+    match metadata["feature_float_precision"]:
+        case ("float16" | "float32" | "float64") as precision:
+            pass
+        case _:
+            raise ValueError(
+                "Root dataset metadata feature_float_precision must be 'float16', 'float32', or 'float64'."
+            )
+
+    shape = parse_tensor_shape(metadata["shape"])
+    if input_kind == "file" and shape is None:
+        raise ValueError("Root dataset metadata shape is required for file-backed input.")
+
+    return input_kind, task_kind, precision, shape
+
+
+def _decode_root_inline_features[Scalar: (np.float16, np.float32, np.float64)](
+    header: tuple[object, ...],
+    rows: tuple[tuple[object, ...], ...],
+    /,
+    *,
+    sample_ids: tuple[SampleId, ...],
+    scalar_type: type[Scalar],
+) -> tuple[tuple[str, ...], dict[SampleId, tuple[Scalar, ...]]]:
+    """Decode canonical inline feature rows at the configured NumPy precision."""
+    feature_columns: tuple[str, ...] = tuple(f"x{index}" for index in range(1, len(header)))
+    if not feature_columns or header != ("sample_id", *feature_columns):
+        raise ValueError("Inline feature headers must contain sample_id followed by consecutive x columns.")
+    if len(rows) != len(sample_ids):
+        raise ValueError("The inline features sheet must contain one row per sample.")
+
+    # Bind each payload to the established sample order before decoding its values.
+    decoded: dict[SampleId, tuple[Scalar, ...]] = {}
+    for row_number, (row, sample_id) in enumerate(zip(rows, sample_ids, strict=True), start=2):
+        if len(row) != len(header) or row[0] != sample_id:
+            raise ValueError(
+                f"Inline feature row {row_number} must match sample {sample_id!r} and the feature columns."
+            )
+
+        features: list[Scalar] = []
+        for value in row[1:]:
+            if not isinstance(value, str):
+                raise ValueError(f"Inline feature row {row_number} must contain decimal text.")
+            try:
+                features.append(scalar_type(value))
+            except ValueError as error:
+                raise ValueError(f"Inline feature row {row_number} contains invalid decimal text {value!r}.") from error
+        decoded[sample_id] = tuple(features)
+
+    return feature_columns, decoded
+
+
+def _decode_root_original_sources(
+    header: tuple[object, ...],
+    rows: tuple[tuple[object, ...], ...],
+    /,
+    *,
+    sources: Mapping[SampleId, Path],
+) -> dict[Path, tuple[int, int, str]]:
+    """Decode and validate original-source provenance in sample order."""
+    if header != ("sample_id", "source", "size_bytes", "modified_time", "sha256"):
+        raise ValueError("Original source headers must be sample_id, source, size_bytes, modified_time, and sha256.")
+    if len(rows) != len(sources):
+        raise ValueError("The original_sources sheet must contain one row per sample with a source.")
+
+    epoch = datetime(1970, 1, 1)
+    decoded: dict[Path, tuple[int, int, str]] = {}
+    for row_number, (row, (sample_id, path)) in enumerate(zip(rows, sources.items(), strict=True), start=2):
+        if len(row) != len(header):
+            raise ValueError(f"Original source row {row_number} must contain five cells.")
+        saved_id, saved_path, size_bytes, modified_time, digest = row
+        if saved_id != sample_id or saved_path != str(path):
+            raise ValueError(f"Original source row {row_number} must match the path for sample {sample_id!r}.")
+        if type(size_bytes) is not int or size_bytes < 0:
+            raise ValueError(f"Original source row {row_number} must contain a nonnegative integer size.")
+
+        # Parse whole UTC seconds separately so datetime cannot truncate the fraction.
+        timestamp = (
+            fullmatch(
+                r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})" r"(?:\.([0-9]{1,9}))?(?:\+00:00|Z)",
+                modified_time,
+            )
+            if isinstance(modified_time, str)
+            else None
+        )
+        if timestamp is None:
+            raise ValueError(f"Original source row {row_number} must contain a UTC ISO 8601 timestamp.")
+
+        whole_seconds, fraction = timestamp.groups()
+        elapsed = datetime.fromisoformat(whole_seconds) - epoch
+        modified_time_ns = (elapsed.days * 86_400 + elapsed.seconds) * 1_000_000_000
+        modified_time_ns += int((fraction or "").ljust(9, "0"))
+        expected_digest = sha256(f"{size_bytes}:{modified_time_ns}".encode("ascii")).hexdigest()
+        if digest != expected_digest:
+            raise ValueError(f"Original source row {row_number} has a mismatched metadata digest.")
+
+        metadata = (size_bytes, modified_time_ns, expected_digest)
+        if decoded.setdefault(path, metadata) != metadata:
+            raise ValueError(f"Original source row {row_number} has inconsistent metadata for {str(path)!r}.")
+
+    return decoded
+
+
+def _decode_root_dataset_samples(
+    header: tuple[object, ...],
+    rows: tuple[tuple[object, ...], ...],
+    /,
+    *,
+    task_kind: Literal["classification", "regression"],
+) -> tuple[tuple[SampleId, str, str | float, str, int, int, Path | None], ...]:
+    """Decode ordered sample metadata and physical source paths from workbook rows."""
+    if header != ("sample_id", "sample_label", "target", "group", "train_mask", "test_mask", "source"):
+        raise ValueError("Invalid root samples header.")
+    if not rows:
+        raise ValueError("Root samples must contain at least one sample.")
+
+    decoded: list[tuple[SampleId, str, str | float, str, int, int, Path | None]] = []
+    for number, row in enumerate(rows, start=1):
+        # The read-only worksheet can omit the final cell when the source is blank.
+        match row:
+            case (
+                str(sample_id),
+                (str() | None) as label,
+                target_cell,
+                (str() | None) as group,
+                int() as train_mask,
+                int() as test_mask,
+                *source_cells,
+            ):
+                pass
+            case _:
+                raise ValueError(f"Root sample row {number + 1} has invalid cells.")
+        if sample_id != str(number) or len(source_cells) > 1:
+            raise ValueError(f"Root sample row {number + 1} must match sample {str(number)!r} and the header.")
+        if (
+            type(train_mask) is not int
+            or type(test_mask) is not int
+            or train_mask not in (0, 1)
+            or test_mask not in (0, 1)
+        ):
+            raise ValueError(f"Root sample row {number + 1} must contain integer masks 0 or 1.")
+
+        source = source_cells[0] if source_cells else None
+        if source is not None and not isinstance(source, str):
+            raise ValueError(f"Root sample row {number + 1} must contain a text source or a blank source.")
+
+        target: str | float
+        match task_kind, target_cell:
+            case "classification", (str() | None) as classification:
+                target = classification or ""
+            case "regression", (int() | float()) as regression if type(regression) is not bool and isfinite(regression):
+                target = float(regression)
+            case _:
+                raise ValueError(f"Root sample row {number + 1} has an invalid {task_kind} target.")
+
+        decoded.append(
+            (
+                SampleId(sample_id),
+                label or "",
+                target,
+                group or "",
+                train_mask,
+                test_mask,
+                Path(source) if source else None,
+            )
+        )
+
+    return tuple(decoded)
+
+
+def _decode_root_dataset_identity(metadata: Mapping[str, str], /) -> tuple[DatasetId, str]:
+    """Validate persisted identity metadata and return the saved ID and fingerprint."""
+    dataset_id = metadata["dataset_id"]
+    _validate_dataset_id(dataset_id)
+
+    fingerprint = metadata["original_dataset_sha256"]
+    if fullmatch(r"[0-9a-f]{64}", fingerprint) is None:
+        raise ValueError("Root dataset metadata original_dataset_sha256 must contain 64 lowercase hexadecimal digits.")
+
+    try:
+        modified_at = datetime.fromisoformat(metadata["last_modified_datetime"])
+    except ValueError as error:
+        raise ValueError("Root dataset metadata last_modified_datetime must be an ISO 8601 timestamp.") from error
+    if modified_at.utcoffset() is None:
+        raise ValueError("Root dataset metadata last_modified_datetime must include a timezone.")
+
+    return DatasetId(dataset_id), fingerprint
+
+
+@dataclass(frozen=True, slots=True)
+class _StoredRootDatasetReference:
+    """Hold the validated contents of a root dataset reference workbook."""
+
+    dataset_id: DatasetId
+    original_dataset_sha256: str
+    input_kind: DatasetInputKind
+    task_kind: Literal["classification", "regression"]
+    floating_precision: FloatingPrecision
+    shape: tuple[int, ...] | None
+    samples: tuple[tuple[SampleId, str, str | float, str, int, int, Path | None], ...]
+    original_sources: Mapping[Path, tuple[int, int, str]]
+    inline_feature_columns: tuple[str, ...]
+    inline_features: Mapping[SampleId, FeatureValues]
+
+
+def _load_root_dataset_reference(path: Path, /) -> _StoredRootDatasetReference:
+    """Read and validate the saved root dataset reference without opening its original sources."""
+    workbook = load_workbook(path, read_only=True, keep_links=False)
+    try:
+        required_sheets = {"samples", "metadata", "original_sources"}
+        sheets = set(workbook.sheetnames)
+        if sheets not in (required_sheets, required_sheets | {"inline_features"}):
+            raise ValueError("Root dataset workbook has invalid worksheet names.")
+
+        metadata_rows = workbook["metadata"].iter_rows(values_only=True)
+        metadata = _decode_root_dataset_metadata(
+            next(metadata_rows, ()),
+            tuple(metadata_rows),
+            expected_version=current_compatibility_metadata().cocoonet_version,
+        )
+        dataset_id, fingerprint = _decode_root_dataset_identity(metadata)
+        input_kind, task_kind, precision, shape = _decode_root_dataset_settings(metadata)
+
+        sample_rows = workbook["samples"].iter_rows(values_only=True)
+        samples = _decode_root_dataset_samples(next(sample_rows, ()), tuple(sample_rows), task_kind=task_kind)
+        sources = {sample_id: source for sample_id, _, _, _, _, _, source in samples if source is not None}
+
+        # File-backed samples each need a source. File-based inline samples share the configuration file.
+        if (input_kind == "file" or sources) and len(sources) != len(samples):
+            raise ValueError("Root dataset workbook must provide a source for every file-based sample.")
+        if input_kind == "inline" and len(set(sources.values())) > 1:
+            raise ValueError("File-based inline samples must share one configuration source.")
+        if any(not source.is_absolute() for source in sources.values()):
+            raise ValueError("Root dataset workbook sources must be absolute paths.")
+
+        original_rows = workbook["original_sources"].iter_rows(values_only=True)
+        original_sources = _decode_root_original_sources(next(original_rows, ()), tuple(original_rows), sources=sources)
+
+        needs_inline_features = input_kind == "inline" and not sources
+        if ("inline_features" in sheets) != needs_inline_features:
+            raise ValueError("The inline_features sheet is required exactly for inline Python-table input.")
+
+        feature_columns: tuple[str, ...] = ()
+        inline_features: Mapping[SampleId, FeatureValues] = {}
+        if needs_inline_features:
+            feature_rows = workbook["inline_features"].iter_rows(values_only=True)
+            header, rows = next(feature_rows, ()), tuple(feature_rows)
+            sample_ids = tuple(sample[0] for sample in samples)
+            match precision:
+                case "float16":
+                    feature_columns, inline_features = _decode_root_inline_features(
+                        header, rows, sample_ids=sample_ids, scalar_type=np.float16
+                    )
+                case "float32":
+                    feature_columns, inline_features = _decode_root_inline_features(
+                        header, rows, sample_ids=sample_ids, scalar_type=np.float32
+                    )
+                case "float64":
+                    feature_columns, inline_features = _decode_root_inline_features(
+                        header, rows, sample_ids=sample_ids, scalar_type=np.float64
+                    )
+
+        return _StoredRootDatasetReference(
+            dataset_id=dataset_id,
+            original_dataset_sha256=fingerprint,
+            input_kind=input_kind,
+            task_kind=task_kind,
+            floating_precision=precision,
+            shape=shape,
+            samples=samples,
+            original_sources=original_sources,
+            inline_feature_columns=feature_columns,
+            inline_features=inline_features,
+        )
+    finally:
+        workbook.close()
+
+
+def _prepare_root_dataset_registration(
+    source: PathInput | pd.DataFrame | ArrayLike,
+    /,
+    *,
+    work_dir: Path,
+    input_kind: DatasetInputKind,
+    task_kind: Literal["regression", "classification"],
+    shape: tuple[int, ...] | None,
+    floating_precision: FloatingPrecision,
+) -> tuple[DatasetConfiguration, dict[SampleId, Path], dict[Path, tuple[int, int, str]], str]:
+    """Prepare a validated dataset and its workbook provenance before publication."""
+    configuration_source = resolve_physical_path(source) if isinstance(source, (str, PathLike)) else None
+    acquired = read_dataset_source(source if configuration_source is None else configuration_source)
+    table, schema = standardize_dataset_source(
+        acquired,
+        input_kind=input_kind,
+        task_kind=task_kind,
+        floating_precision=floating_precision,
+    )
+    parsed_shape = parse_tensor_shape(shape)
+    physical_sources = prepare_dataset_reference(
+        table, schema, work_dir=work_dir, configuration_source=configuration_source
+    )
+    records = _build_sample_records(table, schema, shape=parsed_shape, physical_sources=physical_sources)
+    if input_kind == "file" and parsed_shape is not None:
+        _validate_file_sample_shapes(
+            physical_sources,
+            sample_labels={record.sample_id: record.sample_label for record in records},
+            shape=parsed_shape,
+        )
+
+    # Reuse the same inspected originals for identity derivation and workbook provenance.
+    originals = _collect_original_sources(physical_sources, configuration_source=configuration_source)
+    dataset_id, fingerprint = _derive_dataset_identity(
+        originals, python_table=table if configuration_source is None else None
+    )
+    configuration = DatasetConfiguration(
+        dataset_id=dataset_id,
+        input_kind=input_kind,
+        task_kind=task_kind,
+        shape=parsed_shape,
+        schema=schema,
+        configuration_source=configuration_source,
+        floating_precision=floating_precision,
+        records=records,
+    )
+    validate_dataset_association(configuration, physical_sources)
+    source_metadata = {path: metadata for path, (metadata, _) in originals.items()}
+    return configuration, physical_sources, source_metadata, fingerprint
+
+
+def _publish_root_dataset_registration(
+    layout: RootStorageLayout,
+    configuration: DatasetConfiguration,
+    /,
+    *,
+    sources: Mapping[SampleId, Path],
+    source_metadata: Mapping[Path, tuple[int, int, str]],
+    original_dataset_sha256: str,
+    replace: bool,
+) -> None:
+    """Publish a dataset and clear its dependent split with rollback on publication failure."""
+    split = layout.partition_schedules_xlsx
+    has_split = split.exists()
+    if split.is_symlink() or (has_split and not split.is_file()):
+        raise ValueError(f"Active partition workbook must be a regular file: {str(split)!r}.")
+    if has_split and not replace:
+        raise ValueError(f"Active partition workbook already exists: {str(split)!r}.")
+
+    # Keep a reversible copy of the authoritative split path until dataset publication succeeds.
+    backup_directory = (
+        TemporaryDirectory(
+            dir=layout.work_dir,
+            prefix=".dataset-split-",
+            ignore_cleanup_errors=True,
+            delete=False,
+        )
+        if has_split
+        else None
+    )
+    backup = Path(backup_directory.name) / split.name if backup_directory is not None else None
+    try:
+        if backup is not None:
+            split.rename(backup)
+        _publish_root_dataset_reference(
+            layout.root_data_reference_xlsx,
+            configuration,
+            sources=sources,
+            source_metadata=source_metadata,
+            original_dataset_sha256=original_dataset_sha256,
+            replace=replace,
+        )
+    except BaseException as error:
+        if backup is not None and backup.exists():
+            try:
+                backup.rename(split)
+            except OSError as restore_error:
+                backup_directory = None
+                error.add_note(f"Could not restore the partition workbook from {str(backup)!r}: {restore_error}")
+        raise
+    finally:
+        if backup_directory is not None:
+            backup_directory.cleanup()
