@@ -5,13 +5,20 @@ import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import MappingProxyType
 from typing import Literal
 
 import pandas as pd
 from numpy.typing import ArrayLike
 
-from cocoonet._contracts.data import PartitionReference
+from cocoonet._contracts.data import (
+    PartitionConfiguration,
+    PartitionReference,
+    PartitionSchedule,
+    SampleRecord,
+    ValidationMethod,
+)
 from cocoonet._contracts.execution import (
     ConsolidationState,
     EvaluationReference,
@@ -23,11 +30,18 @@ from cocoonet._contracts.execution import (
     validate_modeling_snapshot,
     validate_parent_evaluation,
 )
-from cocoonet._contracts.identity import ModelId, ParentId, ScalarLabel
+from cocoonet._contracts.identity import DatasetId, ModelId, ParentId, PartitionId, ScalarLabel
 from cocoonet._contracts.state import ExecutionStatus
-from cocoonet._dataset import DatasetConfiguration
+from cocoonet._dataset import DatasetConfiguration, FloatingPrecision
+from cocoonet._partition import realize_partition_schedule
 from cocoonet._storage.dataset_reference import _prepare_root_dataset_registration, _publish_root_dataset_registration
-from cocoonet._storage.paths import PathInput, build_root_storage_layout, resolve_physical_path
+from cocoonet._storage.partition_schedule import load_partition_schedule, persist_partition_schedule
+from cocoonet._storage.paths import (
+    PathInput,
+    build_root_storage_layout,
+    resolve_physical_path,
+    validate_dataset_source_ownership,
+)
 from cocoonet._storage.work_directory import (
     _clone_configuration_work_directory,
     _clone_work_directory,
@@ -597,6 +611,108 @@ class EvaluationTask:
         """
         return self._parent_id
 
+    @property
+    def dataset_id(self) -> DatasetId | None:
+        """Return the identity of the active dataset.
+
+        Returns
+        -------
+        DatasetId or None
+            The accepted dataset ID, or ``None`` when no dataset is active.
+
+        Notes
+        -----
+        Node usage scope: Root - Exposes the prospective dataset identity.
+        """
+        dataset = self._dataset_configuration
+        return None if dataset is None else dataset.dataset_id
+
+    @property
+    def dataset_source(self) -> Path | None:
+        """Return the configuration-table path of the active dataset.
+
+        Returns
+        -------
+        pathlib.Path or None
+            The resolved configuration-table path, or ``None`` for an
+            in-memory dataset or when no dataset is active.
+
+        Notes
+        -----
+        Node usage scope: Root - Exposes the prospective dataset's configuration source.
+        """
+        dataset = self._dataset_configuration
+        return None if dataset is None else dataset.configuration_source
+
+    @property
+    def feature_float_precision(self) -> FloatingPrecision | None:
+        """Return the floating-point precision configured for sample features.
+
+        Returns
+        -------
+        FloatingPrecision or None
+            The configured feature precision, or ``None`` when no dataset
+            is active.
+
+        Notes
+        -----
+        Node usage scope: Root - Exposes the prospective dataset's feature precision.
+        """
+        dataset = self._dataset_configuration
+        return None if dataset is None else dataset.floating_precision
+
+    @property
+    def validation_method(self) -> ValidationMethod | None:
+        """Return the validation method of the active saved partition.
+
+        Returns
+        -------
+        ValidationMethod or None
+            The saved validation method, or ``None`` when no split is active.
+
+        Raises
+        ------
+        ValueError
+            If the managed workbook is invalid or differs from the active
+            partition reference.
+        OSError
+            If the managed workbook cannot be opened.
+        StorageError
+            If the managed storage path cannot be resolved.
+
+        Notes
+        -----
+        Node usage scope: Root - Exposes the prospective partition's validation method.
+        """
+        configuration = self.data_split_config
+        return None if configuration is None else configuration.method
+
+    @property
+    def data_split_config(self) -> PartitionConfiguration | None:
+        """Return the configuration of the active saved partition.
+
+        Returns
+        -------
+        PartitionConfiguration or None
+            The saved configuration, or ``None`` when no split is active.
+
+        Raises
+        ------
+        ValueError
+            If the managed workbook is invalid or differs from the active
+            partition reference.
+        OSError
+            If the managed workbook cannot be opened.
+        StorageError
+            If the managed storage path cannot be resolved.
+
+        Notes
+        -----
+        Node usage scope: Root - Exposes the prospective partition configuration.
+        """
+        schedule = self.list_split()
+        return None if schedule is None else schedule.configuration
+
     def snapshot(self) -> ModelingSnapshot:
         """Return a validated immutable view of current configuration.
 
@@ -942,6 +1058,389 @@ class EvaluationTask:
         self._data_partition = None
         self._consolidation_state = _consolidation_after_evaluation_edit(self._consolidation_state)
         return None if suppress_return else configuration
+
+    @validate_args
+    def list_dataset(
+        self,
+        tabular_return: bool = False,
+        limit: int = 1000,
+    ) -> pd.DataFrame | tuple[SampleRecord, ...] | None:
+        """Return the active dataset's samples in configuration-table order.
+
+        Parameters
+        ----------
+        tabular_return : bool, default=False
+            Whether to return a detached DataFrame of sample record fields.
+        limit : int, default=1000
+            Maximum positive number of rows in a tabular result.
+
+        Returns
+        -------
+        pandas.DataFrame or tuple of SampleRecord or None
+            The requested presentation, or ``None`` when no dataset is active.
+            Record mode returns the full immutable tuple.
+
+        Raises
+        ------
+        TypeError
+            If an argument has an incorrect runtime type.
+        ValueError
+            If ``limit`` is less than one.
+
+        Warns
+        -----
+        UserWarning
+            If the tabular result is truncated by ``limit``.
+
+        Notes
+        -----
+        The table keeps each inline feature tuple or logical file reference
+        in its ``sources`` cell. Inspection reads the active configuration
+        in memory without opening the workbook or user-owned files.
+        Node usage scope: Root - Presents the active prospective dataset.
+        """
+        if limit < 1:
+            raise ValueError("limit must be positive.")
+
+        dataset = self._dataset_configuration
+        if dataset is None:
+            return None
+        if not tabular_return:
+            return dataset.records
+
+        records = dataset.records
+        if len(records) > limit:
+            warnings.warn(
+                f"Dataset listing truncated to {limit} of {len(records)} samples.",
+                UserWarning,
+                stacklevel=2,
+            )
+        return pd.DataFrame.from_records(
+            (
+                (
+                    record.sample_id,
+                    record.sample_label,
+                    record.group,
+                    record.train_mask,
+                    record.test_mask,
+                    record.target,
+                    record.sources,
+                )
+                for record in records[:limit]
+            ),
+            columns=("sample_id", "sample_label", "group", "train_mask", "test_mask", "target", "sources"),
+        )
+
+    def remove_dataset(self) -> None:
+        """Remove the active dataset and its dependent split.
+
+        Raises
+        ------
+        RuntimeError
+            If execution is running.
+        ValueError
+            If either managed workbook path is a symlink or a non-regular entry.
+        OSError
+            If a managed workbook cannot be moved or removed.
+        StorageError
+            If managed storage paths cannot be resolved.
+
+        Notes
+        -----
+        User-owned sources and external backups are preserved. The active
+        split workbook is restored if dataset workbook removal fails. Task
+        state is cleared after the managed workbook paths have been removed.
+        Node usage scope: Root - Removes the active prospective dataset and split.
+        """
+        _require_configuration_editable(self._execution_status)
+        layout = build_root_storage_layout(self._work_dir)
+        dataset = layout.root_data_reference_xlsx
+        split = layout.partition_schedules_xlsx
+        has_dataset, has_split = dataset.exists(), split.exists()
+        for path, exists in ((dataset, has_dataset), (split, has_split)):
+            if path.is_symlink() or (exists and not path.is_file()):
+                raise ValueError(f"Managed dataset or split workbook must be a regular file: {str(path)!r}.")
+
+        if not (
+            has_dataset or has_split or self._dataset_configuration or self._data_partition or self._dataset_sources
+        ):
+            return
+
+        # Keep the split recoverable until removal of the dataset workbook succeeds.
+        backup_directory = (
+            TemporaryDirectory(
+                dir=layout.work_dir,
+                prefix=".dataset-removal-",
+                ignore_cleanup_errors=True,
+                delete=False,
+            )
+            if has_split
+            else None
+        )
+        backup = Path(backup_directory.name) / split.name if backup_directory is not None else None
+        try:
+            if backup is not None:
+                split.rename(backup)
+            dataset.unlink(missing_ok=True)
+        except BaseException as error:
+            if backup is not None and backup.exists():
+                try:
+                    backup.rename(split)
+                except OSError as restore_error:
+                    backup_directory = None
+                    error.add_note(f"Could not restore the partition workbook from {str(backup)!r}: {restore_error}")
+            raise
+        finally:
+            if backup_directory is not None:
+                backup_directory.cleanup()
+
+        self._dataset_configuration = None
+        self._dataset_sources = ()
+        self._data_partition = None
+        self._consolidation_state = _consolidation_after_evaluation_edit(self._consolidation_state)
+
+    @validate_args
+    def split_data(
+        self,
+        validation_method: ValidationMethod,
+        validation_method_params: tuple[float | int, float | int] | int | None = None,
+        *,
+        search_limit: int = 10000,
+        save_as: Path | str | None = None,
+        suppress_return: bool = False,
+        replace: bool = False,
+    ) -> PartitionSchedule | None:
+        """Realize and register a partition schedule for the active dataset.
+
+        Parameters
+        ----------
+        validation_method : ValidationMethod
+            Method used to allocate eligible samples to folds.
+        validation_method_params : tuple of int or float, int, or None, default=None
+            A ``(train_size, test_size)`` pair for holdout, an integer fold
+            count for k-fold methods, or ``None`` for method defaults.
+        search_limit : int, default=10000
+            Maximum number of assignments allowed for exact recovery when
+            greedy stratified group k-fold allocation fails. Zero disables
+            exact recovery.
+        save_as : pathlib.Path or str or None, default=None
+            Optional unoccupied XLSX path outside the managed work directory.
+            Its parent directory must already exist.
+        suppress_return : bool, default=False
+            Whether to return ``None`` after registration.
+        replace : bool, default=False
+            Whether to replace the active partition with a newly realized one.
+
+        Returns
+        -------
+        PartitionSchedule or None
+            The published schedule, or ``None`` when the return is suppressed.
+
+        Raises
+        ------
+        RuntimeError
+            If execution is running.
+        TypeError
+            If an argument has an incorrect runtime type.
+        ValueError
+            If there is no active dataset, replacement is disabled for an
+            existing partition, parameters or populations are invalid, or the
+            requested backup cannot be created at its destination.
+        OSError
+            If the workbook cannot be staged or written.
+        StorageError
+            If managed storage resolution or publication fails.
+
+        Examples
+        --------
+        Create a holdout with three training samples and one testing sample.
+
+        >>> schedule = task.split_data("train-test-split", (3, 1))
+
+        Notes
+        -----
+        A requested backup is written before managed publication. If managed
+        publication fails, the completed external backup remains available.
+        Node usage scope: Root - Publishes the authoritative partition for the active dataset.
+        """
+        _require_configuration_editable(self._execution_status)
+        dataset = self._dataset_configuration
+        if dataset is None:
+            raise ValueError("An active dataset is required to split data.")
+
+        layout = build_root_storage_layout(self._work_dir)
+        active = self._data_partition
+        if not replace and (active is not None or layout.partition_schedules_xlsx.exists()):
+            raise ValueError("An active partition already exists.")
+
+        match validation_method_params:
+            case (train_size, test_size):
+                configuration = PartitionConfiguration(
+                    method=validation_method, train_size=train_size, test_size=test_size
+                )
+            case int() as n_splits:
+                configuration = PartitionConfiguration(method=validation_method, n_splits=n_splits)
+            case _:
+                configuration = PartitionConfiguration(method=validation_method)
+
+        number = 1 if active is None else int(active.partition_id) + 1
+        reference = PartitionReference(partition_id=PartitionId(str(number)), dataset_id=dataset.dataset_id)
+        schedule = realize_partition_schedule(
+            reference, configuration, samples=dataset.records, search_limit=search_limit
+        )
+
+        if save_as is not None:
+            if Path(save_as).is_symlink():
+                raise ValueError(f"Partition backup must not be a symlink: {str(save_as)!r}.")
+            _, backup = validate_dataset_source_ownership(layout.work_dir, save_as)
+            persist_partition_schedule(backup, schedule, samples=dataset.records)
+
+        persist_partition_schedule(layout.partition_schedules_xlsx, schedule, samples=dataset.records, replace=replace)
+        self._data_partition = schedule.reference
+        self._consolidation_state = _consolidation_after_evaluation_edit(self._consolidation_state)
+        return None if suppress_return else schedule
+
+    @validate_args
+    def load_split(
+        self,
+        path: Path | str,
+        *,
+        suppress_return: bool = True,
+        replace: bool = False,
+    ) -> PartitionSchedule | None:
+        """Register a saved partition schedule for the active dataset.
+
+        Parameters
+        ----------
+        path : pathlib.Path or str
+            Path to a saved XLSX partition workbook.
+        suppress_return : bool, default=True
+            Whether to return ``None`` after registration.
+        replace : bool, default=False
+            Whether to replace an existing active partition.
+
+        Returns
+        -------
+        PartitionSchedule or None
+            The registered schedule when ``suppress_return`` is false.
+
+        Raises
+        ------
+        RuntimeError
+            If execution is running.
+        TypeError
+            If an argument has an incorrect runtime type.
+        ValueError
+            If there is no active dataset, the workbook or its memberships
+            are invalid for that dataset, or an active partition already
+            exists and replacement is disabled.
+        OSError
+            If a workbook cannot be read, staged, or written.
+        StorageError
+            If path resolution or managed publication fails.
+
+        Examples
+        --------
+        Register a saved schedule and inspect its folds.
+
+        >>> schedule = task.load_split("backup.xlsx", suppress_return=False)
+
+        Notes
+        -----
+        The saved partition ID and ordered fold memberships are preserved.
+        The in-memory partition reference changes after managed publication succeeds.
+        Node usage scope: Root - Registers an authoritative saved partition for the active dataset.
+        """
+        _require_configuration_editable(self._execution_status)
+        dataset = self._dataset_configuration
+        if dataset is None:
+            raise ValueError("An active dataset is required to load a split.")
+
+        layout = build_root_storage_layout(self._work_dir)
+        managed = layout.partition_schedules_xlsx
+        if not replace and (self._data_partition is not None or managed.exists()):
+            raise ValueError("An active partition already exists.")
+
+        source = resolve_physical_path(path)
+        schedule = load_partition_schedule(source, dataset_id=dataset.dataset_id, samples=dataset.records)
+        persist_partition_schedule(managed, schedule, samples=dataset.records, replace=replace)
+
+        self._data_partition = schedule.reference
+        self._consolidation_state = _consolidation_after_evaluation_edit(self._consolidation_state)
+        return None if suppress_return else schedule
+
+    def list_split(self) -> PartitionSchedule | None:
+        """Return the active dataset's saved partition schedule.
+
+        Returns
+        -------
+        PartitionSchedule or None
+            The validated schedule in saved fold order, or ``None`` when
+            no dataset or partition is active.
+
+        Raises
+        ------
+        ValueError
+            If the workbook is invalid for the active dataset or its
+            partition reference differs from the active reference.
+        OSError
+            If the active partition workbook cannot be opened.
+        StorageError
+            If the managed storage path cannot be resolved.
+
+        Notes
+        -----
+        This inspection reads the managed workbook and leaves task state
+        and workbook contents unchanged.
+        Node usage scope: Root - Inspects the active prospective partition.
+        """
+        dataset = self._dataset_configuration
+        reference = self._data_partition
+        if dataset is None or reference is None:
+            return None
+
+        layout = build_root_storage_layout(self._work_dir)
+        schedule = load_partition_schedule(
+            layout.partition_schedules_xlsx,
+            dataset_id=dataset.dataset_id,
+            samples=dataset.records,
+        )
+        if schedule.reference != reference:
+            raise ValueError("The managed partition workbook does not match the active partition reference.")
+        return schedule
+
+    def remove_split(self) -> None:
+        """Clear the active partition and remove its managed workbook.
+
+        Raises
+        ------
+        RuntimeError
+            If execution is running.
+        ValueError
+            If the managed partition path is a symlink or a non-regular entry.
+        OSError
+            If the managed workbook cannot be removed.
+        StorageError
+            If the managed storage path cannot be resolved.
+
+        Notes
+        -----
+        Removing an already empty split is a no-op. The active dataset and
+        external split backups are preserved. The in-memory partition
+        reference is cleared after the workbook has been removed.
+        Node usage scope: Root - Removes the active prospective partition.
+        """
+        _require_configuration_editable(self._execution_status)
+        managed = build_root_storage_layout(self._work_dir).partition_schedules_xlsx
+        has_workbook = managed.exists()
+        if managed.is_symlink() or (has_workbook and not managed.is_file()):
+            raise ValueError(f"Active partition workbook must be a regular file: {str(managed)!r}.")
+        if not has_workbook and self._data_partition is None:
+            return
+
+        managed.unlink(missing_ok=True)
+        self._data_partition = None
+        self._consolidation_state = _consolidation_after_evaluation_edit(self._consolidation_state)
 
     def add_model(
         self,
