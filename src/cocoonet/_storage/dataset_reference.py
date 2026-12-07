@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import file_digest, sha256
 from json import dumps
-from math import isfinite
+from math import isfinite, prod
 from os import PathLike, fstat
 from pathlib import Path
 from re import fullmatch
@@ -212,14 +212,13 @@ def _derive_dataset_identity(
 
 
 def _discard_unfinished_dataset_worksheets(workbook: Workbook, error: BaseException, /) -> None:
-    """Remove temporary worksheet files left by a failed write-only save."""
+    """Remove temporary worksheets after a failed write and note cleanup errors."""
     for sheet in workbook.worksheets:
         # openpyxl removes these files during save and exposes no workbook abort API.
-        writer = sheet._writer
-        if writer is None or not Path(writer.out).exists():
-            continue
-
         try:
+            writer = sheet._writer
+            if writer is None or not Path(writer.out).exists():
+                continue
             with ExitStack() as cleanup:
                 cleanup.callback(writer.cleanup)
                 cleanup.callback(writer.close)
@@ -580,6 +579,24 @@ class _StoredRootDatasetReference:
     inline_features: Mapping[SampleId, FeatureValues]
 
 
+def _validate_root_dataset_integrity(
+    sample_labels: Iterable[str],
+    /,
+    *,
+    shape: tuple[int, ...] | None,
+    feature_columns: tuple[str, ...],
+) -> None:
+    """Check that saved sample labels are unique and inline dimensions match the columns."""
+    seen: set[str] = set()
+    for label in sample_labels:
+        if label in seen:
+            raise ValueError(f"Duplicate sample_label {label!r} in the root dataset workbook.")
+        seen.add(label)
+
+    if feature_columns and shape is not None and prod(shape) != len(feature_columns):
+        raise ValueError("Inline dataset shape must match the number of feature columns.")
+
+
 def _load_root_dataset_reference(path: Path, /) -> _StoredRootDatasetReference:
     """Read and validate the saved root dataset reference without opening its original sources."""
     workbook = load_workbook(path, read_only=True, keep_links=False)
@@ -637,6 +654,9 @@ def _load_root_dataset_reference(path: Path, /) -> _StoredRootDatasetReference:
                         header, rows, sample_ids=sample_ids, scalar_type=np.float64
                     )
 
+        _validate_root_dataset_integrity(
+            (sample[1] for sample in samples), shape=shape, feature_columns=feature_columns
+        )
         return _StoredRootDatasetReference(
             dataset_id=dataset_id,
             original_dataset_sha256=fingerprint,

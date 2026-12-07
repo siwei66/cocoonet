@@ -22,7 +22,7 @@ Propose only. The proposal requirements are:
 ## Phase continuing prompt schema:
 
 ```text
-Approved. Implement the proposed next unit directly. Do not introduce any change beyond the proposal.
+Approved. Implement the next unit exactly as you proposed. Do not introduce any change beyond the proposal.
 
 ---
 

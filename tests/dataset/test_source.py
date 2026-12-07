@@ -1,8 +1,11 @@
 """Tests for root-side dataset source acquisition."""
 
+import zlib
 from dataclasses import FrozenInstanceError, fields, replace
 from inspect import Parameter, signature
 from pathlib import Path, PurePath
+from struct import unpack_from
+from zipfile import ZipFile
 
 import numpy as np
 import pandas as pd
@@ -758,3 +761,36 @@ def test_validate_file_sample_shapes_rejects_unsupported_or_corrupt_sources(
             sample_labels={SampleId("1"): "oak"},
             shape=(1,),
         )
+
+
+def test_validate_file_sample_shapes_rejects_empty_npz(tmp_path: Path) -> None:
+    """Report an empty archive with the source path and its original error."""
+    path = tmp_path / "empty.npz"
+    path.touch()
+    sample_id = SampleId("1")
+
+    with pytest.raises(ValueError, match="Unreadable NumPy archive:.*empty.npz") as exc_info:
+        _validate_file_sample_shapes({sample_id: path}, sample_labels={sample_id: "oak"}, shape=(2, 3))
+
+    assert isinstance(exc_info.value.__cause__, EOFError)
+
+
+def test_validate_file_sample_shapes_reports_corrupt_npz_deflate_member(tmp_path: Path) -> None:
+    """Report a decompression failure with the affected sample and key."""
+    path = tmp_path / "samples.npz"
+    np.savez_compressed(path, oak=np.zeros((2, 3)))
+    with ZipFile(path) as archive:
+        offset = archive.getinfo("oak.npy").header_offset
+
+    # Break the DEFLATE block type while preserving the ZIP headers and directory.
+    contents = bytearray(path.read_bytes())
+    name_size, extra_size = unpack_from("<HH", contents, offset + 26)
+    payload = offset + 30 + name_size + extra_size
+    contents[payload] = (contents[payload] & 0xF9) | 0x06
+    path.write_bytes(contents)
+
+    sample_id = SampleId("1")
+    with pytest.raises(ValueError, match="sample '1' has an unreadable array at key 'oak'.*samples.npz") as exc_info:
+        _validate_file_sample_shapes({sample_id: path}, sample_labels={sample_id: "oak"}, shape=(2, 3))
+
+    assert isinstance(exc_info.value.__cause__, zlib.error)

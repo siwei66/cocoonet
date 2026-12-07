@@ -33,6 +33,7 @@ from cocoonet._storage.dataset_reference import (
     _decode_root_original_sources,
     _derive_dataset_identity,
     _derive_file_dataset_id,
+    _discard_unfinished_dataset_worksheets,
     _encode_root_dataset_metadata,
     _encode_root_dataset_samples,
     _encode_root_inline_features,
@@ -563,6 +564,18 @@ def test_write_root_dataset_reference_cleans_up_after_encoding_failure(
     assert set(ALL_TEMP_FILES) == temporary_files
 
 
+def test_discard_unfinished_dataset_worksheets_preserves_error_without_writer() -> None:
+    """Keep the original error and attach a note if private cleanup is unavailable."""
+    workbook = Workbook()
+    error = ValueError("Original workbook encoding error.")
+    try:
+        _discard_unfinished_dataset_worksheets(workbook, error)
+    finally:
+        workbook.close()
+
+    assert any("Could not clean up worksheet" in note and "_writer" in note for note in getattr(error, "__notes__", ()))
+
+
 def test_publish_root_dataset_reference(
     tmp_path: Path,
     metadata_configuration: DatasetConfiguration,
@@ -997,6 +1010,48 @@ def test_load_root_dataset_reference_recovers_saved_contents(
     else:
         assert loaded.inline_features == {sample_id: (np.float32(0.25),)}
         assert type(loaded.inline_features[sample_id][0]) is np.float32
+
+
+@pytest.mark.parametrize(
+    ("field", "message"),
+    [
+        ("sample_label", "Duplicate sample_label 'oak'"),
+        ("shape", "Inline dataset shape must match the number of feature columns"),
+    ],
+)
+def test_load_root_dataset_reference_rejects_inconsistent_inline_workbook(
+    tmp_path: Path, field: str, message: str
+) -> None:
+    """Reject duplicate saved labels and an incompatible saved inline shape."""
+    source = pd.DataFrame({"sample_label": ["oak", "pine"], "target_value": [1.0, 2.0], "x1": [0.25, 0.5]})
+    configuration, sources, metadata, fingerprint = _prepare_root_dataset_registration(
+        source,
+        work_dir=tmp_path / "managed",
+        input_kind="inline",
+        task_kind="regression",
+        shape=(1,),
+        floating_precision="float32",
+    )
+    path = tmp_path / "root_data_reference.xlsx"
+    _publish_root_dataset_reference(
+        path, configuration, sources=sources, source_metadata=metadata, original_dataset_sha256=fingerprint
+    )
+
+    workbook = load_workbook(path)
+    try:
+        if field == "sample_label":
+            workbook["samples"]["B3"] = "oak"
+        else:
+            for field_cell, value_cell in workbook["metadata"].iter_rows(min_row=2, max_col=2):
+                if field_cell.value == "shape":
+                    value_cell.value = "(2,)"
+                    break
+        workbook.save(path)
+    finally:
+        workbook.close()
+
+    with pytest.raises(ValueError, match=message):
+        _load_root_dataset_reference(path)
 
 
 def test_load_root_dataset_reference_rejects_missing_worksheets(tmp_path: Path) -> None:

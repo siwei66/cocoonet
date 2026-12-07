@@ -1,6 +1,7 @@
 """Root-side dataset source acquisition."""
 
 import os
+import zlib
 from ast import literal_eval
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -423,10 +424,10 @@ def _validate_npz_sample_shapes(
     *,
     shape: tuple[int, ...],
 ) -> None:
-    """Validate the selected arrays in one NumPy archive."""
+    """Validate selected archive arrays and report unreadable archives or members."""
     try:
         archive = np.load(path, allow_pickle=False)
-    except (ValueError, BadZipFile) as error:
+    except (ValueError, BadZipFile, EOFError) as error:
         raise ValueError(f"Unreadable NumPy archive: {str(path)!r}.") from error
     if not isinstance(archive, NpzFile):
         raise ValueError(f"Expected a NumPy .npz archive: {str(path)!r}.")
@@ -438,7 +439,7 @@ def _validate_npz_sample_shapes(
                 raise ValueError(f"File-backed sample {sample_id!r} has no array key {label!r} in {str(path)!r}.")
             try:
                 array = archive[label]
-            except (ValueError, BadZipFile) as error:
+            except (ValueError, BadZipFile, EOFError, zlib.error) as error:
                 raise ValueError(
                     f"File-backed sample {sample_id!r} has an unreadable array at key {label!r} in {str(path)!r}."
                 ) from error
