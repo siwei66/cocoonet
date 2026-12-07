@@ -13,9 +13,11 @@ from cocoonet._storage.dataset_reference import _prepare_root_dataset_registrati
 from cocoonet._storage.transfer_preparation import (
     _build_inline_transfer_table,
     _find_reusable_transfer_artifacts,
+    _plan_tabular_transfer_artifacts,
     _publish_tabular_transfer_artifact,
     load_transfer_preparation_state,
     persist_transfer_preparation_state,
+    prepare_tabular_transfer,
 )
 
 _HEADER = "dataset_id,original_dataset_sha256,artifact_reference,artifact_size_bytes,artifact_sha256\n"
@@ -164,29 +166,31 @@ def saved_transfer_root(tmp_path: Path) -> Path:
 
 
 def test_find_reusable_transfer_artifacts_preserves_manifest_order(saved_transfer_root: Path) -> None:
-    """Return resolved paths in manifest order when all files match."""
+    """Return resolved paths and metadata in manifest order when all files match."""
     verified = _find_reusable_transfer_artifacts(
         saved_transfer_root,
         dataset_id=DatasetId(_DATASET_ID),
         original_dataset_sha256=_FINGERPRINT,
+        references=("second.parquet", "first.parquet"),
     )
 
     assert verified is not None
     assert list(verified.items()) == [
-        ("second.parquet", (saved_transfer_root / "second.parquet").resolve()),
-        ("first.parquet", (saved_transfer_root / "first.parquet").resolve()),
+        ("second.parquet", ((saved_transfer_root / "second.parquet").resolve(), 6, sha256(b"second").hexdigest())),
+        ("first.parquet", ((saved_transfer_root / "first.parquet").resolve(), 5, sha256(b"first").hexdigest())),
     ]
 
 
-@pytest.mark.parametrize("change", ["fingerprint", "missing", "size", "digest"])
+@pytest.mark.parametrize("change", ["fingerprint", "plan", "size", "digest"])
 def test_find_reusable_transfer_artifacts_rejects_stale_state(saved_transfer_root: Path, change: str) -> None:
-    """Require matching provenance, artifact presence, size, and content."""
+    """Require matching provenance, artifact order, size, and content."""
     artifact = saved_transfer_root / "first.parquet"
     fingerprint = _FINGERPRINT
+    references = ("second.parquet", "first.parquet")
     if change == "fingerprint":
         fingerprint = "e" * 64
-    elif change == "missing":
-        artifact.unlink()
+    elif change == "plan":
+        references = ("first.parquet", "second.parquet")
     elif change == "size":
         artifact.write_bytes(b"longer")
     else:
@@ -197,6 +201,7 @@ def test_find_reusable_transfer_artifacts_rejects_stale_state(saved_transfer_roo
             saved_transfer_root,
             dataset_id=DatasetId(_DATASET_ID),
             original_dataset_sha256=fingerprint,
+            references=references,
         )
         is None
     )
@@ -280,3 +285,114 @@ def test_publish_tabular_transfer_artifact_preserves_existing_destination(tmp_pa
 
     assert path.read_bytes() == b"existing artifact"
     assert not path.with_suffix(".parquet.partial").exists()
+
+
+def test_plan_tabular_transfer_artifacts_compresses_source_at_threshold() -> None:
+    """Keep the original stem and all rows in a single compressed artifact."""
+    assert _plan_tabular_transfer_artifacts(
+        "samples", row_count=5, source_size_bytes=100, target_shard_bytes=100, first_shard_number=1
+    ) == {"samples_compressed.parquet": slice(0, 5)}
+
+
+def test_plan_tabular_transfer_artifacts_continues_numbering_across_sources() -> None:
+    """Preserve row order and keep the dataset-wide sequence across source boundaries."""
+    first = _plan_tabular_transfer_artifacts(
+        "first", row_count=7, source_size_bytes=201, target_shard_bytes=100, first_shard_number=1
+    )
+    second = _plan_tabular_transfer_artifacts(
+        "second", row_count=2, source_size_bytes=1000, target_shard_bytes=100, first_shard_number=1 + len(first)
+    )
+
+    assert list(first.items()) == [
+        ("cocoonet_dataset_shard_000001.parquet", slice(0, 3)),
+        ("cocoonet_dataset_shard_000002.parquet", slice(3, 5)),
+        ("cocoonet_dataset_shard_000003.parquet", slice(5, 7)),
+    ]
+    assert list(second.items()) == [
+        ("cocoonet_dataset_shard_000004.parquet", slice(0, 1)),
+        ("cocoonet_dataset_shard_000005.parquet", slice(1, 2)),
+    ]
+
+
+def test_plan_tabular_transfer_artifacts_keeps_one_row_intact() -> None:
+    """Keep an oversized indivisible row in one artifact."""
+    assert _plan_tabular_transfer_artifacts(
+        "samples", row_count=1, source_size_bytes=201, target_shard_bytes=100, first_shard_number=1
+    ) == {"samples_compressed.parquet": slice(0, 1)}
+
+
+def test_prepare_tabular_transfer_publishes_and_reuses_shards(tmp_path: Path) -> None:
+    """Publish ordered rows and reuse files with verified manifest metadata."""
+    source = pd.DataFrame({"sample_label": ["a", "b", "c"], "target_value": [1.0, 2.0, 3.0], "x1": [2.0, 4.0, 6.0]})
+    configuration, _, _, fingerprint = _prepare_root_dataset_registration(
+        source,
+        work_dir=tmp_path / "managed",
+        input_kind="inline",
+        task_kind="regression",
+        shape=None,
+        floating_precision="float32",
+    )
+    root = tmp_path / "dataset_for_transfer"
+    paths = prepare_tabular_transfer(
+        root, configuration, original_dataset_sha256=fingerprint, source_size_bytes=150, target_shard_bytes=100
+    )
+
+    assert list(paths) == ["cocoonet_dataset_shard_000001.parquet", "cocoonet_dataset_shard_000002.parquet"]
+    assert [pd.read_parquet(path)["sample_label"].tolist() for path in paths.values()] == [["a", "b"], ["c"]]
+    manifest = root / f"dataset_{configuration.dataset_id}" / "transfer_manifest.csv"
+    assert load_transfer_preparation_state(manifest) == (
+        configuration.dataset_id,
+        fingerprint,
+        {name: (path.stat().st_size, sha256(path.read_bytes()).hexdigest()) for name, path in paths.items()},
+    )
+    assert (
+        prepare_tabular_transfer(
+            root, configuration, original_dataset_sha256=fingerprint, source_size_bytes=150, target_shard_bytes=100
+        )
+        == paths
+    )
+
+    first, second = paths.values()
+    first_bytes = first.read_bytes()
+    first_mtime_ns = first.stat().st_mtime_ns
+    second.unlink()
+
+    restored = prepare_tabular_transfer(
+        root, configuration, original_dataset_sha256=fingerprint, source_size_bytes=150, target_shard_bytes=100
+    )
+
+    assert list(restored.items()) == list(paths.items())
+    assert first.read_bytes() == first_bytes
+    assert first.stat().st_mtime_ns == first_mtime_ns
+    assert pd.read_parquet(second)["sample_label"].tolist() == ["c"]
+    assert load_transfer_preparation_state(manifest) == (
+        configuration.dataset_id,
+        fingerprint,
+        {name: (path.stat().st_size, sha256(path.read_bytes()).hexdigest()) for name, path in paths.items()},
+    )
+
+
+def test_prepare_tabular_transfer_rolls_back_after_occupied_shard(tmp_path: Path) -> None:
+    """Keep existing artifact bytes and remove only the newly published shard."""
+    source = pd.DataFrame({"sample_label": ["a", "b"], "target_value": [1.0, 2.0], "x1": [2.0, 4.0]})
+    configuration, _, _, fingerprint = _prepare_root_dataset_registration(
+        source,
+        work_dir=tmp_path / "managed",
+        input_kind="inline",
+        task_kind="regression",
+        shape=None,
+        floating_precision="float32",
+    )
+    root = tmp_path / "dataset_for_transfer"
+    root.mkdir()
+    occupied = root / "cocoonet_dataset_shard_000002.parquet"
+    occupied.write_bytes(b"existing artifact")
+
+    with pytest.raises(ValueError, match="Transfer artifact already exists"):
+        prepare_tabular_transfer(
+            root, configuration, original_dataset_sha256=fingerprint, source_size_bytes=150, target_shard_bytes=100
+        )
+
+    assert occupied.read_bytes() == b"existing artifact"
+    assert not (root / "cocoonet_dataset_shard_000001.parquet").exists()
+    assert not (root / f"dataset_{configuration.dataset_id}" / "transfer_manifest.csv").exists()

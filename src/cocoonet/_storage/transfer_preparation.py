@@ -1,6 +1,7 @@
 """Persisted dataset transfer preparation state."""
 
 from collections.abc import Mapping
+from contextlib import ExitStack
 from csv import reader, writer
 from hashlib import file_digest
 from itertools import chain
@@ -166,8 +167,9 @@ def _find_reusable_transfer_artifacts(
     *,
     dataset_id: DatasetId,
     original_dataset_sha256: str,
-) -> dict[str, Path] | None:
-    """Return all verified transfer artifact paths, or None when regeneration is needed."""
+    references: tuple[str, ...],
+) -> dict[str, tuple[Path, int, str]] | None:
+    """Return verified artifacts from a matching plan, omitting missing files."""
     _validate_dataset_id(dataset_id)
     root = resolve_physical_path(transfer_root)
     manifest = resolve_physical_path(root / f"dataset_{dataset_id}" / "transfer_manifest.csv")
@@ -178,21 +180,24 @@ def _find_reusable_transfer_artifacts(
     if state is None:
         return None
     saved_id, saved_fingerprint, artifacts = state
-    if (saved_id, saved_fingerprint) != (dataset_id, original_dataset_sha256):
+    if (saved_id, saved_fingerprint) != (dataset_id, original_dataset_sha256) or tuple(artifacts) != references:
         return None
 
-    # Reuse the set only if every artifact matches its saved metadata.
-    verified: dict[str, Path] = {}
+    # Only missing files can be regenerated alongside verified immutable artifacts.
+    verified: dict[str, tuple[Path, int, str]] = {}
     for reference, (size_bytes, digest) in artifacts.items():
-        path = resolve_physical_path(root / reference)
+        candidate = root / reference
+        path = resolve_physical_path(candidate)
         if not path.is_relative_to(root):
             raise ValueError(f"Transfer artifact resolves outside the transfer directory: {reference!r}.")
+        if not path.exists() and not candidate.is_symlink():
+            continue
         if not path.is_file() or path.stat().st_size != size_bytes:
             return None
         with path.open("rb") as stream:
             if file_digest(stream, "sha256").hexdigest() != digest:
                 return None
-        verified[reference] = path
+        verified[reference] = (path, size_bytes, digest)
 
     return verified
 
@@ -251,3 +256,157 @@ def _publish_tabular_transfer_artifact(path: Path, table: pd.DataFrame, /) -> tu
         raise
 
     return size_bytes, digest
+
+
+def _plan_tabular_transfer_artifacts(
+    source_stem: str,
+    /,
+    *,
+    row_count: int,
+    source_size_bytes: int,
+    target_shard_bytes: int,
+    first_shard_number: int,
+) -> dict[str, slice]:
+    """Plan ordered Parquet file names and row slices for one tabular source.
+
+    Parameters
+    ----------
+    source_stem : str
+        File stem used when the source is written as one compressed artifact.
+    row_count : int
+        Number of rows to include from this source.
+    source_size_bytes : int
+        Stored source size used to estimate the shard count.
+    target_shard_bytes : int
+        Positive sizing target for estimating the shard count.
+    first_shard_number : int
+        One-based number for the first shard of this source.
+    """
+    if row_count < 1:
+        raise ValueError("A tabular transfer source must have at least one row.")
+    if source_size_bytes < 0 or target_shard_bytes < 1:
+        raise ValueError("Source size must be nonnegative and target shard size must be positive.")
+    if first_shard_number < 1:
+        raise ValueError("Transfer shard numbering must start at one or higher.")
+
+    if source_size_bytes <= target_shard_bytes or row_count == 1:
+        return {f"{source_stem}_compressed.parquet": slice(0, row_count)}
+
+    # Estimate shard count from source bytes and divide rows evenly without empty shards.
+    estimated_count = (source_size_bytes + target_shard_bytes - 1) // target_shard_bytes
+    shard_count = min(row_count, estimated_count)
+    rows_per_shard, extra_rows = divmod(row_count, shard_count)
+    artifacts: dict[str, slice] = {}
+    start = 0
+    for offset in range(shard_count):
+        stop = start + rows_per_shard + (1 if offset < extra_rows else 0)
+        number = first_shard_number + offset
+        artifacts[f"cocoonet_dataset_shard_{number:06d}.parquet"] = slice(start, stop)
+        start = stop
+    return artifacts
+
+
+def prepare_tabular_transfer(
+    transfer_root: Path,
+    configuration: DatasetConfiguration,
+    /,
+    *,
+    original_dataset_sha256: str,
+    source_size_bytes: int,
+    target_shard_bytes: int,
+) -> dict[str, Path]:
+    """Publish or reuse the Parquet artifacts for one accepted inline dataset.
+
+    Parameters
+    ----------
+    transfer_root : pathlib.Path
+        Directory for prepared dataset transfer files.
+    configuration : DatasetConfiguration
+        Accepted inline dataset and its ordered sample records.
+    original_dataset_sha256 : str
+        Persisted SHA-256 fingerprint of the original dataset inputs.
+    source_size_bytes : int
+        Source byte count used to estimate the number of shards.
+    target_shard_bytes : int
+        Positive sizing target for the shard estimate.
+
+    Returns
+    -------
+    dict
+        Artifact references and resolved paths in sample order.
+
+    Raises
+    ------
+    ValueError
+        If the configuration or transfer metadata is invalid or a required
+        artifact path is already occupied and cannot be reused.
+    OSError
+        If transfer files or directories cannot be read, created, or removed.
+    StorageError
+        If atomic publication or staging cleanup fails.
+
+    Notes
+    -----
+    The root owns preparation. If publication fails, remove the Parquet
+    files published by this invocation. Existing Parquet files are immutable.
+    Node usage scope: Root - Prepares and records inline dataset transfer files.
+    """
+    dataset_id = configuration.dataset_id
+    _validate_dataset_id(dataset_id)
+    if configuration.input_kind != "inline" or not isinstance(configuration.schema, InlineDatasetSchema):
+        raise ValueError("Tabular transfer requires an inline dataset configuration.")
+    if fullmatch(r"[0-9a-f]{64}", original_dataset_sha256) is None:
+        raise ValueError("Original dataset SHA-256 must contain 64 lowercase hex digits.")
+
+    source = configuration.configuration_source
+    plan = _plan_tabular_transfer_artifacts(
+        source.stem if source is not None else f"dataset_{dataset_id}",
+        row_count=len(configuration.records),
+        source_size_bytes=source_size_bytes,
+        target_shard_bytes=target_shard_bytes,
+        first_shard_number=1,
+    )
+    root = resolve_physical_path(transfer_root)
+    manifest_dir = root / f"dataset_{dataset_id}"
+    if resolve_physical_path(manifest_dir) != manifest_dir:
+        raise ValueError(f"Transfer manifest directory must resolve to itself: {str(manifest_dir)!r}.")
+
+    reusable = (
+        _find_reusable_transfer_artifacts(
+            root,
+            dataset_id=dataset_id,
+            original_dataset_sha256=original_dataset_sha256,
+            references=tuple(plan),
+        )
+        or {}
+    )
+    if len(reusable) == len(plan):
+        return {reference: path for reference, (path, _, _) in reusable.items()}
+
+    table = _build_inline_transfer_table(configuration)
+    manifest_dir.mkdir(parents=True, exist_ok=True)
+    manifest = manifest_dir / "transfer_manifest.csv"
+    paths: dict[str, Path] = {}
+    # Publish the manifest last and roll back only files created by this invocation.
+    with ExitStack() as rollback:
+        artifacts: dict[str, tuple[int, str]] = {}
+        for reference, rows in plan.items():
+            if reference in reusable:
+                path, size_bytes, digest = reusable[reference]
+                artifacts[reference] = (size_bytes, digest)
+            else:
+                path = root / reference
+                artifacts[reference] = _publish_tabular_transfer_artifact(path, table.iloc[rows])
+                rollback.callback(path.unlink, missing_ok=True)
+            paths[reference] = path
+
+        persist_transfer_preparation_state(
+            manifest,
+            dataset_id=dataset_id,
+            original_dataset_sha256=original_dataset_sha256,
+            artifacts=artifacts,
+            replace=manifest.exists(),
+        )
+        rollback.pop_all()
+
+    return paths

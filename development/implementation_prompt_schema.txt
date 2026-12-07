@@ -129,3 +129,21 @@ The verification is not asking for rejecting every demand, but simply a complian
 
 Inspect, analyze and verify only, do not modify any file.
 ```
+
+====================================================================
+
+
+
+## Self-implementation-verification prompt schema (using different agents in an independent task):
+
+````text
+Please verify the following implementation of the git commit:
+
+```text
+
+```
+
+Analyze the corresponding new feature statically, for safety, data leakage / integrity risk, and the achievements of the noted intention of the functions in their docstrings. Validate also against potential edge cases.
+
+Do not modify any file. Inspect and analyze only.
+````
