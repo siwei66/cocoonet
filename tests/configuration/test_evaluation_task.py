@@ -823,6 +823,67 @@ def test_split_data_preserves_active_partition_if_backup_is_occupied(tmp_path: P
     assert backup.read_bytes() == b"existing backup"
 
 
+@pytest.mark.parametrize("operation", ["split_data", "load_split"])
+@pytest.mark.parametrize("replace", [False, True])
+def test_split_writes_reject_dangling_managed_symlink(tmp_path: Path, operation: str, replace: bool) -> None:
+    """Reject the managed path before inspecting a source or writing a backup."""
+    task = EvaluationTask(tmp_path / "managed")
+    table = pd.DataFrame({"sample_label": ["oak", "pine", "birch"], "target_value": [1, 2, 3], "x1": [1, 2, 3]})
+    task.load_dataset(table, "inline", "regression")
+    managed = task.work_dir / "partition_schedules.xlsx"
+    target = tmp_path / "missing-target.xlsx"
+    backup = tmp_path / "backup.xlsx"
+    try:
+        managed.symlink_to(target)
+    except OSError as error:
+        pytest.skip(f"file symlinks are unavailable: {error}")
+
+    with pytest.raises(ValueError, match="Active partition workbook must not be a symlink"):
+        if operation == "split_data":
+            task.split_data("train-test-split", (2, 1), save_as=backup, replace=replace)
+        else:
+            task.load_split(tmp_path / "missing-source.xlsx", replace=replace)
+
+    assert managed.is_symlink()
+    assert not target.exists()
+    assert not backup.exists()
+    assert task.list_split() is None
+
+
+@pytest.mark.parametrize(
+    ("case", "message"),
+    [
+        ("inside", "working directory"),
+        ("suffix", "must use the '.xlsx' suffix"),
+        ("occupied", "Partition workbook already exists"),
+        ("symlink", "Partition backup must not be a symlink"),
+    ],
+)
+def test_split_data_checks_backup_before_realization(tmp_path: Path, case: str, message: str) -> None:
+    """Report an invalid backup before evaluating an impossible split."""
+    task = EvaluationTask(tmp_path / "managed")
+    table = pd.DataFrame({"sample_label": ["oak", "pine", "birch"], "target_value": [1, 2, 3], "x1": [1, 2, 3]})
+    task.load_dataset(table, "inline", "regression")
+    backup = tmp_path / "backup.xlsx"
+    if case == "inside":
+        backup = task.work_dir / backup.name
+    elif case == "suffix":
+        backup = backup.with_suffix(".csv")
+    elif case == "occupied":
+        backup.write_bytes(b"existing backup")
+    else:
+        try:
+            backup.symlink_to(tmp_path / "missing-target.xlsx")
+        except OSError as error:
+            pytest.skip(f"file symlinks are unavailable: {error}")
+
+    with pytest.raises(ValueError, match=message):
+        task.split_data("k-fold", 5, save_as=backup)
+
+    assert task.list_split() is None
+    assert not (task.work_dir / "partition_schedules.xlsx").exists()
+
+
 def test_split_data_requires_an_active_dataset(tmp_path: Path) -> None:
     """Reject split creation before a dataset is registered."""
     task = EvaluationTask(tmp_path / "managed")

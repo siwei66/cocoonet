@@ -147,3 +147,38 @@ Analyze the corresponding new feature statically, for safety, data leakage / int
 
 Do not modify any file. Inspect and analyze only.
 ````
+
+====================================================================
+
+
+
+## Self-implementation-verification revision prompt schema (using different agents in an independent task):
+
+````text
+Verify the issues raised about the following units:
+
+The units to inspect and verify:
+```text
+
+```
+
+---
+
+The concerned issues:
+```text
+
+```
+
+---
+
+Verification task requirements:
+1. Verify whether each of the raised issue is valid;
+2. If an issue is invalid, please clarify and report;
+3. If an issue is valid, please propose a corresponding update with filename and line number according to the analysis and verification result of the issue.
+4. Propose updates with its docstring and tests update.
+5. Limit the revision scope to the analysis, never propose a broad refactoring, I think they are all local issues.
+6. Follow original contracts, `AGENTS.md`, roadmap intention and existing function intention, solve the edge case issue only.
+7. Verify the impact to performance for your proposed revision if revised, list the verification result at the end along with your proposed revision
+8. Report any blocking ambiguities or inconsistencies if you found in analysis.
+9. Do not modify any file.
+````

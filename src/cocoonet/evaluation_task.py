@@ -439,6 +439,18 @@ def _require_configuration_editable(
         raise RuntimeError("Configuration cannot be changed while execution is running.")
 
 
+def _validate_partition_backup_path(work_dir: Path, save_as: Path | str, /) -> Path:
+    """Resolve and check an external partition backup destination before splitting."""
+    if Path(save_as).is_symlink():
+        raise ValueError(f"Partition backup must not be a symlink: {str(save_as)!r}.")
+    _, backup = validate_dataset_source_ownership(work_dir, save_as)
+    if backup.suffix.casefold() != ".xlsx":
+        raise ValueError("Partition workbook paths must use the '.xlsx' suffix.")
+    if backup.exists():
+        raise ValueError(f"Partition workbook already exists: {str(backup)!r}.")
+    return backup
+
+
 def prepare_parent_evaluation(
     snapshot: ModelingSnapshot,
     /,
@@ -1245,7 +1257,8 @@ class EvaluationTask:
         ValueError
             If there is no active dataset, replacement is disabled for an
             existing partition, parameters or populations are invalid, or the
-            requested backup cannot be created at its destination.
+            requested backup cannot be created at its destination, or the managed
+            workbook path is a symlink.
         OSError
             If the workbook cannot be staged or written.
         StorageError
@@ -1259,8 +1272,9 @@ class EvaluationTask:
 
         Notes
         -----
-        A requested backup is written before managed publication. If managed
-        publication fails, the completed external backup remains available.
+        The backup destination is checked before fold realization. A requested
+        backup is written before managed publication. If managed publication
+        fails, the completed external backup remains available.
         Node usage scope: Root - Publishes the authoritative partition for the active dataset.
         """
         _require_configuration_editable(self._execution_status)
@@ -1269,10 +1283,14 @@ class EvaluationTask:
             raise ValueError("An active dataset is required to split data.")
 
         layout = build_root_storage_layout(self._work_dir)
+        managed = layout.partition_schedules_xlsx
+        if managed.is_symlink():
+            raise ValueError(f"Active partition workbook must not be a symlink: {str(managed)!r}.")
         active = self._data_partition
-        if not replace and (active is not None or layout.partition_schedules_xlsx.exists()):
+        if not replace and (active is not None or managed.exists()):
             raise ValueError("An active partition already exists.")
 
+        backup = None if save_as is None else _validate_partition_backup_path(layout.work_dir, save_as)
         match validation_method_params:
             case (train_size, test_size):
                 configuration = PartitionConfiguration(
@@ -1289,13 +1307,10 @@ class EvaluationTask:
             reference, configuration, samples=dataset.records, search_limit=search_limit
         )
 
-        if save_as is not None:
-            if Path(save_as).is_symlink():
-                raise ValueError(f"Partition backup must not be a symlink: {str(save_as)!r}.")
-            _, backup = validate_dataset_source_ownership(layout.work_dir, save_as)
+        if backup is not None:
             persist_partition_schedule(backup, schedule, samples=dataset.records)
 
-        persist_partition_schedule(layout.partition_schedules_xlsx, schedule, samples=dataset.records, replace=replace)
+        persist_partition_schedule(managed, schedule, samples=dataset.records, replace=replace)
         self._data_partition = schedule.reference
         self._consolidation_state = _consolidation_after_evaluation_edit(self._consolidation_state)
         return None if suppress_return else schedule
@@ -1333,7 +1348,8 @@ class EvaluationTask:
         ValueError
             If there is no active dataset, the workbook or its memberships
             are invalid for that dataset, or an active partition already
-            exists and replacement is disabled.
+            exists and replacement is disabled, or the managed workbook path
+            is a symlink.
         OSError
             If a workbook cannot be read, staged, or written.
         StorageError
@@ -1358,6 +1374,8 @@ class EvaluationTask:
 
         layout = build_root_storage_layout(self._work_dir)
         managed = layout.partition_schedules_xlsx
+        if managed.is_symlink():
+            raise ValueError(f"Active partition workbook must not be a symlink: {str(managed)!r}.")
         if not replace and (self._data_partition is not None or managed.exists()):
             raise ValueError("An active partition already exists.")
 
