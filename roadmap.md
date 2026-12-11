@@ -125,7 +125,7 @@ Source adapters standardize supported tables one source at a time and preserve e
 | --- | --- | --- | --- |
 | Source reading and standardization | `read_dataset_source`, `standardize_dataset_source`, `parse_tensor_shape` | Translate user tables into the common sample-oriented representation. | Initial label matching and later internal identity alignment serve different stages. |
 | Dataset association | `prepare_dataset_reference`, `validate_dataset_association` | Bind standardized samples to their actual source files and dataset identity. | Logical references remain independent of machine storage paths. |
-| Partition preparation | `EvaluationTask.split_data`, `EvaluationTask.load_split`, `realize_partition_schedule`, `load_partition_schedule`, `persist_partition_schedule` | Realize or load one authoritative ordered schedule for the active dataset. | Stored memberships preserve realized randomness more fully than a seed. If the active workbook already exists, `replace=False` raises an error and preserves it, while `replace=True` atomically replaces it with the newly persisted schedule. |
+| Partition preparation | `EvaluationTask.split_data`, `EvaluationTask.load_split`, `realize_partition_schedule`, `load_partition_schedule`, `persist_partition_schedule` | Realize or load one authoritative ordered schedule for the active dataset. | Root and worker dataset references and the shared partition schedule use Parquet. If the active schedule already exists, `replace=False` raises an error and preserves it, while `replace=True` atomically replaces it. |
 | Transfer preparation | `prepare_tabular_transfer`, `load_transfer_preparation_state`, `persist_transfer_preparation_state` | Prepare reusable source-wise representations without changing original data. | Per-source sizing and dataset-wide shard naming address different scopes. |
 | Dataset loading | `EvaluationTask.load_dataset` | Validate and register the active dataset. | Use the existing scientific-configuration edit lifecycle. |
 | Dataset and split management | `EvaluationTask.list_dataset`, `EvaluationTask.remove_dataset`, `EvaluationTask.list_split`, `EvaluationTask.remove_split` | Inspect or clear the active dataset and split. | Removing the dataset also removes its dependent split. |
@@ -183,7 +183,7 @@ Initial reconstruction establishes pristine construction state. Each realized fo
 
 | Unit | Component names (planned) | Intention | Technical tip |
 | --- | --- | --- | --- |
-| Fold data access | `resolve_fold_populations`, `collect_fold_sources` | Resolve saved memberships and their sample/source associations. | Shared source files do not establish shared sample membership. |
+| Fold data access | `resolve_fold_populations`, `collect_fold_sources` | Resolve saved memberships and their sample/source associations. | Read membership from the saved partition schedule and resolve sources from the dataset reference by sample ID. Persist the schedule as the sole fold membership artifact. |
 | Primary fold | `evaluate_primary_fold` | Fit and predict one fold with independent learned state. | — |
 | Attempt validation | `evaluate_primary_validation`, `build_validation_result` | Collect aligned fold results and their complete-stage outcome. | Stored baseline predictions provide a stable downstream comparison. |
 | Scientific failure boundary | `build_reconstruction_failure_result`, `record_primary_fold_failure` | Preserve the distinct reconstruction and primary-fold failure scopes. | Failure provenance identifies unavailable values without replacing successful folds. |
@@ -196,7 +196,7 @@ Produce independent performance, residual, and visualization data from primary-v
 
 ### Technical route
 
-Report producers consume the shared validation evidence rather than retraining models. Classification follows the agreed classwise, micro-average, and macro-average measures and signed probability-residual analysis; regression follows its agreed performance and residual conventions. Shared intermediates support independent report branches. Scientific undefinedness, permitted infinities, computational unavailability, and non-applicability remain distinct. Visualization producers return rendering data, with workbook layouts located in contracts and detailed formulas, edge behavior, and approved missing-value choices documented in audited source.
+Report producers consume the shared validation evidence rather than retraining models. Classification follows the agreed classwise, micro-average, and macro-average measures and signed probability-residual analysis; regression follows its agreed performance and residual conventions. Shared intermediates support independent report branches. Scientific undefinedness, permitted infinities, computational unavailability, and non-applicability remain distinct. Visualization producers return rendering data. Contracts define the CSV performance and Parquet residual layouts. Audited source documents detailed formulas, edge behavior, and approved missing-value choices.
 
 ### Unit component map
 
@@ -275,13 +275,13 @@ Turn every complete scientific attempt outcome into one immutable worker result 
 
 ### Technical route
 
-Result assembly collects applicable reports, provenance, visualization data, references, and logs into a manifest-governed inventory. Workbook serialization preserves the contracted layouts and scientific cell distinctions. Complete staging content passes bundle validation before directory publication through the storage foundation. Bundle identity and completeness supply the later delivery boundary; individual members have no independent acceptance lifecycle. Model-keyed worker paths retain the producing attempt association inside their metadata.
+Result assembly collects applicable reports, provenance, visualization data, references, and logs into a manifest-governed inventory. Root and worker bundles use Parquet for attempt metadata, validation results, residual analysis, and sample influence. They use CSV for the bundle manifest, classification or regression performance, and failures. The attempt metadata file carries the metadata for each result CSV. Serialization preserves the contracted scientific value distinctions. Complete staging content passes bundle validation before directory publication through the storage foundation. Bundle identity and completeness supply the later delivery boundary; individual members have no independent acceptance lifecycle. Model-keyed worker paths retain the producing attempt association inside their metadata.
 
 ### Unit component map
 
 | Unit | Component names (planned) | Intention | Technical tip |
 | --- | --- | --- | --- |
-| Result tables | `encode_result_workbook`, `decode_result_workbook` | Preserve contracted result and metadata worksheets. | Cell representation distinguishes scientific undefinedness from unavailability. |
+| Result tables | `encode_result_table`, `decode_result_table` | Round-trip the contracted Parquet and CSV result tables and their metadata. | Value representations distinguish scientific undefinedness from unavailability. |
 | Bundle assembly | `build_attempt_bundle`, `build_bundle_manifest` | Collect one attempt's complete artifact inventory and associations. | Conditional artifacts are explicit inventory members rather than missing-file guesses. |
 | Bundle validation | `validate_attempt_bundle` | Establish complete schemas, identities, and inventory before publication. | — |
 | Worker publication | `publish_worker_bundle`, `publish_staged_bundle` | Publish a validated complete attempt outcome in worker storage. | Scientific outcome and publication success describe separate facts. |

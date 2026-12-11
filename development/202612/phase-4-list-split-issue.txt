@@ -1,0 +1,19 @@
+## Public APIs
+
+| API | Impact |
+| --- | --- |
+| `EvaluationTask.validation_method` | **Directly affected.** Reading the method calls `data_split_config`, so a single property access loads and validates the whole active workbook. [Source](E:/swectral_new/cocoonet/src/cocoonet/evaluation_task.py:677) |
+| `EvaluationTask.data_split_config` | **Directly affected.** It calls `list_split()` to retrieve the configuration. Reading both properties separately therefore loads and validates the workbook twice. [Source](E:/swectral_new/cocoonet/src/cocoonet/evaluation_task.py:703) |
+| `EvaluationTask.list_split()` | **Shared read path.** A direct call loads the workbook once. Reading and validating all memberships is part of returning the complete saved schedule. If no dataset or split is active, it returns `None` without opening the workbook. [Source](E:/swectral_new/cocoonet/src/cocoonet/evaluation_task.py:1390) |
+| `EvaluationTask.load_split()` | **Shares the loader.** It performs a full read of the supplied workbook to validate it before registration. This is separate from the repeated property reads. [Source](E:/swectral_new/cocoonet/src/cocoonet/evaluation_task.py:1382) |
+
+`split_data()` realizes and writes a schedule. `snapshot()` uses the stored partition reference. Neither goes through the property read path. [Split realization](E:/swectral_new/cocoonet/src/cocoonet/evaluation_task.py:1304) · [Snapshot](E:/swectral_new/cocoonet/src/cocoonet/evaluation_task.py:749)
+
+## Major internal functional APIs
+
+| Internal function | Work repeated on each active property read |
+| --- | --- |
+| `load_partition_schedule()` | Opens the XLSX workbook, reads its metadata and both membership sheets, reconstructs the ordered folds, and validates the schedule. `list_split()` then compares the loaded reference with the active in-memory reference. [Loader](E:/swectral_new/cocoonet/src/cocoonet/_storage/partition_schedule.py:150) · [Reference check](E:/swectral_new/cocoonet/src/cocoonet/evaluation_task.py:1426) |
+| `_decode_partition_metadata()` and `_decode_partition_configuration()` | Check dataset identity and version metadata, then parse the saved validation method and parameters. This is the small portion that produces the values the properties return. [Metadata decoder](E:/swectral_new/cocoonet/src/cocoonet/_storage/partition_schedule.py:60) · [Configuration decoder](E:/swectral_new/cocoonet/src/cocoonet/_partition.py:86) |
+| `_decode_partition_memberships()` | Runs once for `train` and once for `test`. It checks sample alignment, scans fold membership cells, and sorts saved positions to recover membership order. This work grows with the number of samples and folds. [Source](E:/swectral_new/cocoonet/src/cocoonet/_storage/partition_schedule.py:24) |
+| `validate_realized_partition_schedule()` and `validate_partition_schedule()` | Validate the reconstructed schedule against the active dataset, including membership rules and the minimum of two training samples and one testing sample per fold. This is why a property read can reject corrupt memberships even when the saved method and parameters are valid. [Realized schedule validator](E:/swectral_new/cocoonet/src/cocoonet/_partition.py:115) · [Shared schedule validator](E:/swectral_new/cocoonet/src/cocoonet/_contracts/data.py:285) |

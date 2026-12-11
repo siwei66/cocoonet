@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Literal, NewType, Sequence
 
 import numpy as np
+from numpy.typing import NDArray
 import pandas as pd
 from numpy.typing import ArrayLike
 
@@ -95,45 +96,17 @@ type ValidationMethod = Literal[
 ]
 
 
+# Sample data storage classes
+
 @dataclass(frozen=True, kw_only=True, slots=True)
 class SampleRecord:
     sample_id: SampleId
     sample_label: ScalarLabel
     group: ScalarLabel
-    train_mask: int
-    test_mask: int
+    train_mask: int  # positive mask for training permission in all folds
+    test_mask: int  # positive mask for testing permission in all folds
     target: TargetValue
     sources: SourceReference | FeatureValues
-
-
-@dataclass(frozen=True, kw_only=True, slots=True)
-class FoldRecord:
-    fold_id: FoldId
-    training_sample_ids: tuple[SampleId, ...]
-    testing_sample_ids: tuple[SampleId, ...]
-
-
-@dataclass(frozen=True, kw_only=True, slots=True)
-class PartitionReference:
-    partition_id: PartitionId
-    dataset_id: DatasetId
-
-
-@dataclass(frozen=True, kw_only=True, slots=True)
-class PartitionConfiguration:
-    method: ValidationMethod
-    n_splits: int | None = None
-    train_size: int | float | None = None
-    test_size: int | float | None = None
-    shuffle: bool = False
-    random_state: int | None = None
-
-
-@dataclass(frozen=True, kw_only=True, slots=True)
-class PartitionSchedule:
-    reference: PartitionReference
-    configuration: PartitionConfiguration
-    folds: tuple[FoldRecord, ...]
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
@@ -166,7 +139,38 @@ class DatasetConfiguration:
     configuration_source: Path | None
     floating_precision: FloatingPrecision
     records: tuple[SampleRecord, ...]  # Content of the dataset configuration table of the used `schema`
+
+
+# Partition configuration classes
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class PartitionReference:
+    partition_id: PartitionId
+    dataset_id: DatasetId
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class PartitionConfiguration:
+    method: ValidationMethod
+    n_splits: int | None = None
+    train_size: int | float | None = None
+    test_size: int | float | None = None
+    shuffle: bool = False
+    random_state: int | None = None
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class PartitionSchedule:
+    reference: PartitionReference
+    configuration: PartitionConfiguration
+    sample_id_map: tuple[SampleId, ...]
+    fold_id_map: tuple[FoldId, ...]
+    training_sample_mask: NDArray[np.bool_]  # positive mask for sample selection in the folds
+    testing_sample_mask: NDArray[np.bool_]  # positive mask for sample selection in the folds
 ```
+
+
+#### Sample data storage notes
 
 Every inline sample must have exactly len(schema.feature_columns) feature values.
 When shape is configured, product(shape) must equal len(schema.feature_columns).
@@ -198,6 +202,13 @@ When shape is configured, product(shape) must equal len(schema.feature_columns).
 `path` contains one nonempty path to a NumPy `.npy` or `.npz` file per sample.
 A `.npy` path is unique across rows and its array is the sample.
 A `.npz` path may occur in multiple rows. Each row's `sample_label` must match an array key in that archive, and the selected array is the sample.
+
+#### Partition configuration notes
+
+`training_sample_mask` and `testing_sample_mask` are positive sample masks with shape (samples, folds) for sample selection in the folds of data splitting.
+All folds share the one set of sample IDs with fixed order. Use exactly the same sample order as in the dataset configuration table i.e. the order of tuple[SampleRecord, ...] of `DatasetConfiguration.records`.
+Shuffle is applied on worker nodes when consuming the training and testing samples identified from the `training_sample_mask` and `testing_sample_mask` sample masks. Use `random_state` to make the shuffling deterministic.
+
 
 ### 1.2 Root node evaluation task
 
@@ -286,6 +297,11 @@ class EvaluationTask:
     def list_split(
         self,
     ) -> PartitionSchedule | None: ...
+
+    def get_sample_order(
+        self,
+        fold_id,
+    ) -> tuple[SampleId, ...]: ...
 
     def remove_split(
         self,
@@ -470,8 +486,8 @@ Public worker-table return layout:
 ```text
 <work_dir>/
   cocoonet_metadata.csv
-  root_data_reference.xlsx
-  partition_schedules.xlsx
+  root_data_reference.parquet
+  partition_schedules.parquet
   execution_configuration.csv
   execution_state.csv
   models_for_transfer/
@@ -482,14 +498,13 @@ Public worker-table return layout:
     model_<model_id>/
       root_model_<model_id>_reference.csv
       worker_model_<model_id>_reference.csv
-      bundle_manifest.xlsx
-      attempt_metadata.xlsx
-      fold_sources.xlsx
-      validation_result.xlsx
-      classification_performance.xlsx | regression_performance.xlsx
-      residual_analysis.xlsx
-      sample_influence.xlsx
-      failures.xlsx
+      bundle_manifest.csv
+      attempt_metadata.parquet
+      validation_result.parquet
+      classification_performance.csv | regression_performance.csv
+      residual_analysis.parquet
+      sample_influence.parquet
+      failures.csv
       visualizations/
         roc_curve.dill
         scatter_plot.dill
@@ -501,9 +516,9 @@ Public worker-table return layout:
     root_error.log
 ```
 
-`root_data_reference.xlsx` represents the active dataset.
-`partition_schedules.xlsx` represents its active split.
-Each workbook is present only while its corresponding configuration is set.
+`root_data_reference.parquet` represents the active dataset.
+`partition_schedules.parquet` represents its active split.
+Each file is present only while its corresponding configuration is set.
 
 
 ### 2.2 Worker working directory
@@ -518,21 +533,20 @@ Each workbook is present only while its corresponding configuration is set.
   results/
     parent_<parent_id>/
       cocoonet_metadata.csv
-      worker_data_reference.xlsx
-      partition_schedules.xlsx
+      worker_data_reference.parquet
+      partition_schedules.parquet
       execution_configuration.csv
       execution_state.csv
       attempt_results/
         model_<model_id>/
           worker_model_<model_id>_reference.csv
-          bundle_manifest.xlsx
-          attempt_metadata.xlsx
-          fold_sources.xlsx
-          validation_result.xlsx
-          classification_performance.xlsx | regression_performance.xlsx
-          residual_analysis.xlsx
-          sample_influence.xlsx
-          failures.xlsx
+          bundle_manifest.csv
+          attempt_metadata.parquet
+          validation_result.parquet
+          classification_performance.csv | regression_performance.csv
+          residual_analysis.parquet
+          sample_influence.parquet
+          failures.csv
           visualizations/
             roc_curve.dill
             scatter_plot.dill
@@ -588,7 +602,7 @@ Worker default location: `<worker_service_console_work_dir>/cocoonet/`.
 | Dataset/model archive | An untiled archive or numbered tiled archives with a deferred archive extension. |
 | Public model specification and supplied-weight files | Declarative specifications and Parquet model-data artifacts with deferred names and layouts. |
 | Result package for online delivery | `.tar.zst` with a deferred temporary package pathname. |
-| Conditional bundle members | Task-specific performance workbook with optional influence, visualization, rendered-plot, and error-log artifacts. |
+| Conditional bundle members | Task-specific performance CSV with optional influence, visualization, rendered-plot, and error-log artifacts. |
 | File staging entry | `<filename>.partial` beside its final file. |
 | Bundle staging entry | `model_<model_id>.staging` beside `model_<model_id>/`. |
 | Transfer preparation reuse-state artifact | `dataset_for_transfer/dataset_<dataset_id>/transfer_manifest.csv` |
@@ -648,32 +662,33 @@ connection_loss
 aborted
 ```
 
-#### 2.5.2 Dataset and partition workbooks
+#### 2.5.2 Dataset and partition Parquet tables
 
-`root_data_reference.xlsx` and `worker_data_reference.xlsx`:
+`root_data_reference.parquet` and `worker_data_reference.parquet` contain one
+row per sample in dataset order.
 
-| Worksheet | Ordered columns |
+| Columns in order | Usage and layout |
 | --- | --- |
-| `samples` | `sample_id`, `sample_label`, `target`, `group`, `train_mask`, `test_mask`, `source` |
-| `metadata` | `field`, `value` |
-| `original_sources` (root only) | `sample_id`, `source`, `size_bytes`, `modified_time`, `sha256` |
-| `inline_features` (root only, for inline Python tables) | `sample_id`, `x1`, …, `xn` |
+| `sample_id`, `sample_label`, `target`, `group`, `train_mask`, `test_mask`, `source` | Root and worker sample columns |
+| `original_sources` | Root-only nullable struct with fields `source`, `size_bytes`, `modified_time`, `sha256`. Null when the sample has no original file source. |
+| `inline_features` | Root-only struct for inline Python tables, with fields `x1`, …, `xn` in feature order |
 
 Sample IDs, labels, groups, and source references are text. Targets are text
 for classification and numeric for regression. Masks are integers `0` or `1`.
 
-In the root workbook, `source` is the resolved configuration-table path for
+In the root table, `source` is the resolved configuration-table path for
 inline file input, the resolved sample file path for file-backed input, or
-empty for inline Python-table input. In the worker workbook, `source` is the
+null for inline Python-table input. In the worker table, `source` is the
 worker-local synchronized artifact path. `modified_time` is UTC ISO 8601
 text of datetime preserving the available filesystem precision. `sha256` is
 the digest of the file `size_bytes` and `modified_time`. The `inline_features`
-sheet stores feature values as round-trip decimal text at the
+struct stores feature values as round-trip decimal text at the
 configured precision.
 
-Metadata fields are `dataset_id`, `storage_schema_version`, `cocoonet_version`,
+Parquet file metadata stores UTF-8 field names and values. Dataset metadata
+fields are `dataset_id`, `storage_schema_version`, `cocoonet_version`,
 `last_modified_datetime`, `input_kind`, `task_kind`, `feature_float_precision`,
-and `shape`. The `shape` cell contains tuple text such as `(3, 224, 224)` or is
+and `shape`. The `shape` value contains tuple text such as `(3, 224, 224)` or is
 empty for `None`.
 
 Root metadata also includes `original_dataset_sha256`, the fingerprint of
@@ -681,68 +696,63 @@ the original inputs, including each file’s size, modification timestamp, and
 byte digest. For a Python table, canonical table values replace the
 configuration-table file entry in the fingerprint.
 
-`partition_schedules.xlsx` contains exactly three worksheets in order:
-`train`, `test`, and `meta`.
+`partition_schedules.parquet` contains one row per sample in dataset order.
 
-| Worksheet | Ordered columns | Rows |
-| --- | --- | --- |
-| `train` | `sample_id`, then fold IDs in schedule order | One row per dataset sample in dataset order |
-| `test` | `sample_id`, then fold IDs in schedule order | One row per dataset sample in dataset order |
-| `meta` | `field`, `value` | One row per metadata field |
+| Column in order | Type and layout |
+| --- | --- |
+| `sample_id` | Text |
+| `train` | Struct of non-null Boolean fields named by fold ID in schedule order |
+| `test` | Struct of non-null Boolean fields named by fold ID in schedule order |
 
-The `train` and `test` sheets have identical sample IDs and fold headers,
-stored as text. A nonempty membership cell contains the sample's one-based
-integer position within that fold's training or testing population.
-An empty cell means the sample is excluded from that population. Positions
-are independent for each fold and sheet and run from `1` through the
-population size without gaps or duplicates. Each population is nonempty.
+The `train` and `test` structs have identical fold fields. True selects the
+sample for that fold’s population. False excludes it. Each population is
+nonempty.
 
-Each membership sheet supports up to 1,048,575 sample rows and 16,383 fold
-columns after reserving the header row and the `sample_id` column.
-
-The `meta` sheet retains the existing `field,value` text layout and fields:
+Partition file metadata fields are
 `partition_id`, `storage_schema_version`, `cocoonet_version`,
 `last_modified_datetime`, `dataset_id`, `validation_method`, and
 `validation_method_params`.
 
-#### 2.5.3 Result workbooks
+#### 2.5.3 Result Parquet and CSV tables
 
-Each result workbook has two worksheets: result data first and metadata second;
-exact worksheet names remain deferred. Metadata has exactly `field,value` columns.
+Each result file contains one data table. Parquet result files store their
+metadata as UTF-8 key-value pairs in the file metadata. Result CSV files use the
+CSV representation in §2.5.1. Metadata for each result CSV is stored in
+`attempt_metadata.parquet` file metadata under keys of the form
+`csv/<filename>/<field>`.
 Common metadata fields include `creation_datetime`, `parent_id`, `attempt_id`,
 `model_id`, `model_label`, and `worker_id`, with applicable dataset, partition, fold,
 artifact, schema, integrity, and ordered class-to-column associations.
 
 In the following column layouts, `<class>_*` denotes a column group in the exact
-class order recorded in the workbook metadata.
+class order recorded in the corresponding file metadata.
 
-| File / task | First-worksheet column layout |
+| File / task | Data column layout |
 | --- | --- |
-| `validation_result.xlsx` / classification | `sample_id`, `sample_label`, `y_true`, `y_pred`, `<class>_probability` |
-| `validation_result.xlsx` / regression | `sample_id`, `sample_label`, `fold_id`, `y_true`, `y_pred` |
-| `classification_performance.xlsx` | `class`, `TP`, `TN`, `FP`, `FN`, `precision`, `recall`, `f1_score`, `accuracy`, `AUC` |
-| `regression_performance.xlsx` | `mean_error`, `std_of_error`, `MAE`, `normalized_MAE`, `MSE`, `RMSE`, `normalized_RMSE`, `CV_RMSE`, `RPD`, `R2` |
-| `residual_analysis.xlsx` / classification | `sample_id`, `sample_label`, `y_true`, `<class>_probability`, `<class>_residual`, `<class>_z_score`, `sum_of_absolute_residual`, `root_sum_of_squared_residual`, `Shannon_entropy_of_absolute_residual`, `Mahalanobis_distance_of_residual` |
-| `residual_analysis.xlsx` / regression | `sample_id`, `sample_label`, `y_true`, `y_pred`, `residual`, `standardized_residual` |
-| `sample_influence.xlsx` / classification | `sample_id`, `sample_label`, `prediction_comparison_count`, `<class>_influence`, `sum_of_influence`, `root_sum_of_squared_influence` |
-| `sample_influence.xlsx` / regression | `sample_id`, `sample_label`, `influence`, `prediction_comparison_count` |
-| `bundle_manifest.xlsx` | Complete bundle inventory; exact data schema deferred. |
-| `attempt_metadata.xlsx` | Attempt and scientific outcome metadata; exact data schema deferred. |
-| `fold_sources.xlsx` | Fold/sample associations and separate training/testing source references; exact data schema deferred. |
-| `failures.xlsx` | Failure provenance and applicable value-level failure associations; exact data schema deferred. |
+| `validation_result.parquet` / classification | `sample_id`, `sample_label`, `y_true`, `y_pred`, `<class>_probability` |
+| `validation_result.parquet` / regression | `sample_id`, `sample_label`, `fold_id`, `y_true`, `y_pred` |
+| `classification_performance.csv` | `class`, `TP`, `TN`, `FP`, `FN`, `precision`, `recall`, `f1_score`, `accuracy`, `AUC` |
+| `regression_performance.csv` | `mean_error`, `std_of_error`, `MAE`, `normalized_MAE`, `MSE`, `RMSE`, `normalized_RMSE`, `CV_RMSE`, `RPD`, `R2` |
+| `residual_analysis.parquet` / classification | `sample_id`, `sample_label`, `y_true`, `<class>_probability`, `<class>_residual`, `<class>_z_score`, `sum_of_absolute_residual`, `root_sum_of_squared_residual`, `Shannon_entropy_of_absolute_residual`, `Mahalanobis_distance_of_residual` |
+| `residual_analysis.parquet` / regression | `sample_id`, `sample_label`, `y_true`, `y_pred`, `residual`, `standardized_residual` |
+| `sample_influence.parquet` / classification | `sample_id`, `sample_label`, `prediction_comparison_count`, `<class>_influence`, `sum_of_influence`, `root_sum_of_squared_influence` |
+| `sample_influence.parquet` / regression | `sample_id`, `sample_label`, `influence`, `prediction_comparison_count` |
+| `bundle_manifest.csv` | Complete bundle inventory; exact data schema deferred. |
+| `attempt_metadata.parquet` | Attempt and scientific outcome metadata; exact data schema deferred. |
+| `failures.csv` | Failure provenance and applicable value-level failure associations; exact data schema deferred. |
 
 Classification performance row order: class rows in metadata order, then
 `micro-average`, then `macro-average`. Aggregate confusion-count cells contain `NA`.
 Regression performance contains one data row.
 
-| Scientific cell representation | Stored XLSX value |
-| --- | --- |
-| Finite measure | Numeric cell |
-| Permitted positive infinity | Text `Inf` |
-| Permitted negative infinity | Text `-Inf` |
-| Mathematically undefined | Text `NaN` |
-| Computationally unavailable, with failure associations | Text `NA` |
-| Schema-defined non-applicable value | Text `NA` |
+| Scientific value | Parquet value | CSV field |
+| --- | --- | --- |
+| Finite measure | Numeric value | Decimal text |
+| Permitted positive infinity | Floating-point positive infinity | `Inf` |
+| Permitted negative infinity | Floating-point negative infinity | `-Inf` |
+| Mathematically undefined | Floating-point NaN | `NaN` |
+| Computationally unavailable, with failure associations | Null | `NA` |
+| Schema-defined non-applicable value | Null | `NA` |
 
 #### 2.5.4 Logs and visualization files
 
