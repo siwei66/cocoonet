@@ -1336,6 +1336,14 @@ def test_attempt_validates_masked_targets_before_stage_shortcut(
     samples = _samples(task_kind=task_kind)
     masked = cast(Callable[..., SampleRecord], replace)(_sample(5), train_mask=0, test_mask=0, **{"target": target})
     samples = (*samples, masked)
+    schedule = _schedule()
+    excluded_row = np.zeros((1, len(schedule.fold_id_map)), dtype=np.bool_)
+    schedule = replace(
+        schedule,
+        sample_id_map=(*schedule.sample_id_map, masked.sample_id),
+        training_sample_mask=np.vstack((schedule.training_sample_mask, excluded_row)),
+        testing_sample_mask=np.vstack((schedule.testing_sample_mask, excluded_row)),
+    )
     result = (
         _reconstruction_failed_result()
         if reconstruction_failed
@@ -1344,7 +1352,7 @@ def test_attempt_validates_masked_targets_before_stage_shortcut(
         )
     )
     with pytest.raises(error_type) as error:
-        validate_attempt_result(result, parent=_parent(task_kind=task_kind), schedule=_schedule(), samples=samples)
+        validate_attempt_result(result, parent=_parent(task_kind=task_kind), schedule=schedule, samples=samples)
     assert "target" in str(error.value)
     assert "samples[4]" in str(error.value)
 

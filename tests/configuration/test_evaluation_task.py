@@ -297,34 +297,33 @@ def test_evaluation_task_snapshot_validates_owned_state(
         task.snapshot()
 
 
-def test_evaluation_task_initialize_retains_prospective_configuration(
-    tmp_path: Path,
-) -> None:
-    """Prepare a new work directory and retain prospective configuration."""
+def test_evaluation_task_initialize_clears_prospective_configuration(tmp_path: Path) -> None:
+    """Reset loaded and lazy task state when preparing a fresh work directory."""
     first_work_dir = tmp_path / "first-work-dir"
     second_work_dir = tmp_path / "second-work-dir"
     source = tmp_path / "dataset-source.csv"
-    source.write_text("sample_label,y\nsample,1\n", encoding="utf-8")
+    source_text = "sample_label,target_value,x1\noak,1,0.25\npine,2,0.5\nbirch,3,0.75\n"
+    source.write_text(source_text, encoding="utf-8")
 
     task = EvaluationTask(first_work_dir)
-    partition = PartitionReference(
-        partition_id=PartitionId("partition-a"),
-        dataset_id=DatasetId("dataset-a"),
-    )
-    evaluation = EvaluationReference(
+    task.load_dataset(source, "inline", "regression")
+    task.split_data("train-test-split", (2, 1))
+    task._evaluation_config = EvaluationReference(
         configuration_id=EvaluationConfigId("evaluation-a"),
         task_kind=TaskKind.REGRESSION,
         class_labels=(),
         influence_requested=False,
     )
-    registered = _RegisteredModel(
-        reference=ModelReference(
-            model_id=ModelId("1"),
-            model_label="baseline",
-            family=ModelFamily.SKLEARN,
-            task_kind=TaskKind.REGRESSION,
-        ),
-        model_input=object(),
+    task._models.append(
+        _RegisteredModel(
+            reference=ModelReference(
+                model_id=ModelId("1"),
+                model_label="baseline",
+                family=ModelFamily.SKLEARN,
+                task_kind=TaskKind.REGRESSION,
+            ),
+            model_input=object(),
+        )
     )
     worker = WorkerConfiguration(
         worker_label="local",
@@ -332,33 +331,28 @@ def test_evaluation_task_initialize_retains_prospective_configuration(
         kind=WorkerKind.ROOT_LOCAL,
     )
 
-    task._data_partition = partition
-    task._evaluation_config = evaluation
-    task._dataset_sources = (source,)
-    task._models.append(registered)
     task._workers.append(worker)
+    task._available_workers = [worker]
     task._next_model_number = 2
     task._consolidation_state = ConsolidationState.CONSOLIDATED
     task._parent_id = ParentId("existing-parent")
     task._execution_status = ExecutionStatus.SETTLED
-    models = task._models
-    workers = task._workers
+
+    dataset_reference = first_work_dir / "root_data_reference.parquet"
+    partition_schedule = first_work_dir / "partition_schedules.parquet"
+    dataset_bytes = dataset_reference.read_bytes()
+    partition_bytes = partition_schedule.read_bytes()
 
     task.initialize(second_work_dir)
 
+    fresh = EvaluationTask(tmp_path / "fresh-work-dir")
     assert task.work_dir == second_work_dir.resolve()
-    assert task.state is ConsolidationState.INITIALIZED
-    assert task.parent_id is None
-    assert task._execution_status is ExecutionStatus.NOT_STARTED
-    assert task._data_partition is partition
-    assert task._evaluation_config is evaluation
-    assert task._dataset_sources == (source,)
-    assert task._models is models
-    assert task._workers is workers
-    assert task._models == [registered]
-    assert task._workers == [worker]
-    assert task._next_model_number == 2
-    assert source.read_text(encoding="utf-8") == "sample_label,y\nsample,1\n"
+    assert vars(task) == {**vars(fresh), "_work_dir": task.work_dir}
+    assert task.list_dataset() is None
+    assert task.list_split() is None
+    assert source.read_text(encoding="utf-8") == source_text
+    assert dataset_reference.read_bytes() == dataset_bytes
+    assert partition_schedule.read_bytes() == partition_bytes
     assert {entry.name for entry in second_work_dir.iterdir()} == {
         "cocoonet_metadata.csv",
         "models_for_transfer",

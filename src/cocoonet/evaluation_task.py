@@ -577,7 +577,15 @@ class EvaluationTask:
             overwrite=overwrite,
         )
 
-        self._work_dir = layout.work_dir
+        self._reset_fresh_state(layout.work_dir)
+
+    def _reset_fresh_state(self, work_dir: Path, /) -> None:
+        """Reset declared task-owned fields to their fresh-construction state."""
+        # Clear declared fields first so lazily populated state cannot survive initialization.
+        for field in EvaluationTask.__annotations__:
+            self.__dict__.pop(field, None)
+
+        self._work_dir = work_dir
         self._consolidation_state = ConsolidationState.INITIALIZED
         self._parent_id = None
         self._execution_status = ExecutionStatus.NOT_STARTED
@@ -930,7 +938,7 @@ class EvaluationTask:
         *,
         overwrite: bool = False,
     ) -> None:
-        """Prepare a fresh working directory while retaining configuration.
+        """Prepare a fresh working directory and clear the task's configuration.
 
         Parameters
         ----------
@@ -955,9 +963,12 @@ class EvaluationTask:
 
         Notes
         -----
-        Preparation is fresh initialization, not recovery. Models, workers,
-        dataset/evaluation references, source paths, registry order, and the
-        next model counter remain prospective configuration.
+        Successful preparation resets task-owned configuration and runtime
+        state to their construction defaults. Current dataset sources are
+        checked for path conflicts before the reset. A preparation failure
+        leaves the task's in-memory state unchanged.
+
+        Node usage scope: Root - Resets root storage and its associated task state.
         """
         _require_configuration_editable(self._execution_status)
         dataset_sources = tuple(self._dataset_sources)
@@ -968,10 +979,7 @@ class EvaluationTask:
             overwrite=overwrite,
         )
 
-        self._work_dir = layout.work_dir
-        self._consolidation_state = ConsolidationState.INITIALIZED
-        self._parent_id = None
-        self._execution_status = ExecutionStatus.NOT_STARTED
+        self._reset_fresh_state(layout.work_dir)
 
     @validate_args
     def load_dataset(
