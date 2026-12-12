@@ -882,10 +882,10 @@ def test_get_sample_order_uses_the_requested_training_fold(tmp_path: Path) -> No
         }
     )
     task.load_dataset(table, "inline", "regression")
-    task.split_data("k-fold", 2, random_state_order=7)
+    task.split_data("k-fold", 2, random_state_split=0, random_state_order=7)
 
-    assert task.get_sample_order(FoldId("1")) == (SampleId("6"), SampleId("4"), SampleId("5"))
-    assert task.get_sample_order(FoldId("2")) == (SampleId("3"), SampleId("1"), SampleId("2"))
+    assert task.get_sample_order(FoldId("1")) == (SampleId("6"), SampleId("1"), SampleId("4"))
+    assert task.get_sample_order(FoldId("2")) == (SampleId("5"), SampleId("2"), SampleId("3"))
 
     with pytest.raises(ValueError, match="Unknown fold ID '3'"):
         task.get_sample_order(FoldId("3"))
