@@ -1484,9 +1484,17 @@ class EvaluationTask:
         StorageError
             If the managed storage path cannot be resolved.
 
+        Examples
+        --------
+        Inspect the training order for fold 2 of the active split.
+
+        >>> order = task.get_sample_order(FoldId("2"))
+
         Notes
         -----
-        Each call starts from the saved training mask and dataset order.
+        Each call selects training samples from the specified fold's saved
+        mask in dataset order. If shuffling is enabled, it applies the order
+        seed saved by ``split_data`` as ``random_state_order``.
         Node usage scope: Root - Reconstructs training order from the active schedule.
         """
         schedule = self.list_split()

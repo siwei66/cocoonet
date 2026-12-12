@@ -871,6 +871,26 @@ def test_split_data_reconstructs_seeded_training_sample_order(tmp_path: Path) ->
     assert task.get_sample_order(fold_id) == order
 
 
+def test_get_sample_order_uses_the_requested_training_fold(tmp_path: Path) -> None:
+    """Select the requested training mask and reject an unknown fold."""
+    task = EvaluationTask(tmp_path / "managed")
+    table = pd.DataFrame(
+        {
+            "sample_label": [str(number) for number in range(1, 7)],
+            "target_value": range(1, 7),
+            "x1": range(1, 7),
+        }
+    )
+    task.load_dataset(table, "inline", "regression")
+    task.split_data("k-fold", 2, random_state_order=7)
+
+    assert task.get_sample_order(FoldId("1")) == (SampleId("6"), SampleId("4"), SampleId("5"))
+    assert task.get_sample_order(FoldId("2")) == (SampleId("3"), SampleId("1"), SampleId("2"))
+
+    with pytest.raises(ValueError, match="Unknown fold ID '3'"):
+        task.get_sample_order(FoldId("3"))
+
+
 def test_split_data_preserves_active_partition_if_backup_is_occupied(tmp_path: Path) -> None:
     """Preserve the current schedule when its replacement backup cannot be written."""
     task = EvaluationTask(tmp_path / "managed")
