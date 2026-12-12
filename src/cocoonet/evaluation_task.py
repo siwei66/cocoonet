@@ -1004,7 +1004,8 @@ class EvaluationTask:
             For inline input, a supplied shape must match the feature count.
         feature_float_precision : {"float16", "float32", "float64"}, default="float32"
             Floating-point precision for standardized inline features and later
-            transfer preparation.
+            transfer preparation. Inline features cannot contain NaN or infinity
+            or overflow at this precision.
         suppress_return : bool, default=True
             Whether to return ``None`` after registration.
         replace : bool, default=False

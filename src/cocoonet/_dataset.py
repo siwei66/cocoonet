@@ -226,7 +226,9 @@ def standardize_dataset_source(  # noqa: C901
     task_kind : {"regression", "classification"}
         Select numeric or text targets.
     floating_precision : FloatingPrecision, default="float32"
-        Precision of inline features. Regression targets use float64.
+        Precision of inline features. Explicit NaN and infinity are rejected,
+        as are feature values that overflow at this precision.
+        Regression targets use float64.
 
     Returns
     -------
@@ -301,8 +303,28 @@ def standardize_dataset_source(  # noqa: C901
         )
         if not valid.all():
             raise ValueError(f"{column} must contain real numeric values.")
-        dtype = "float64" if column == "target_value" else floating_precision
-        normalized[column] = values.astype(dtype)
+        if column == "target_value":
+            normalized[column] = values.astype("float64")
+            continue
+
+        with np.errstate(over="ignore"):
+            try:
+                converted = values.astype(floating_precision)
+            except OverflowError as error:
+                raise ValueError(f"{column} overflows the configured {floating_precision} precision.") from error
+
+        # Inspect the original value only when conversion produces a non-finite result.
+        finite = np.isfinite(converted.to_numpy(copy=False))
+        if not finite.all():
+            original = values.iloc[int(finite.argmin())]
+            if isinstance(original, str):
+                explicit_nonfinite = original.strip().lower().lstrip("+-") in {"nan", "inf", "infinity"}
+            else:
+                explicit_nonfinite = isinstance(original, (float, np.floating)) and not np.isfinite(original)
+            if explicit_nonfinite:
+                raise ValueError(f"{column} contains an explicit NaN or infinity.")
+            raise ValueError(f"{column} overflows the configured {floating_precision} precision.")
+        normalized[column] = converted
 
     if task_kind == "regression" and not np.isfinite(normalized["target_value"]).all():
         raise ValueError("target_value must contain finite regression targets.")

@@ -846,6 +846,30 @@ def test_decode_root_inline_features_rejects_malformed_rows(
         _decode_root_inline_features(header, rows, sample_ids=(SampleId("1"),), scalar_type=np.float32)
 
 
+@pytest.mark.filterwarnings("error:overflow encountered in cast:RuntimeWarning")
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [
+        (1.0, "must contain decimal text"),
+        ("invalid", "contains invalid decimal text"),
+        ("nan", "contains an explicit NaN or infinity"),
+        ("inf", "contains an explicit NaN or infinity"),
+        (" -Infinity ", "contains an explicit NaN or infinity"),
+        ("65520", "overflows the configured precision"),
+        ("1e1000", "overflows the configured precision"),
+    ],
+)
+def test_decode_root_inline_features_reports_the_invalid_row(value: float | str, message: str) -> None:
+    """Locate a bad feature after bulk conversion or validation fails."""
+    with pytest.raises(ValueError, match=f"Inline feature row 3 {message}"):
+        _decode_root_inline_features(
+            ("sample_id", "x1", "x2"),
+            (("1", "65505", "-0e+00"), ("2", "1.25e-01", value)),
+            sample_ids=(SampleId("1"), SampleId("2")),
+            scalar_type=np.float16,
+        )
+
+
 def test_decode_root_original_sources_round_trips_shared_path(tmp_path: Path) -> None:
     """Recover nanosecond metadata for a file referenced by two samples."""
     path = tmp_path / "source.csv"

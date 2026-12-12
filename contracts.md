@@ -281,6 +281,7 @@ class EvaluationTask:
         validation_method: ValidationMethod,
         validation_method_params: tuple[float | int, float | int] | int | None = None,
         *,
+        random_state: int | None = None,  # None means choose one random state randomly on the root node, and use that state to keep sample order deterministic and identical on workers, instead of passing None to workers and splitting data with random different order on workers.
         search_limit: int = 10000,
         save_as: Path | str | None = None,  # Optional external backup destination.
         suppress_return: bool = False,
@@ -299,7 +300,7 @@ class EvaluationTask:
         self,
     ) -> PartitionSchedule | None: ...
 
-    def get_sample_order(
+    def get_sample_order(  # Retrieve the training sample order in sample ID for a fold using random_state
         self,
         fold_id,
     ) -> tuple[SampleId, ...]: ...

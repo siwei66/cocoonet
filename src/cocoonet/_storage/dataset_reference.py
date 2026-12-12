@@ -4,13 +4,14 @@ from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import file_digest, sha256
+from itertools import batched, chain, repeat
 from json import dumps
 from math import isfinite, prod
 from os import PathLike, fstat
 from pathlib import Path
 from re import fullmatch
 from tempfile import TemporaryDirectory
-from typing import BinaryIO, Literal
+from typing import BinaryIO, Literal, Never
 
 import numpy as np
 import pandas as pd
@@ -398,32 +399,56 @@ def _decode_root_inline_features[Scalar: (np.float16, np.float32, np.float64)](
     sample_ids: tuple[SampleId, ...],
     scalar_type: type[Scalar],
 ) -> tuple[tuple[str, ...], dict[SampleId, tuple[Scalar, ...]]]:
-    """Decode canonical inline feature rows at the configured NumPy precision."""
+    """Validate and decode inline feature rows in bulk, using scalar parsing for error diagnostics."""
     feature_columns: tuple[str, ...] = tuple(f"x{index}" for index in range(1, len(header)))
     if not feature_columns or header != ("sample_id", *feature_columns):
         raise ValueError("Inline feature headers must contain sample_id followed by consecutive x columns.")
     if len(rows) != len(sample_ids):
         raise ValueError("The inline features sheet must contain one row per sample.")
 
-    # Bind each payload to the established sample order before decoding its values.
-    decoded: dict[SampleId, tuple[Scalar, ...]] = {}
+    # Check row associations before converting the feature block at the saved precision.
+    feature_rows: list[tuple[object, ...]] = []
     for row_number, (row, sample_id) in enumerate(zip(rows, sample_ids, strict=True), start=2):
         if len(row) != len(header) or row[0] != sample_id:
             raise ValueError(
                 f"Inline feature row {row_number} must match sample {sample_id!r} and the feature columns."
             )
+        feature_rows.append(row[1:])
 
-        features: list[Scalar] = []
-        for value in row[1:]:
+    # Keep text-type checks and numeric validation separate because NumPy also casts non-text cells.
+    with np.errstate(over="ignore"):
+        if all(map(isinstance, chain.from_iterable(feature_rows), repeat(str))):
+            try:
+                converted = np.asarray(feature_rows, dtype=scalar_type)
+            except ValueError:
+                converted = None
+            if converted is not None and np.isfinite(converted).all():
+                return feature_columns, dict(
+                    zip(sample_ids, batched(converted.flat, len(feature_columns)), strict=True)
+                )
+        _raise_invalid_inline_feature_values(feature_rows, scalar_type=scalar_type)
+
+
+def _raise_invalid_inline_feature_values(
+    rows: list[tuple[object, ...]],
+    /,
+    *,
+    scalar_type: type[np.float16] | type[np.float32] | type[np.float64],
+) -> Never:
+    """Find the first invalid cell after bulk inline feature validation fails."""
+    for row_number, row in enumerate(rows, start=2):
+        for value in row:
             if not isinstance(value, str):
                 raise ValueError(f"Inline feature row {row_number} must contain decimal text.")
             try:
-                features.append(scalar_type(value))
+                feature = scalar_type(value)
             except ValueError as error:
                 raise ValueError(f"Inline feature row {row_number} contains invalid decimal text {value!r}.") from error
-        decoded[sample_id] = tuple(features)
-
-    return feature_columns, decoded
+            if not isfinite(feature):
+                if value.strip().lower().lstrip("+-") in {"nan", "inf", "infinity"}:
+                    raise ValueError(f"Inline feature row {row_number} contains an explicit NaN or infinity.")
+                raise ValueError(f"Inline feature row {row_number} overflows the configured precision.")
+    raise ValueError("Inline features could not be decoded at the configured precision.")
 
 
 def _decode_root_original_sources(

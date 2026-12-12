@@ -277,6 +277,43 @@ def test_standardize_dataset_source_rejects_nonconsecutive_inline_features() -> 
         standardize_dataset_source(source, input_kind="inline", task_kind="classification")
 
 
+@pytest.mark.filterwarnings("error:overflow encountered in cast:RuntimeWarning")
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [
+        (float("nan"), "x2 contains an explicit NaN or infinity"),
+        (float("inf"), "x2 contains an explicit NaN or infinity"),
+        (float("-inf"), "x2 contains an explicit NaN or infinity"),
+        (" +Infinity ", "x2 contains an explicit NaN or infinity"),
+        (65520.0, "x2 overflows the configured float16 precision"),
+        ("1e1000", "x2 overflows the configured float16 precision"),
+        (10**400, "x2 overflows the configured float16 precision"),
+    ],
+)
+def test_standardize_dataset_source_reports_nonfinite_inline_features(value: float | str | int, message: str) -> None:
+    """Distinguish explicit non-finite features from finite values that overflow."""
+    source = pd.DataFrame(
+        {"sample_label": ["a"], "target_value": ["yes"], "x1": [1.0], "x2": pd.Series([value], dtype=object)}
+    )
+
+    with pytest.raises(ValueError, match=message):
+        standardize_dataset_source(
+            source, input_kind="inline", task_kind="classification", floating_precision="float16"
+        )
+
+
+def test_standardize_dataset_source_preserves_finite_rounding() -> None:
+    """Accept values that round to a finite number at the configured precision."""
+    source = pd.DataFrame({"sample_label": ["a"], "target_value": [1.0], "x1": [65505.0]})
+
+    normalized, _ = standardize_dataset_source(
+        source, input_kind="inline", task_kind="regression", floating_precision="float16"
+    )
+
+    assert normalized["x1"].dtype == np.dtype("float16")
+    assert normalized["x1"].iloc[0] == np.finfo(np.float16).max
+
+
 @pytest.mark.parametrize(
     ("field", "invalid"),
     [("train_mask", True), ("target_value", "inf"), ("path", "")],
