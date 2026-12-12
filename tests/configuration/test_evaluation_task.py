@@ -10,7 +10,7 @@ from typing import Any, get_type_hints
 import pandas as pd
 import pytest
 
-from cocoonet._contracts.data import PartitionReference
+from cocoonet._contracts.data import PartitionConfiguration, PartitionReference
 from cocoonet._contracts.execution import (
     ConsolidationState,
     EvaluationReference,
@@ -52,6 +52,7 @@ def test_evaluation_task_declares_exact_owned_fields() -> None:
         "_parent_id": ParentId | None,
         "_execution_status": ExecutionStatus,
         "_data_partition": PartitionReference | None,
+        "_data_split_configuration": PartitionConfiguration | None,
         "_evaluation_config": EvaluationReference | None,
         "_dataset_configuration": DatasetConfiguration | None,
         "_dataset_sources": tuple[Path, ...],
@@ -813,6 +814,7 @@ def test_split_data_preserves_active_partition_if_backup_is_occupied(tmp_path: P
         task.split_data("train-test-split", (3, 1), replace=True, save_as=backup)
 
     assert task._data_partition == first.reference
+    assert task.data_split_config is first.configuration
     assert managed.read_bytes() == original_bytes
     assert backup.read_bytes() == b"existing backup"
 
@@ -1167,8 +1169,8 @@ def test_feature_float_precision_tracks_the_active_configuration(tmp_path: Path)
     assert task.feature_float_precision == "float64"
 
 
-def test_data_split_config_tracks_saved_split_configuration(tmp_path: Path) -> None:
-    """Expose the active split settings through replacement and removal."""
+def test_data_split_config_tracks_in_memory_split_configuration(tmp_path: Path) -> None:
+    """Read split settings from memory through registration, cloning, and removal."""
     task = EvaluationTask(tmp_path / "managed")
     assert task.data_split_config is None
     assert task.validation_method is None
@@ -1184,15 +1186,30 @@ def test_data_split_config_tracks_saved_split_configuration(tmp_path: Path) -> N
     assert task.data_split_config is None
     assert task.validation_method is None
 
-    original = task.split_data("k-fold", 2)
+    backup = tmp_path / "backup.parquet"
+    original = task.split_data("k-fold", 2, save_as=backup)
     assert original is not None
-    assert task.data_split_config == original.configuration
+    (task.work_dir / "partition_schedules.parquet").unlink()
+
+    assert task.data_split_config is original.configuration
     assert task.validation_method == "k-fold"
+    with pytest.raises(FileNotFoundError):
+        task.list_split()
 
     replacement = task.split_data("train-test-split", (3, 1), replace=True)
     assert replacement is not None
-    assert task.data_split_config == replacement.configuration
+    assert task.data_split_config is replacement.configuration
     assert task.validation_method == "train-test-split"
+
+    loaded = task.load_split(backup, replace=True, suppress_return=False)
+    assert loaded is not None
+    assert task.data_split_config is loaded.configuration
+    assert task.validation_method == "k-fold"
+
+    configuration_clone = task.clone_configuration(tmp_path / "configuration-clone")
+    progress_clone = task.clone(tmp_path / "progress-clone")
+    assert configuration_clone.data_split_config is loaded.configuration
+    assert progress_clone.data_split_config is loaded.configuration
 
     task.remove_split()
     assert task.data_split_config is None
@@ -1237,6 +1254,7 @@ def test_remove_dataset_clears_files_or_restores_split_on_failure(tmp_path: Path
         assert task._dataset_configuration is configuration
         assert task._dataset_sources == (source.resolve(),)
         assert task._data_partition == schedule.reference
+        assert task.data_split_config is schedule.configuration
         assert task.state is ConsolidationState.CONSOLIDATED
     else:
         task.remove_dataset()
@@ -1247,6 +1265,8 @@ def test_remove_dataset_clears_files_or_restores_split_on_failure(tmp_path: Path
         assert task.list_split() is None
         assert task._dataset_sources == ()
         assert task._data_partition is None
+        assert task.data_split_config is None
+        assert task.validation_method is None
         assert task.state is ConsolidationState.UNCONSOLIDATED
 
         task._consolidation_state = ConsolidationState.CONSOLIDATED

@@ -128,7 +128,7 @@ Source adapters standardize supported tables one source at a time and preserve e
 | Partition preparation | `EvaluationTask.split_data`, `EvaluationTask.load_split`, `realize_partition_schedule`, `load_partition_schedule`, `persist_partition_schedule` | Realize or load one authoritative ordered schedule for the active dataset. | Root and worker dataset references and the shared partition schedule use Parquet. If the active schedule already exists, `replace=False` raises an error and preserves it, while `replace=True` atomically replaces it. |
 | Transfer preparation | `prepare_tabular_transfer`, `load_transfer_preparation_state`, `persist_transfer_preparation_state` | Prepare reusable source-wise representations without changing original data. | Per-source sizing and dataset-wide shard naming address different scopes. |
 | Dataset loading | `EvaluationTask.load_dataset` | Validate and register the active dataset. | Use the existing scientific-configuration edit lifecycle. |
-| Dataset and split management | `EvaluationTask.list_dataset`, `EvaluationTask.remove_dataset`, `EvaluationTask.list_split`, `EvaluationTask.remove_split` | Inspect or clear the active dataset and split. | Removing the dataset also removes its dependent split. |
+| Dataset and split management | `EvaluationTask.list_dataset`, `EvaluationTask.remove_dataset`, `EvaluationTask.list_split`, `EvaluationTask.remove_split`, `EvaluationTask.validation_method`, `EvaluationTask.data_split_config` | Inspect or clear the active dataset and split. | Split properties read the active in-memory configuration. `list_split` validates the persisted schedule. Removing the dataset also removes its dependent split. |
 
 ## 5. Technically enforced model execution boundary
 

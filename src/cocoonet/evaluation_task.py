@@ -556,6 +556,7 @@ class EvaluationTask:
     _parent_id: ParentId | None
     _execution_status: ExecutionStatus
     _data_partition: PartitionReference | None
+    _data_split_configuration: PartitionConfiguration | None
     _evaluation_config: EvaluationReference | None
     _dataset_configuration: DatasetConfiguration | None
     _dataset_sources: tuple[Path, ...]
@@ -590,6 +591,7 @@ class EvaluationTask:
         self._parent_id = None
         self._execution_status = ExecutionStatus.NOT_STARTED
         self._data_partition = None
+        self._data_split_configuration = None
         self._evaluation_config = None
         self._dataset_configuration = None
         self._dataset_sources = ()
@@ -683,25 +685,18 @@ class EvaluationTask:
 
     @property
     def validation_method(self) -> ValidationMethod | None:
-        """Return the validation method of the active saved partition.
+        """Return the active split's validation method from memory.
 
         Returns
         -------
         ValidationMethod or None
-            The saved validation method, or ``None`` when no split is active.
-
-        Raises
-        ------
-        ValueError
-            If the managed schedule is invalid or differs from the active
-            partition reference.
-        OSError
-            If the managed schedule cannot be opened.
-        StorageError
-            If the managed storage path cannot be resolved.
+            The configured validation method, or ``None`` when no split is active.
 
         Notes
         -----
+        This property reads the active in-memory partition configuration.
+        Use ``list_split()`` to read and validate the persisted schedule.
+
         Node usage scope: Root - Exposes the prospective partition's validation method.
         """
         configuration = self.data_split_config
@@ -709,29 +704,22 @@ class EvaluationTask:
 
     @property
     def data_split_config(self) -> PartitionConfiguration | None:
-        """Return the configuration of the active saved partition.
+        """Return the active split configuration from memory.
 
         Returns
         -------
         PartitionConfiguration or None
-            The saved configuration, or ``None`` when no split is active.
-
-        Raises
-        ------
-        ValueError
-            If the managed schedule is invalid or differs from the active
-            partition reference.
-        OSError
-            If the managed schedule cannot be opened.
-        StorageError
-            If the managed storage path cannot be resolved.
+            The immutable configuration recorded when the split was last
+            registered, or ``None`` when no split is active.
 
         Notes
         -----
+        This property performs no file I/O. Use ``list_split()`` to read and
+        validate the persisted schedule.
+
         Node usage scope: Root - Exposes the prospective partition configuration.
         """
-        schedule = self.list_split()
-        return None if schedule is None else schedule.configuration
+        return self._data_split_configuration
 
     def snapshot(self) -> ModelingSnapshot:
         """Return a validated immutable view of current configuration.
@@ -840,6 +828,7 @@ class EvaluationTask:
         cloned._parent_id = None
         cloned._execution_status = ExecutionStatus.NOT_STARTED
         cloned._data_partition = self._data_partition
+        cloned._data_split_configuration = self._data_split_configuration
         cloned._evaluation_config = self._evaluation_config
         cloned._dataset_configuration = self._dataset_configuration
         cloned._dataset_sources = self._dataset_sources
@@ -924,6 +913,7 @@ class EvaluationTask:
         cloned._parent_id = self._parent_id
         cloned._execution_status = self._execution_status
         cloned._data_partition = self._data_partition
+        cloned._data_split_configuration = self._data_split_configuration
         cloned._evaluation_config = self._evaluation_config
         cloned._dataset_configuration = self._dataset_configuration
         cloned._dataset_sources = self._dataset_sources
@@ -1076,6 +1066,7 @@ class EvaluationTask:
         self._dataset_configuration = configuration
         self._dataset_sources = tuple(metadata)
         self._data_partition = None
+        self._data_split_configuration = None
         self._consolidation_state = _consolidation_after_evaluation_edit(self._consolidation_state)
         return None if suppress_return else configuration
 
@@ -1217,6 +1208,7 @@ class EvaluationTask:
         self._dataset_configuration = None
         self._dataset_sources = ()
         self._data_partition = None
+        self._data_split_configuration = None
         self._consolidation_state = _consolidation_after_evaluation_edit(self._consolidation_state)
 
     @validate_args
@@ -1320,6 +1312,7 @@ class EvaluationTask:
 
         persist_partition_schedule(managed, schedule, samples=dataset.records, replace=replace)
         self._data_partition = schedule.reference
+        self._data_split_configuration = schedule.configuration
         self._consolidation_state = _consolidation_after_evaluation_edit(self._consolidation_state)
         return None if suppress_return else schedule
 
@@ -1392,6 +1385,7 @@ class EvaluationTask:
         persist_partition_schedule(managed, schedule, samples=dataset.records, replace=replace)
 
         self._data_partition = schedule.reference
+        self._data_split_configuration = schedule.configuration
         self._consolidation_state = _consolidation_after_evaluation_edit(self._consolidation_state)
         return None if suppress_return else schedule
 
@@ -1466,6 +1460,7 @@ class EvaluationTask:
 
         managed.unlink(missing_ok=True)
         self._data_partition = None
+        self._data_split_configuration = None
         self._consolidation_state = _consolidation_after_evaluation_edit(self._consolidation_state)
 
     def add_model(
