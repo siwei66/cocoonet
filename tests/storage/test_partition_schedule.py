@@ -58,6 +58,8 @@ def test_decode_partition_metadata_preserves_reference_and_blank_params(
         ("cocoonet_version", "0.3.1", "cocoonet_version"),
         ("dataset_id", "ffffffffffff", "dataset_id"),
         ("partition_id", "03", "partition_id"),
+        ("partition_id", "Ab12cd34", "partition_id"),
+        ("partition_id", "ab12cd345", "partition_id"),
         ("last_modified_datetime", "2026-12-05T00:00:00", "must include a timezone"),
         ("validation_method", None, "unique known text field and value"),
     ],
@@ -131,7 +133,7 @@ def test_encode_partition_metadata_round_trips_supported_settings(
 ) -> None:
     """Write reader-compatible metadata with UTC modification time."""
     dataset_id = DatasetId("0123456789ab")
-    reference = PartitionReference(partition_id=PartitionId("3"), dataset_id=dataset_id)
+    reference = PartitionReference(partition_id=PartitionId("ab12cd34"), dataset_id=dataset_id)
     modified_at = datetime(2026, 12, 5, 8, tzinfo=timezone(timedelta(hours=8)))
 
     header, *rows = _encode_partition_metadata(reference, configuration, version="0.3.0", modified_at=modified_at)

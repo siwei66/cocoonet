@@ -583,7 +583,7 @@ Worker default location: `<worker_service_console_work_dir>/cocoonet/`.
 | --- | --- | --- |
 | `DatasetId` | Root assigns it when accepting a dataset configuration. | The first 12 lowercase hexadecimal characters of the SHA-256 of the original file count, sizes, and modification timestamps for file-based configuration tables, or of `original_dataset_sha256` for Python-table inputs. The assigned value is preserved on clone and reload. |
 | `SampleId` | Root assigns it according to normalized configuration-table row order. | One-based decimal text without leading zeros, unique within and preserved for its `DatasetId`. |
-| `PartitionId` | Root assigns it when realizing a new partition. | One-based decimal text without leading zeros, unique within its `DatasetId` and preserved when loaded or cloned. |
+| `PartitionId` | Root assigns it when realizing a new partition. | Eight random lowercase ASCII letters or digits. Collisions within a `DatasetId` are possible. IDs are preserved when loaded or cloned. Existing schedules with one-based decimal IDs without leading zeros remain supported. |
 | `FoldId` | Root assigns it according to realized fold order. | One-based decimal text without leading zeros, unique within and preserved for its `PartitionId`. |
 | `ModelId` | Root assigns it when registering a model. | One-based decimal text without leading zeros, unique within the task model registry. |
 | `ParentId` | Root creates it when fixing an execution configuration. | 16 random lowercase hexadecimal characters preserved throughout the parent lifecycle. |

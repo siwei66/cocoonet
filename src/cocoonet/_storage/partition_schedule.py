@@ -24,6 +24,8 @@ from cocoonet._storage.metadata import current_compatibility_metadata
 from cocoonet._storage.publication import discard_staged_file, publish_staged_file, staged_file_path
 from cocoonet._type_validation import validate_declared_types
 
+_PARTITION_ID_PATTERN = r"[a-z0-9]{8}|[1-9][0-9]*"
+
 
 def _decode_partition_metadata(
     header: tuple[object, ...],
@@ -67,8 +69,10 @@ def _decode_partition_metadata(
         raise ValueError("Partition metadata dataset_id does not match the active dataset.")
 
     partition_id = values["partition_id"]
-    if fullmatch(r"[1-9][0-9]*", partition_id) is None:
-        raise ValueError("Partition metadata partition_id must be one-based decimal text.")
+    if fullmatch(_PARTITION_ID_PATTERN, partition_id) is None:
+        raise ValueError(
+            "Partition metadata partition_id must be eight lowercase ASCII letters or digits, or legacy decimal text."
+        )
 
     modified = datetime.fromisoformat(values["last_modified_datetime"])
     if modified.utcoffset() is None:
@@ -182,8 +186,10 @@ def _encode_partition_metadata(
     modified_at: datetime,
 ) -> tuple[tuple[str, str], ...]:
     """Encode partition provenance, split parameters, and worker shuffle settings."""
-    if fullmatch(r"[1-9][0-9]*", reference.partition_id) is None:
-        raise ValueError("Partition metadata partition_id must be one-based decimal text.")
+    if fullmatch(_PARTITION_ID_PATTERN, reference.partition_id) is None:
+        raise ValueError(
+            "Partition metadata partition_id must be eight lowercase ASCII letters or digits, or legacy decimal text."
+        )
     if modified_at.utcoffset() is None:
         raise ValueError("Partition metadata last_modified_datetime must include a timezone.")
 

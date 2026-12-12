@@ -5,6 +5,8 @@ import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from secrets import choice
+from string import ascii_lowercase, digits
 from tempfile import TemporaryDirectory
 from types import MappingProxyType
 from typing import Literal
@@ -1272,6 +1274,8 @@ class EvaluationTask:
 
         Notes
         -----
+        Each newly realized partition receives an ID of eight random lowercase
+        ASCII letters or digits. IDs can collide within a dataset.
         The backup destination is checked before fold realization. A requested
         backup is written before managed publication. If managed publication
         fails, the completed external backup remains available.
@@ -1301,8 +1305,8 @@ class EvaluationTask:
             case _:
                 configuration = PartitionConfiguration(method=validation_method)
 
-        number = 1 if active is None else int(active.partition_id) + 1
-        reference = PartitionReference(partition_id=PartitionId(str(number)), dataset_id=dataset.dataset_id)
+        partition_id = PartitionId("".join(choice(ascii_lowercase + digits) for _ in range(8)))
+        reference = PartitionReference(partition_id=partition_id, dataset_id=dataset.dataset_id)
         schedule = realize_partition_schedule(
             reference, configuration, samples=dataset.records, search_limit=search_limit
         )

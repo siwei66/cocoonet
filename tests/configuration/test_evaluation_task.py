@@ -2,6 +2,7 @@
 
 import copy
 import os
+import re
 from dataclasses import is_dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -773,7 +774,8 @@ def test_split_data_persists_schedule_and_replaces_active_partition(tmp_path: Pa
     first = task.split_data("k-fold", 2, save_as=backup)
 
     assert first is not None
-    assert first.reference == PartitionReference(partition_id=PartitionId("1"), dataset_id=dataset.dataset_id)
+    assert first.reference.dataset_id == dataset.dataset_id
+    assert re.fullmatch(r"[a-z0-9]{8}", first.reference.partition_id) is not None
     assert task._data_partition == first.reference
     assert load_partition_schedule(managed, dataset_id=dataset.dataset_id, samples=dataset.records) == first
     assert load_partition_schedule(backup, dataset_id=dataset.dataset_id, samples=dataset.records) == first
@@ -785,7 +787,9 @@ def test_split_data_persists_schedule_and_replaces_active_partition(tmp_path: Pa
     assert task.split_data("train-test-split", (3, 1), replace=True, suppress_return=True) is None
 
     second = load_partition_schedule(managed, dataset_id=dataset.dataset_id, samples=dataset.records)
-    assert second.reference.partition_id == PartitionId("2")
+    assert second.reference.dataset_id == dataset.dataset_id
+    assert re.fullmatch(r"[a-z0-9]{8}", second.reference.partition_id) is not None
+    assert second.reference.partition_id != first.reference.partition_id
     assert task._data_partition == second.reference
     assert second.training_sample_mask[:, 0].sum() == 3
     assert second.testing_sample_mask[:, 0].sum() == 1
@@ -1024,7 +1028,8 @@ def test_remove_split_preserves_dataset_and_external_backup(tmp_path: Path) -> N
     dataset_reference = task.work_dir / "root_data_reference.parquet"
     original_dataset = dataset_reference.read_bytes()
     backup = tmp_path / "backup.parquet"
-    task.split_data("train-test-split", (2, 1), save_as=backup)
+    first = task.split_data("train-test-split", (2, 1), save_as=backup)
+    assert first is not None
     original_backup = backup.read_bytes()
     task._consolidation_state = ConsolidationState.CONSOLIDATED
 
@@ -1041,6 +1046,12 @@ def test_remove_split_preserves_dataset_and_external_backup(tmp_path: Path) -> N
     task._consolidation_state = ConsolidationState.CONSOLIDATED
     task.remove_split()
     assert task.state is ConsolidationState.CONSOLIDATED
+
+    second = task.split_data("train-test-split", (1, 2))
+    assert second is not None
+    assert second.reference.dataset_id == first.reference.dataset_id == dataset.dataset_id
+    assert re.fullmatch(r"[a-z0-9]{8}", second.reference.partition_id) is not None
+    assert second.reference.partition_id != first.reference.partition_id
 
 
 def test_remove_split_rejects_running_execution(tmp_path: Path) -> None:
