@@ -321,6 +321,36 @@ def partition_schedule_for_publication(
     )
 
 
+@pytest.mark.parametrize(
+    ("configuration", "expected_sizes"),
+    [
+        (PartitionConfiguration(method="train-test-split", test_size=0.25), (3, 0.25)),
+        (PartitionConfiguration(method="train-test-split", train_size=2), (2, 2)),
+    ],
+)
+def test_persist_partition_schedule_fills_omitted_holdout_size(
+    tmp_path: Path,
+    partition_samples: tuple[SampleRecord, ...],
+    configuration: PartitionConfiguration,
+    expected_sizes: tuple[int | float, int | float],
+) -> None:
+    """Save both holdout sizes while preserving the original schedule and its masks."""
+    reference = PartitionReference(partition_id=PartitionId("1"), dataset_id=DatasetId("0123456789ab"))
+    schedule = realize_partition_schedule(reference, configuration, samples=partition_samples)
+    path = tmp_path / "partition_schedules.parquet"
+
+    persist_partition_schedule(path, schedule, samples=partition_samples)
+    loaded = load_partition_schedule(path, dataset_id=reference.dataset_id, samples=partition_samples)
+
+    assert schedule.configuration == configuration
+    assert (loaded.configuration.train_size, loaded.configuration.test_size) == expected_sizes
+    assert loaded.reference == schedule.reference
+    assert loaded.sample_id_map == schedule.sample_id_map
+    assert loaded.fold_id_map == schedule.fold_id_map
+    np.testing.assert_array_equal(loaded.training_sample_mask, schedule.training_sample_mask)
+    np.testing.assert_array_equal(loaded.testing_sample_mask, schedule.testing_sample_mask)
+
+
 def test_persist_partition_schedule_round_trips_parquet(
     tmp_path: Path,
     partition_samples: tuple[SampleRecord, ...],

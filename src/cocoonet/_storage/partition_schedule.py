@@ -1,5 +1,6 @@
 """Decode persisted partition schedule data."""
 
+from dataclasses import replace
 from datetime import UTC, datetime
 from json import dumps
 from pathlib import Path
@@ -232,15 +233,28 @@ def _write_partition_schedule_parquet(
     version: str,
     modified_at: datetime,
 ) -> None:
-    """Write validated partition masks and metadata to a caller-owned Parquet stream."""
+    """Write validated masks and metadata, filling an omitted holdout size from its realized mask."""
     validate_realized_partition_schedule(schedule, samples=samples)
     fold_ids = tuple(str(fold_id) for fold_id in schedule.fold_id_map)
     if fold_ids != tuple(str(number) for number in range(1, len(fold_ids) + 1)):
         raise ValueError("Partition membership columns require consecutive fold IDs starting at 1.")
 
+    configuration = schedule.configuration
+    train_size, test_size = configuration.train_size, configuration.test_size
+    if configuration.method == "train-test-split" and (train_size is None) != (test_size is None):
+        if len(fold_ids) != 1:
+            raise ValueError("A one-sided train-test split must contain exactly one fold.")
+
+        # Save the selected count only for the side inferred during realization.
+        configuration = replace(
+            configuration,
+            train_size=int(schedule.training_sample_mask[:, 0].sum()) if train_size is None else train_size,
+            test_size=int(schedule.testing_sample_mask[:, 0].sum()) if test_size is None else test_size,
+        )
+
     metadata_rows = _encode_partition_metadata(
         schedule.reference,
-        schedule.configuration,
+        configuration,
         version=version,
         modified_at=modified_at,
     )
