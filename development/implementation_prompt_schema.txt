@@ -212,7 +212,7 @@ The proposal requirements are:
 ## Large-scale refactoring prompt schema 2
 
 ```
-Approved. Implement the revision for the unit exactly as you proposed. Do not introduce any change beyond the proposal.
+Approved. Implement the revision exactly as you proposed. Do not introduce any change beyond the proposal.
 
 ---
 
@@ -233,8 +233,11 @@ After finishing:
 
 Then, if there is no violation or major over-engineering risk or risk of unnecessary required functionalities, proceed with the next revision unit, the general revision proposal is in the attached file `phase-4-proposed-implementation-revisions.txt`.
 
-Propose only. The proposal requirements are:
+---
 
+Propose only.
+
+The proposal requirements are:
 - Prepare only the next planned change unit.
 - Show me the exact proposed implementation and corresponding tests, with a concise explanation of the change and any relevant implementation decision.
 - Deliver the proposal in python code block with filename and the number of the line in the file to add the block.
@@ -242,6 +245,6 @@ Propose only. The proposal requirements are:
 - Do not perform a broad repository audit unless required by a detected dependency.
 - Do not propose any ignorance of mypy, black or ruff error.
 - Propose the exact change only.
+- Do not modify any file for next unit.
 - Show me the progress of the proposed units in the current phase, and list the implemented units in the current phase in one table and list the units to be implemented in the current phase in another table.
-- Do not modify files for next unit.
 ```

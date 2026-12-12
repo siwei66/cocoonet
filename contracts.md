@@ -281,12 +281,15 @@ class EvaluationTask:
         validation_method: ValidationMethod,
         validation_method_params: tuple[float | int, float | int] | int | None = None,
         *,
-        random_state: int | None = None,  # None means choose one random state randomly on the root node, and use that state to keep sample order deterministic and identical on workers, instead of passing None to workers and splitting data with random different order on workers.
+        random_state_split: int | None = None,  # random state for data splitting
+        random_state_order: int | None = None,  # random state for sample order of the folds
         search_limit: int = 10000,
         save_as: Path | str | None = None,  # Optional external backup destination.
         suppress_return: bool = False,
         replace: bool = False,  # if True, replace existing set partition, if False, raise error loudly when partition is already set
     ) -> PartitionSchedule | None: ...
+
+    # `random_state=None` of `split_data` means choose one random state randomly on the root node, and use that state to keep sample order deterministic and identical on workers, instead of passing None to workers and splitting data with random different order on workers.
 
     def load_split(  # Load from a saved partition schedule table with metadata validated
         self,
@@ -300,7 +303,8 @@ class EvaluationTask:
         self,
     ) -> PartitionSchedule | None: ...
 
-    def get_sample_order(  # Retrieve the training sample order in sample ID for a fold using random_state
+    # Retrieve the training sample order in sample ID for a fold fixed by random_state_order
+    def get_sample_order(
         self,
         fold_id,
     ) -> tuple[SampleId, ...]: ...

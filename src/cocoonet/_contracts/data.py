@@ -242,7 +242,7 @@ class PartitionConfiguration:
     shuffle : bool, default=False
         Whether shuffling was requested.
     random_state : int or None, default=None
-        Seed associated with the split configuration.
+        Seed for ordering the selected samples when consuming a fold.
 
     Notes
     -----

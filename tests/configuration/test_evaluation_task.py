@@ -22,9 +22,11 @@ from cocoonet._contracts.execution import (
 from cocoonet._contracts.identity import (
     DatasetId,
     EvaluationConfigId,
+    FoldId,
     ModelId,
     ParentId,
     PartitionId,
+    SampleId,
     WorkerId,
 )
 from cocoonet._contracts.state import ExecutionStatus
@@ -771,9 +773,17 @@ def test_split_data_persists_schedule_and_replaces_active_partition(tmp_path: Pa
     managed = task.work_dir / "partition_schedules.parquet"
     backup = tmp_path / "backup.parquet"
 
-    first = task.split_data("k-fold", 2, save_as=backup)
+    with pytest.raises(ValueError, match="random_state must be nonnegative"):
+        task.split_data("k-fold", 2, random_state_order=-1, save_as=backup)
+    assert not managed.exists()
+    assert not backup.exists()
+
+    first = task.split_data("k-fold", 2, random_state_order=0, save_as=backup)
 
     assert first is not None
+    assert first.configuration.shuffle is True
+    assert first.configuration.random_state == 0
+    assert first.sample_id_map == tuple(record.sample_id for record in dataset.records)
     assert first.reference.dataset_id == dataset.dataset_id
     assert re.fullmatch(r"[a-z0-9]{8}", first.reference.partition_id) is not None
     assert task._data_partition == first.reference
@@ -787,6 +797,10 @@ def test_split_data_persists_schedule_and_replaces_active_partition(tmp_path: Pa
     assert task.split_data("train-test-split", (3, 1), replace=True, suppress_return=True) is None
 
     second = load_partition_schedule(managed, dataset_id=dataset.dataset_id, samples=dataset.records)
+    assert second.configuration.shuffle is True
+    seed = second.configuration.random_state
+    assert seed is not None
+    assert 0 <= seed < 2**32
     assert second.reference.dataset_id == dataset.dataset_id
     assert re.fullmatch(r"[a-z0-9]{8}", second.reference.partition_id) is not None
     assert second.reference.partition_id != first.reference.partition_id
@@ -794,6 +808,67 @@ def test_split_data_persists_schedule_and_replaces_active_partition(tmp_path: Pa
     assert second.training_sample_mask[:, 0].sum() == 3
     assert second.testing_sample_mask[:, 0].sum() == 1
     assert load_partition_schedule(backup, dataset_id=dataset.dataset_id, samples=dataset.records) == first
+
+
+def test_split_data_reconstructs_seeded_fold_memberships(tmp_path: Path) -> None:
+    """Recreate fold memberships with a split seed and recover them from Parquet."""
+    task = EvaluationTask(tmp_path / "managed")
+    table = pd.DataFrame(
+        {
+            "sample_label": [str(number) for number in range(1, 9)],
+            "target_value": range(1, 9),
+            "x1": range(1, 9),
+        }
+    )
+    task.load_dataset(table, "inline", "regression")
+    backup = tmp_path / "split.parquet"
+
+    with pytest.raises(ValueError, match="random_state_split must be nonnegative"):
+        task.split_data("train-test-split", (6, 2), random_state_split=-1)
+
+    first = task.split_data("train-test-split", (6, 2), random_state_split=7, random_state_order=0, save_as=backup)
+    repeated = task.split_data("train-test-split", (6, 2), random_state_split=7, random_state_order=11, replace=True)
+    changed = task.split_data("train-test-split", (6, 2), random_state_split=19, random_state_order=11, replace=True)
+
+    assert first is not None
+    assert repeated is not None
+    assert changed is not None
+    assert first.sample_id_map == repeated.sample_id_map == changed.sample_id_map
+    assert (first.training_sample_mask == repeated.training_sample_mask).all()
+    assert (first.testing_sample_mask == repeated.testing_sample_mask).all()
+    assert not (first.testing_sample_mask == changed.testing_sample_mask).all()
+
+    reconstructed = task.load_split(backup, replace=True, suppress_return=False)
+    assert reconstructed == first
+
+
+def test_split_data_reconstructs_seeded_training_sample_order(tmp_path: Path) -> None:
+    """Recover the same training order from a saved seed and unchanged memberships."""
+    task = EvaluationTask(tmp_path / "managed")
+    table = pd.DataFrame(
+        {
+            "sample_label": [str(number) for number in range(1, 9)],
+            "target_value": range(1, 9),
+            "x1": range(1, 9),
+        }
+    )
+    task.load_dataset(table, "inline", "regression")
+    backup = tmp_path / "split.parquet"
+    fold_id = FoldId("1")
+
+    first = task.split_data("train-test-split", (6, 2), random_state_split=7, random_state_order=7, save_as=backup)
+    assert first is not None
+    order = task.get_sample_order(fold_id)
+    assert order == tuple(map(SampleId, ("7", "1", "8", "5", "3", "4")))
+
+    changed = task.split_data("train-test-split", (6, 2), random_state_split=7, random_state_order=11, replace=True)
+    assert changed is not None
+    assert (first.training_sample_mask == changed.training_sample_mask).all()
+    assert task.get_sample_order(fold_id) == tuple(map(SampleId, ("4", "1", "3", "8", "7", "5")))
+
+    task.remove_split()
+    task.load_split(backup)
+    assert task.get_sample_order(fold_id) == order
 
 
 def test_split_data_preserves_active_partition_if_backup_is_occupied(tmp_path: Path) -> None:
@@ -906,8 +981,10 @@ def test_load_split_preserves_saved_schedule_and_requires_explicit_replacement(t
     source_task = EvaluationTask(tmp_path / "source")
     source_task.load_dataset(table, "inline", "regression")
     backup = tmp_path / "backup.parquet"
-    saved = source_task.split_data("k-fold", 2, save_as=backup)
+    saved = source_task.split_data("leave-one-out", random_state_order=None, save_as=backup)
     assert saved is not None
+    assert saved.configuration.shuffle is True
+    assert saved.configuration.random_state is not None
     original_backup = backup.read_bytes()
 
     task = EvaluationTask(tmp_path / "target")

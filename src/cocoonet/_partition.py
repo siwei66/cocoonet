@@ -6,6 +6,7 @@ from fractions import Fraction
 from itertools import product
 from json import loads
 from math import ceil, floor, fsum
+from random import Random
 from typing import get_args
 
 import numpy as np
@@ -449,6 +450,7 @@ def realize_partition_schedule(
     /,
     *,
     samples: tuple[SampleRecord, ...],
+    random_state_split: int | None = None,
     search_limit: int = 10000,
 ) -> PartitionSchedule:
     """Realize training and testing membership masks for a root dataset.
@@ -461,6 +463,10 @@ def realize_partition_schedule(
         Split method, optional sizes or fold count, and worker shuffle settings.
     samples : tuple[SampleRecord, ...]
         Standardized samples in dataset row order.
+    random_state_split : int or None, default=None
+        Nonnegative seed for shuffling allocation units before assigning
+        fold memberships. ``None`` uses their first appearance in the
+        dataset. For grouped methods, each unit is a whole group.
     search_limit : int, default=10000
         Maximum assignment count for exact stratified grouped reassignment
         after greedy allocation fails. Zero disables reassignment. The
@@ -489,6 +495,9 @@ def realize_partition_schedule(
     configured shuffling when consuming the selected populations.
     Node usage scope: Root - Realizes authoritative fold memberships before persistence.
     """
+    validate_declared_types(random_state_split, expected_type=int | None, field="random_state_split")
+    if random_state_split is not None and random_state_split < 0:
+        raise ValueError("random_state_split must be nonnegative.")
     validate_declared_types(search_limit, expected_type=int, field="search_limit")
     if search_limit < 0:
         raise ValueError("search_limit must be nonnegative.")
@@ -503,10 +512,14 @@ def realize_partition_schedule(
         validate_sample_record(sample)
         units.setdefault(sample.group if grouped else index, []).append(sample)
 
-    # Keep unit identities shared across the two eligible pools.
+    # Shuffle whole units before sharing their identities across the two eligible pools.
+    ordered_units = list(units.values())
+    if random_state_split is not None:
+        Random(random_state_split).shuffle(ordered_units)
+
     training: _EligibleUnits = {}
     testing: _EligibleUnits = {}
-    for index, unit in enumerate(units.values()):
+    for index, unit in enumerate(ordered_units):
         train_samples = tuple(sample for sample in unit if sample.train_mask == 1)
         test_samples = tuple(sample for sample in unit if sample.test_mask == 1)
         if train_samples:

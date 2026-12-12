@@ -5,7 +5,8 @@ import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from secrets import choice
+from random import Random
+from secrets import choice, randbits
 from string import ascii_lowercase, digits
 from tempfile import TemporaryDirectory
 from types import MappingProxyType
@@ -32,7 +33,7 @@ from cocoonet._contracts.execution import (
     validate_modeling_snapshot,
     validate_parent_evaluation,
 )
-from cocoonet._contracts.identity import DatasetId, ModelId, ParentId, PartitionId, ScalarLabel
+from cocoonet._contracts.identity import DatasetId, FoldId, ModelId, ParentId, PartitionId, SampleId, ScalarLabel
 from cocoonet._contracts.state import ExecutionStatus
 from cocoonet._dataset import DatasetConfiguration, FloatingPrecision
 from cocoonet._partition import realize_partition_schedule
@@ -1220,6 +1221,8 @@ class EvaluationTask:
         validation_method: ValidationMethod,
         validation_method_params: tuple[float | int, float | int] | int | None = None,
         *,
+        random_state_split: int | None = None,
+        random_state_order: int | None = None,
         search_limit: int = 10000,
         save_as: Path | str | None = None,
         suppress_return: bool = False,
@@ -1234,6 +1237,14 @@ class EvaluationTask:
         validation_method_params : tuple of int or float, int, or None, default=None
             A ``(train_size, test_size)`` pair for holdout, an integer fold
             count for k-fold methods, or ``None`` for method defaults.
+        random_state_split : int or None, default=None
+            Nonnegative seed for assigning samples or groups to folds.
+            ``None`` uses dataset order for allocation.
+        random_state_order : int or None, default=None
+            Nonnegative seed for ordering samples within each selected
+            population. If ``None``, the root draws one seed for the new
+            schedule. The order seed is saved with the schedule. Fold
+            memberships and mask row order are independent of this seed.
         search_limit : int, default=10000
             Maximum number of assignments allowed for exact recovery when
             greedy stratified group k-fold allocation fails. Zero disables
@@ -1269,9 +1280,9 @@ class EvaluationTask:
 
         Examples
         --------
-        Create a holdout with three training samples and one testing sample.
+        Create a holdout with fixed seeds for membership and sample order.
 
-        >>> schedule = task.split_data("train-test-split", (3, 1))
+        >>> schedule = task.split_data("train-test-split", (3, 1), random_state_split=7, random_state_order=42)
 
         Notes
         -----
@@ -1296,20 +1307,31 @@ class EvaluationTask:
             raise ValueError("An active partition already exists.")
 
         backup = None if save_as is None else _validate_partition_backup_path(layout.work_dir, save_as)
-        match validation_method_params:
-            case (train_size, test_size):
-                configuration = PartitionConfiguration(
-                    method=validation_method, train_size=train_size, test_size=test_size
-                )
-            case int() as n_splits:
-                configuration = PartitionConfiguration(method=validation_method, n_splits=n_splits)
-            case _:
-                configuration = PartitionConfiguration(method=validation_method)
+        train_size: int | float | None = None
+        test_size: int | float | None = None
+        n_splits: int | None = None
+        if isinstance(validation_method_params, tuple):
+            train_size, test_size = validation_method_params
+        elif isinstance(validation_method_params, int):
+            n_splits = validation_method_params
+
+        configuration = PartitionConfiguration(
+            method=validation_method,
+            n_splits=n_splits,
+            train_size=train_size,
+            test_size=test_size,
+            shuffle=True,
+            random_state=randbits(32) if random_state_order is None else random_state_order,
+        )
 
         partition_id = PartitionId("".join(choice(ascii_lowercase + digits) for _ in range(8)))
         reference = PartitionReference(partition_id=partition_id, dataset_id=dataset.dataset_id)
         schedule = realize_partition_schedule(
-            reference, configuration, samples=dataset.records, search_limit=search_limit
+            reference,
+            configuration,
+            samples=dataset.records,
+            random_state_split=random_state_split,
+            search_limit=search_limit,
         )
 
         if backup is not None:
@@ -1433,6 +1455,59 @@ class EvaluationTask:
         if schedule.reference != reference:
             raise ValueError("The managed partition schedule does not match the active partition reference.")
         return schedule
+
+    @validate_args
+    def get_sample_order(self, fold_id: FoldId) -> tuple[SampleId, ...]:
+        """Reconstruct the training sample order for one saved fold.
+
+        Parameters
+        ----------
+        fold_id : FoldId
+            Identity of the fold in the active partition.
+
+        Returns
+        -------
+        tuple[SampleId, ...]
+            Training sample IDs in the order determined by the saved
+            shuffle settings.
+
+        Raises
+        ------
+        TypeError
+            If the fold ID has an incorrect runtime type.
+        ValueError
+            If no split is active, the fold is unknown, the schedule is
+            invalid, or the schedule requests shuffling without a saved seed.
+        OSError
+            If the active partition schedule cannot be opened.
+        StorageError
+            If the managed storage path cannot be resolved.
+
+        Notes
+        -----
+        Each call starts from the saved training mask and dataset order.
+        Node usage scope: Root - Reconstructs training order from the active schedule.
+        """
+        schedule = self.list_split()
+        if schedule is None:
+            raise ValueError("An active partition is required to retrieve sample order.")
+        if fold_id not in schedule.fold_id_map:
+            raise ValueError(f"Unknown fold ID {fold_id!r} in the active partition.")
+
+        column = schedule.fold_id_map.index(fold_id)
+        sample_ids = [
+            sample_id
+            for sample_id, selected in zip(
+                schedule.sample_id_map, schedule.training_sample_mask[:, column], strict=True
+            )
+            if selected
+        ]
+        if schedule.configuration.shuffle:
+            seed = schedule.configuration.random_state
+            if seed is None:
+                raise ValueError("The active partition requests shuffling without a saved random state.")
+            Random(seed).shuffle(sample_ids)
+        return tuple(sample_ids)
 
     def remove_split(self) -> None:
         """Clear the active partition and remove its managed schedule.
