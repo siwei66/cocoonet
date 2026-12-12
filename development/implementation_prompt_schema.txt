@@ -182,3 +182,66 @@ Verification task requirements:
 8. Report any blocking ambiguities or inconsistencies if you found in analysis.
 9. Do not modify any file.
 ````
+
+====================================================================
+
+
+
+## Large-scale refactoring prompt schema 1
+
+```
+Then propose the exact revision unit by unit according to this proposal. I also attach it, see the attachment.
+
+The proposal requirements are:
+
+- Prepare only the next planned change unit.
+- Show me the exact proposed implementation and corresponding tests, with a concise explanation of the change and any relevant implementation decision.
+- Deliver the proposal in python code block with filename and the number of the line in the file to add the block.
+- Read only the relevant `AGENTS.md` rules, the relevant `contracts.md` design, and the applicable section of `roadmap.md`, and the directly affected code/tests.
+- Do not perform a broad repository audit unless required by a detected dependency.
+- Do not propose any ignorance of mypy, black or ruff error.
+- Propose the exact change only.
+- Show me the progress of the proposed units in the current phase, and list the implemented units in the current phase in one table and list the units to be implemented in the current phase in another table.
+- Do not modify files for next unit.
+```
+
+====================================================================
+
+
+
+## Large-scale refactoring prompt schema 2
+
+```
+Approved. Implement the revision for the unit exactly as you proposed. Do not introduce any change beyond the proposal.
+
+---
+
+Pass the dedicated pytest of the revised unit only. And pass black and ruff.
+- Use venv `cocoonet` for all tests.
+- Do not try to solve the pytest error automatically, report the pytest error with analysis and recommendation of solution instead.
+- Use black to solve black error found directly without changing the code or docstring content.
+- Solve only the ruff error `I001` / `E501` / `F401` / `C420` automatically, report other ruff errors with analysis and recommendations of solution.
+
+---
+
+After finishing:
+- Verify the compliance of current implemented unit to the development requirement of `AGENTS.md`, delivery a compliance report.
+- Verify the over-engineering risk specifically i.e. verify the risk of too many layer of nesting, over-complicated logic, over-defensive for a light-weight python module and functional or coding redundancy in the context of `roadmap.md`. Considering whether a demand is really needed in the real implementation of current step and current phase, instead of view all roadmap demands as ground truth to follow. Deliver a over-engineering risk report.
+- Propose a standard one-line git commit message for the changes with the corresponding source file name (without extension) as scope. If the changes have multiple associated source files, propose one git commit message for each associated file with the corresponding scope.
+
+---
+
+Then, if there is no violation or major over-engineering risk or risk of unnecessary required functionalities, proceed with the next revision unit, the general revision proposal is in the attached file `phase-4-proposed-implementation-revisions.txt`.
+
+Propose only. The proposal requirements are:
+
+- Prepare only the next planned change unit.
+- Show me the exact proposed implementation and corresponding tests, with a concise explanation of the change and any relevant implementation decision.
+- Deliver the proposal in python code block with filename and the number of the line in the file to add the block.
+- Read only the relevant `AGENTS.md` rules, the relevant `contracts.md` design, and the applicable section of `roadmap.md`, and the directly affected code/tests.
+- Do not perform a broad repository audit unless required by a detected dependency.
+- Do not propose any ignorance of mypy, black or ruff error.
+- Propose the exact change only.
+- Show me the progress of the proposed units in the current phase, and list the implemented units in the current phase in one table and list the units to be implemented in the current phase in another table.
+- Do not modify files for next unit.
+```

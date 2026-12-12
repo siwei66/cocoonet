@@ -542,15 +542,16 @@ class RootStorageLayout:
 
     Notes
     -----
+    The active dataset reference and partition schedule are Parquet files.
     This record performs no validation or filesystem operations.
 
-    Node usage scope: Root only - Used exclusively by the root node.
+    Node usage scope: Root - Identifies the managed files in the root working directory.
     """
 
     work_dir: Path
     metadata_csv: Path
-    root_data_reference_xlsx: Path
-    partition_schedules_xlsx: Path
+    root_data_reference_parquet: Path
+    partition_schedules_parquet: Path
     execution_configuration_csv: Path
     execution_state_csv: Path
     models_for_transfer: Path
@@ -583,15 +584,16 @@ class WorkerParentStorageLayout:
 
     Notes
     -----
-    This record performs no validation or filesystem operations.
+    The dataset reference and partition schedule are Parquet files. This
+    record performs no validation or filesystem operations.
 
-    Node usage scope: Worker only - Used exclusively by worker nodes.
+    Node usage scope: Worker - Identifies the managed files for one worker parent.
     """
 
     parent_root: Path
     metadata_csv: Path
-    worker_data_reference_xlsx: Path
-    partition_schedules_xlsx: Path
+    worker_data_reference_parquet: Path
+    partition_schedules_parquet: Path
     execution_configuration_csv: Path
     execution_state_csv: Path
     attempt_results: Path
@@ -648,8 +650,8 @@ def build_root_storage_layout(work_dir: PathInput, /) -> RootStorageLayout:
     return RootStorageLayout(
         work_dir=canonical_work_dir,
         metadata_csv=canonical_work_dir / "cocoonet_metadata.csv",
-        root_data_reference_xlsx=(canonical_work_dir / "root_data_reference.xlsx"),
-        partition_schedules_xlsx=(canonical_work_dir / "partition_schedules.xlsx"),
+        root_data_reference_parquet=canonical_work_dir / "root_data_reference.parquet",
+        partition_schedules_parquet=canonical_work_dir / "partition_schedules.parquet",
         execution_configuration_csv=(canonical_work_dir / "execution_configuration.csv"),
         execution_state_csv=canonical_work_dir / "execution_state.csv",
         models_for_transfer=canonical_work_dir / "models_for_transfer",
@@ -751,8 +753,8 @@ def build_worker_parent_storage_layout(
     return WorkerParentStorageLayout(
         parent_root=parent_root,
         metadata_csv=parent_root / "cocoonet_metadata.csv",
-        worker_data_reference_xlsx=(parent_root / "worker_data_reference.xlsx"),
-        partition_schedules_xlsx=(parent_root / "partition_schedules.xlsx"),
+        worker_data_reference_parquet=parent_root / "worker_data_reference.parquet",
+        partition_schedules_parquet=parent_root / "partition_schedules.parquet",
         execution_configuration_csv=(parent_root / "execution_configuration.csv"),
         execution_state_csv=parent_root / "execution_state.csv",
         attempt_results=parent_root / "attempt_results",

@@ -664,20 +664,45 @@ def _validate_attempt_failure_context(
     )
 
 
+def _project_schedule_folds(schedule: PartitionSchedule, /) -> tuple[FoldRecord, ...]:
+    """Project validated mask columns to fold records in dataset sample order."""
+    # The validated maps fix the row order within populations and the order of folds.
+    return tuple(
+        FoldRecord(
+            fold_id=fold_id,
+            training_sample_ids=tuple(
+                sample_id
+                for sample_id, selected in zip(
+                    schedule.sample_id_map, schedule.training_sample_mask[:, column], strict=True
+                )
+                if selected
+            ),
+            testing_sample_ids=tuple(
+                sample_id
+                for sample_id, selected in zip(
+                    schedule.sample_id_map, schedule.testing_sample_mask[:, column], strict=True
+                )
+                if selected
+            ),
+        )
+        for column, fold_id in enumerate(schedule.fold_id_map)
+    )
+
+
 def _validate_attempt_failures[V, P, R, Z, I](
     value: AttemptResult[V, P, R, Z, I],
     *,
     parent: ParentEvaluation,
-    schedule: PartitionSchedule,
+    folds: tuple[FoldRecord, ...],
     samples: tuple[SampleRecord, ...],
     error_context: str,
 ) -> dict[FailureId, FailureRecord]:
-    """Validate all failure records and return their identity lookup."""
+    """Validate failure records against the projected folds and return their identity lookup."""
     # Validate individual records, IDs, origin links, and origin cycles.
     validate_failure_links(value.failures)
 
-    # Reuse schedule lookups across every failure record.
-    folds_by_id = {fold.fold_id: fold for fold in schedule.folds}
+    # Reuse fold and sample lookups across every failure record.
+    folds_by_id = {fold.fold_id: fold for fold in folds}
     schedule_sample_ids = {sample.sample_id for sample in samples}
 
     # Apply the result-envelope context requirements to every failure.
@@ -1042,18 +1067,18 @@ def _validate_attempt_predictions[V, P, R, Z, I](
     value: AttemptResult[V, P, R, Z, I],
     *,
     parent: ParentEvaluation,
-    schedule: PartitionSchedule,
+    folds: tuple[FoldRecord, ...],
     failures_by_id: dict[FailureId, FailureRecord],
     referenced_failure_ids: set[FailureId],
     error_context: str,
 ) -> bool:
-    """Validate prediction type, fold order, values, and failure references."""
+    """Validate prediction batches in projected fold order and resolve failure references."""
     # Require one prediction batch for each authoritative schedule fold.
-    if len(value.predictions) != len(schedule.folds):
+    if len(value.predictions) != len(folds):
         raise ValueError(
             f"{error_context}\n"
             "  field: predictions\n"
-            f"  expected: {len(schedule.folds)} batches in schedule order\n"
+            f"  expected: {len(folds)} batches in schedule order\n"
             f"  got: {len(value.predictions)} batches"
         )
 
@@ -1061,7 +1086,7 @@ def _validate_attempt_predictions[V, P, R, Z, I](
     unavailable = False
 
     # Validate each batch using the parent task kind and matching saved fold.
-    for fold_index, (prediction, fold) in enumerate(zip(value.predictions, schedule.folds, strict=True)):
+    for fold_index, (prediction, fold) in enumerate(zip(value.predictions, folds, strict=True)):
         if parent.evaluation.task_kind is TaskKind.REGRESSION:
             if not isinstance(prediction, RegressionPredictions):
                 raise ValueError(
@@ -1227,7 +1252,8 @@ def validate_attempt_result[V, P, R, Z, I](
     Initial reconstruction failure is the only result form without predictions
     or report records. After successful reconstruction, one prediction batch
     corresponds to every saved fold in schedule order and every report slot
-    contains a report outcome.
+    contains a report outcome. The saved masks identify each fold's members
+    in dataset sample order.
 
     Any primary-fold initialization, fitting, or prediction failure produces
     ``validation_failed``. Later independent folds remain represented.
@@ -1253,11 +1279,12 @@ def validate_attempt_result[V, P, R, Z, I](
     # Validate the prediction container; batch validators own its records.
     validate_declared_types(value.predictions, expected_type=tuple, field="predictions")
 
-    # Validate scientific failures and resolve their attempt and schedule coordinates.
+    # Project the validated masks once for failure and prediction validation.
+    folds = _project_schedule_folds(schedule)
     failures_by_id = _validate_attempt_failures(
         value,
         parent=parent,
-        schedule=schedule,
+        folds=folds,
         samples=samples,
         error_context=error_context,
     )
@@ -1280,7 +1307,7 @@ def validate_attempt_result[V, P, R, Z, I](
     unavailable_prediction = _validate_attempt_predictions(
         value,
         parent=parent,
-        schedule=schedule,
+        folds=folds,
         failures_by_id=failures_by_id,
         referenced_failure_ids=referenced_failure_ids,
         error_context=error_context,

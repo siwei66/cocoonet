@@ -444,10 +444,10 @@ def _validate_partition_backup_path(work_dir: Path, save_as: Path | str, /) -> P
     if Path(save_as).is_symlink():
         raise ValueError(f"Partition backup must not be a symlink: {str(save_as)!r}.")
     _, backup = validate_dataset_source_ownership(work_dir, save_as)
-    if backup.suffix.casefold() != ".xlsx":
-        raise ValueError("Partition workbook paths must use the '.xlsx' suffix.")
+    if backup.suffix.casefold() != ".parquet":
+        raise ValueError("Partition schedule paths must use the '.parquet' suffix.")
     if backup.exists():
-        raise ValueError(f"Partition workbook already exists: {str(backup)!r}.")
+        raise ValueError(f"Partition schedule already exists: {str(backup)!r}.")
     return backup
 
 
@@ -685,10 +685,10 @@ class EvaluationTask:
         Raises
         ------
         ValueError
-            If the managed workbook is invalid or differs from the active
+            If the managed schedule is invalid or differs from the active
             partition reference.
         OSError
-            If the managed workbook cannot be opened.
+            If the managed schedule cannot be opened.
         StorageError
             If the managed storage path cannot be resolved.
 
@@ -711,10 +711,10 @@ class EvaluationTask:
         Raises
         ------
         ValueError
-            If the managed workbook is invalid or differs from the active
+            If the managed schedule is invalid or differs from the active
             partition reference.
         OSError
-            If the managed workbook cannot be opened.
+            If the managed schedule cannot be opened.
         StorageError
             If the managed storage path cannot be resolved.
 
@@ -814,7 +814,7 @@ class EvaluationTask:
         -----
         The clone retains the original model and dataset inputs and owns
         independent registry containers. Existing dataset-reference and partition
-        workbooks are copied. Generated transfer files, execution progress,
+        configuration files are copied. Generated transfer files, execution progress,
         parent identity, and transient worker availability are excluded.
 
         Node usage scope: Root - Reuses prospective configuration in fresh
@@ -1024,7 +1024,7 @@ class EvaluationTask:
         ValueError
             If the dataset is invalid or an existing dataset cannot be replaced.
         OSError
-            If a source or workbook cannot be read, staged, or written.
+            If a source or dataset reference cannot be read, staged, or written.
         StorageError
             If managed storage resolution or publication fails.
 
@@ -1039,7 +1039,7 @@ class EvaluationTask:
 
         Notes
         -----
-        User-owned source files are read in place. The managed workbook is
+        User-owned source files are read in place. The managed Parquet reference is
         published before the active in-memory configuration changes.
         Node usage scope: Root - Registers the prospective dataset for evaluation.
         """
@@ -1108,7 +1108,7 @@ class EvaluationTask:
         -----
         The table keeps each inline feature tuple or logical file reference
         in its ``sources`` cell. Inspection reads the active configuration
-        in memory without opening the workbook or user-owned files.
+        in memory without opening the dataset reference or user-owned files.
         Node usage scope: Root - Presents the active prospective dataset.
         """
         if limit < 1:
@@ -1151,34 +1151,34 @@ class EvaluationTask:
         RuntimeError
             If execution is running.
         ValueError
-            If either managed workbook path is a symlink or a non-regular entry.
+            If either managed file path is a symlink or a non-regular entry.
         OSError
-            If a managed workbook cannot be moved or removed.
+            If a managed file cannot be moved or removed.
         StorageError
             If managed storage paths cannot be resolved.
 
         Notes
         -----
         User-owned sources and external backups are preserved. The active
-        split workbook is restored if dataset workbook removal fails. Task
-        state is cleared after the managed workbook paths have been removed.
+        split file is restored if dataset reference removal fails. Task
+        state is cleared after the managed files have been removed.
         Node usage scope: Root - Removes the active prospective dataset and split.
         """
         _require_configuration_editable(self._execution_status)
         layout = build_root_storage_layout(self._work_dir)
-        dataset = layout.root_data_reference_xlsx
-        split = layout.partition_schedules_xlsx
+        dataset = layout.root_data_reference_parquet
+        split = layout.partition_schedules_parquet
         has_dataset, has_split = dataset.exists(), split.exists()
         for path, exists in ((dataset, has_dataset), (split, has_split)):
             if path.is_symlink() or (exists and not path.is_file()):
-                raise ValueError(f"Managed dataset or split workbook must be a regular file: {str(path)!r}.")
+                raise ValueError(f"Managed dataset or split path must be a regular file: {str(path)!r}.")
 
         if not (
             has_dataset or has_split or self._dataset_configuration or self._data_partition or self._dataset_sources
         ):
             return
 
-        # Keep the split recoverable until removal of the dataset workbook succeeds.
+        # Keep the split recoverable until removal of the dataset reference succeeds.
         backup_directory = (
             TemporaryDirectory(
                 dir=layout.work_dir,
@@ -1200,7 +1200,7 @@ class EvaluationTask:
                     backup.rename(split)
                 except OSError as restore_error:
                     backup_directory = None
-                    error.add_note(f"Could not restore the partition workbook from {str(backup)!r}: {restore_error}")
+                    error.add_note(f"Could not restore the partition schedule from {str(backup)!r}: {restore_error}")
             raise
         finally:
             if backup_directory is not None:
@@ -1236,7 +1236,7 @@ class EvaluationTask:
             greedy stratified group k-fold allocation fails. Zero disables
             exact recovery.
         save_as : pathlib.Path or str or None, default=None
-            Optional unoccupied XLSX path outside the managed work directory.
+            Optional unoccupied Parquet path outside the managed work directory.
             Its parent directory must already exist.
         suppress_return : bool, default=False
             Whether to return ``None`` after registration.
@@ -1258,9 +1258,9 @@ class EvaluationTask:
             If there is no active dataset, replacement is disabled for an
             existing partition, parameters or populations are invalid, or the
             requested backup cannot be created at its destination, or the managed
-            workbook path is a symlink.
+            schedule path is a symlink.
         OSError
-            If the workbook cannot be staged or written.
+            If the schedule cannot be staged or written.
         StorageError
             If managed storage resolution or publication fails.
 
@@ -1283,9 +1283,9 @@ class EvaluationTask:
             raise ValueError("An active dataset is required to split data.")
 
         layout = build_root_storage_layout(self._work_dir)
-        managed = layout.partition_schedules_xlsx
+        managed = layout.partition_schedules_parquet
         if managed.is_symlink():
-            raise ValueError(f"Active partition workbook must not be a symlink: {str(managed)!r}.")
+            raise ValueError(f"Active partition schedule must not be a symlink: {str(managed)!r}.")
         active = self._data_partition
         if not replace and (active is not None or managed.exists()):
             raise ValueError("An active partition already exists.")
@@ -1328,7 +1328,7 @@ class EvaluationTask:
         Parameters
         ----------
         path : pathlib.Path or str
-            Path to a saved XLSX partition workbook.
+            Path to a saved Parquet partition schedule.
         suppress_return : bool, default=True
             Whether to return ``None`` after registration.
         replace : bool, default=False
@@ -1346,12 +1346,12 @@ class EvaluationTask:
         TypeError
             If an argument has an incorrect runtime type.
         ValueError
-            If there is no active dataset, the workbook or its memberships
+            If there is no active dataset, the schedule or its memberships
             are invalid for that dataset, or an active partition already
-            exists and replacement is disabled, or the managed workbook path
+            exists and replacement is disabled, or the managed schedule path
             is a symlink.
         OSError
-            If a workbook cannot be read, staged, or written.
+            If a schedule cannot be read, staged, or written.
         StorageError
             If path resolution or managed publication fails.
 
@@ -1359,7 +1359,7 @@ class EvaluationTask:
         --------
         Register a saved schedule and inspect its folds.
 
-        >>> schedule = task.load_split("backup.xlsx", suppress_return=False)
+        >>> schedule = task.load_split("backup.parquet", suppress_return=False)
 
         Notes
         -----
@@ -1373,9 +1373,9 @@ class EvaluationTask:
             raise ValueError("An active dataset is required to load a split.")
 
         layout = build_root_storage_layout(self._work_dir)
-        managed = layout.partition_schedules_xlsx
+        managed = layout.partition_schedules_parquet
         if managed.is_symlink():
-            raise ValueError(f"Active partition workbook must not be a symlink: {str(managed)!r}.")
+            raise ValueError(f"Active partition schedule must not be a symlink: {str(managed)!r}.")
         if not replace and (self._data_partition is not None or managed.exists()):
             raise ValueError("An active partition already exists.")
 
@@ -1399,17 +1399,17 @@ class EvaluationTask:
         Raises
         ------
         ValueError
-            If the workbook is invalid for the active dataset or its
+            If the schedule is invalid for the active dataset or its
             partition reference differs from the active reference.
         OSError
-            If the active partition workbook cannot be opened.
+            If the active partition schedule cannot be opened.
         StorageError
             If the managed storage path cannot be resolved.
 
         Notes
         -----
-        This inspection reads the managed workbook and leaves task state
-        and workbook contents unchanged.
+        This inspection reads the managed schedule and leaves task state
+        and schedule contents unchanged.
         Node usage scope: Root - Inspects the active prospective partition.
         """
         dataset = self._dataset_configuration
@@ -1419,16 +1419,16 @@ class EvaluationTask:
 
         layout = build_root_storage_layout(self._work_dir)
         schedule = load_partition_schedule(
-            layout.partition_schedules_xlsx,
+            layout.partition_schedules_parquet,
             dataset_id=dataset.dataset_id,
             samples=dataset.records,
         )
         if schedule.reference != reference:
-            raise ValueError("The managed partition workbook does not match the active partition reference.")
+            raise ValueError("The managed partition schedule does not match the active partition reference.")
         return schedule
 
     def remove_split(self) -> None:
-        """Clear the active partition and remove its managed workbook.
+        """Clear the active partition and remove its managed schedule.
 
         Raises
         ------
@@ -1437,7 +1437,7 @@ class EvaluationTask:
         ValueError
             If the managed partition path is a symlink or a non-regular entry.
         OSError
-            If the managed workbook cannot be removed.
+            If the managed schedule cannot be removed.
         StorageError
             If the managed storage path cannot be resolved.
 
@@ -1445,15 +1445,15 @@ class EvaluationTask:
         -----
         Removing an already empty split is a no-op. The active dataset and
         external split backups are preserved. The in-memory partition
-        reference is cleared after the workbook has been removed.
+        reference is cleared after the schedule has been removed.
         Node usage scope: Root - Removes the active prospective partition.
         """
         _require_configuration_editable(self._execution_status)
-        managed = build_root_storage_layout(self._work_dir).partition_schedules_xlsx
-        has_workbook = managed.exists()
-        if managed.is_symlink() or (has_workbook and not managed.is_file()):
-            raise ValueError(f"Active partition workbook must be a regular file: {str(managed)!r}.")
-        if not has_workbook and self._data_partition is None:
+        managed = build_root_storage_layout(self._work_dir).partition_schedules_parquet
+        has_schedule = managed.exists()
+        if managed.is_symlink() or (has_schedule and not managed.is_file()):
+            raise ValueError(f"Active partition schedule must be a regular file: {str(managed)!r}.")
+        if not has_schedule and self._data_partition is None:
             return
 
         managed.unlink(missing_ok=True)

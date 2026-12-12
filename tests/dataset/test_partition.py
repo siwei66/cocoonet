@@ -5,9 +5,9 @@ from dataclasses import replace
 
 import numpy as np
 import pytest
+from numpy.typing import NDArray
 
 from cocoonet._contracts.data import (
-    FoldRecord,
     PartitionConfiguration,
     PartitionReference,
     PartitionSchedule,
@@ -35,12 +35,22 @@ from cocoonet._partition import (
             PartitionConfiguration(method="group-train-test-split", train_size=0.75, test_size=0.25),
         ),
         ("train-test-split", "(2, 1)", PartitionConfiguration(method="train-test-split", train_size=2, test_size=1)),
+        (
+            "stratified-k-fold",
+            '{"n_splits":3,"train_size":null,"test_size":null,"shuffle":true,"random_state":0}',
+            PartitionConfiguration(method="stratified-k-fold", n_splits=3, shuffle=True, random_state=0),
+        ),
+        (
+            "train-test-split",
+            '{"n_splits":null,"train_size":null,"test_size":0.25,"shuffle":true,"random_state":null}',
+            PartitionConfiguration(method="train-test-split", test_size=0.25, shuffle=True),
+        ),
     ],
 )
 def test_decode_partition_configuration_accepts_saved_parameter_forms(
     method: str, params: str, expected: PartitionConfiguration
 ) -> None:
-    """Decode omitted settings, fold counts, and both forms of holdout size."""
+    """Decode legacy parameter forms and JSON split and shuffle settings."""
     assert _decode_partition_configuration(method, params) == expected
 
 
@@ -55,6 +65,23 @@ def test_decode_partition_configuration_accepts_saved_parameter_forms(
         ("k-fold", "1", "n_splits must be at least two"),
         ("leave-one-out", "3", "does not accept n_splits"),
         ("k-fold", "(2, 1)", "does not accept train_size"),
+        ("k-fold", '{"shuffle":true,', "Invalid validation_method_params"),
+        ("k-fold", '{"shuffle":true}', "JSON object with the declared split and shuffle fields"),
+        (
+            "k-fold",
+            '{"n_splits":2,"train_size":null,"test_size":null,"shuffle":"true","random_state":0}',
+            "JSON object with the declared split and shuffle fields",
+        ),
+        (
+            "k-fold",
+            '{"n_splits":2,"train_size":null,"test_size":null,"shuffle":true,"random_state":-1}',
+            "random_state must be nonnegative",
+        ),
+        (
+            "k-fold",
+            '{"n_splits":2,"train_size":2,"test_size":null,"shuffle":true,"random_state":0}',
+            "does not accept train_size",
+        ),
     ],
 )
 def test_decode_partition_configuration_rejects_malformed_or_inapplicable_settings(
@@ -106,10 +133,10 @@ def test_validate_partition_configuration_rejects_invalid_parameters(
 @pytest.mark.parametrize(
     ("training_ids", "testing_ids", "expected_error"),
     [
-        (("1", "2"), ("3",), None),
-        (("1",), ("3",), r"folds\[0\] must have at least two training samples"),
-        ((), ("3",), r"folds\[0\] must have at least two training samples"),
-        (("1", "2"), (), r"folds\[0\] must have at least one testing sample"),
+        (("2", "3"), ("4",), None),
+        (("2",), ("4",), "Fold '2' must have at least two training samples"),
+        ((), ("4",), "Fold '2' must have at least two training samples"),
+        (("2", "3"), (), "Fold '2' must have at least one testing sample"),
     ],
 )
 def test_validate_realized_partition_schedule_enforces_minimum_populations(
@@ -117,7 +144,7 @@ def test_validate_realized_partition_schedule_enforces_minimum_populations(
     testing_ids: tuple[str, ...],
     expected_error: str | None,
 ) -> None:
-    """Accept the exact minimum and reject each insufficient population."""
+    """Accept the exact minimum and reject an undersized second fold."""
     samples = tuple(
         SampleRecord(
             sample_id=SampleId(label),
@@ -128,17 +155,21 @@ def test_validate_realized_partition_schedule_enforces_minimum_populations(
             target=1.0,
             sources="sample.csv",
         )
-        for label in ("1", "2", "3")
+        for label in ("1", "2", "3", "4")
     )
+    sample_id_map = tuple(sample.sample_id for sample in samples)
     schedule = PartitionSchedule(
         reference=PartitionReference(partition_id=PartitionId("1"), dataset_id=DatasetId("0123456789ab")),
-        configuration=PartitionConfiguration(method="train-test-split", train_size=2, test_size=1),
-        folds=(
-            FoldRecord(
-                fold_id=FoldId("1"),
-                training_sample_ids=tuple(SampleId(sample_id) for sample_id in training_ids),
-                testing_sample_ids=tuple(SampleId(sample_id) for sample_id in testing_ids),
-            ),
+        configuration=PartitionConfiguration(method="k-fold", n_splits=2),
+        sample_id_map=sample_id_map,
+        fold_id_map=(FoldId("1"), FoldId("2")),
+        training_sample_mask=np.array(
+            [[sample_id in ("1", "2"), sample_id in training_ids] for sample_id in sample_id_map],
+            dtype=np.bool_,
+        ),
+        testing_sample_mask=np.array(
+            [[sample_id == "3", sample_id in testing_ids] for sample_id in sample_id_map],
+            dtype=np.bool_,
         ),
     )
 
@@ -171,6 +202,13 @@ def split_reference() -> PartitionReference:
     return PartitionReference(partition_id=PartitionId("3"), dataset_id=DatasetId("0123456789ab"))
 
 
+def _selected_sample_ids(schedule: PartitionSchedule, mask: NDArray[np.bool_], column: int) -> tuple[SampleId, ...]:
+    """Read the selected sample IDs from one column in dataset order."""
+    return tuple(
+        sample_id for sample_id, selected in zip(schedule.sample_id_map, mask[:, column], strict=True) if selected
+    )
+
+
 @pytest.mark.parametrize(
     ("configuration", "grouped", "expected_testing"),
     [
@@ -197,12 +235,31 @@ def test_realize_partition_schedule_supports_each_method(
     schedule = realize_partition_schedule(split_reference, configuration, samples=samples)
 
     assert schedule.reference is split_reference
-    assert tuple(fold.fold_id for fold in schedule.folds) == tuple(str(n) for n in range(1, len(expected_testing) + 1))
-    assert tuple(fold.testing_sample_ids for fold in schedule.folds) == expected_testing
-    for fold in schedule.folds:
-        assert fold.training_sample_ids == tuple(
-            sample.sample_id for sample in samples if sample.sample_id not in fold.testing_sample_ids
+    assert schedule.sample_id_map == tuple(sample.sample_id for sample in samples)
+    assert schedule.fold_id_map == tuple(FoldId(str(n)) for n in range(1, len(expected_testing) + 1))
+    for column, testing_ids in enumerate(expected_testing):
+        assert _selected_sample_ids(schedule, schedule.testing_sample_mask, column) == testing_ids
+        assert _selected_sample_ids(schedule, schedule.training_sample_mask, column) == tuple(
+            sample.sample_id for sample in samples if sample.sample_id not in testing_ids
         )
+
+
+def test_realize_partition_schedule_aligns_interleaved_groups_without_root_shuffle(
+    split_reference: PartitionReference,
+) -> None:
+    """Keep interleaved group members on their dataset rows for either shuffle setting."""
+    samples = tuple(replace(sample, group=str(index % 3)) for index, sample in enumerate(_split_samples(6)))
+    configuration = PartitionConfiguration(method="leave-one-group-out")
+    schedule = realize_partition_schedule(split_reference, configuration, samples=samples)
+
+    shuffled_configuration = replace(configuration, shuffle=True, random_state=11)
+    shuffled_schedule = realize_partition_schedule(split_reference, shuffled_configuration, samples=samples)
+
+    assert schedule.sample_id_map == tuple(sample.sample_id for sample in samples)
+    assert schedule.fold_id_map == (FoldId("1"), FoldId("2"), FoldId("3"))
+    assert shuffled_schedule == replace(schedule, configuration=shuffled_configuration)
+    np.testing.assert_array_equal(schedule.testing_sample_mask, np.tile(np.eye(3, dtype=np.bool_), (2, 1)))
+    np.testing.assert_array_equal(schedule.training_sample_mask, ~schedule.testing_sample_mask)
 
 
 @pytest.mark.parametrize(
@@ -218,9 +275,10 @@ def test_realize_partition_schedule_rounds_decimal_sizes_exactly(
     """Round holdout fractions without binary overshoot at integer boundaries."""
     configuration = PartitionConfiguration(method="train-test-split", train_size=train_size, test_size=test_size)
 
-    (fold,) = realize_partition_schedule(split_reference, configuration, samples=_split_samples(100)).folds
+    schedule = realize_partition_schedule(split_reference, configuration, samples=_split_samples(100))
 
-    assert (len(fold.training_sample_ids), len(fold.testing_sample_ids)) == expected
+    assert schedule.fold_id_map == (FoldId("1"),)
+    assert (schedule.training_sample_mask[:, 0].sum(), schedule.testing_sample_mask[:, 0].sum()) == expected
 
 
 def test_partition_configuration_rejects_train_size_for_k_fold() -> None:
@@ -275,8 +333,9 @@ def test_realize_partition_schedule_excludes_training_only_units_from_testing(
 
     schedule = realize_partition_schedule(split_reference, configuration, samples=samples)
 
-    assert tuple(fold.testing_sample_ids for fold in schedule.folds) == (("3",), ("4",))
-    assert all(fold.training_sample_ids[:2] == ("1", "2") for fold in schedule.folds)
+    assert _selected_sample_ids(schedule, schedule.testing_sample_mask, 0) == ("3",)
+    assert _selected_sample_ids(schedule, schedule.testing_sample_mask, 1) == ("4",)
+    assert schedule.training_sample_mask[:2, :].all()
 
 
 def test_realize_partition_schedule_excludes_entire_held_out_group_from_training(
@@ -289,10 +348,10 @@ def test_realize_partition_schedule_excludes_entire_held_out_group_from_training
     )
     configuration = PartitionConfiguration(method="leave-one-group-out")
 
-    first_fold = realize_partition_schedule(split_reference, configuration, samples=samples).folds[0]
+    schedule = realize_partition_schedule(split_reference, configuration, samples=samples)
 
-    assert first_fold.training_sample_ids == ("3", "4", "5", "6")
-    assert first_fold.testing_sample_ids == ("1",)
+    assert _selected_sample_ids(schedule, schedule.training_sample_mask, 0) == ("3", "4", "5", "6")
+    assert _selected_sample_ids(schedule, schedule.testing_sample_mask, 0) == ("1",)
 
 
 def test_realize_partition_schedule_reserves_test_only_units_for_holdout(
@@ -303,10 +362,11 @@ def test_realize_partition_schedule_reserves_test_only_units_for_holdout(
     samples = (replace(first, train_mask=0), second, third)
     configuration = PartitionConfiguration(method="train-test-split", train_size=2, test_size=1)
 
-    (fold,) = realize_partition_schedule(split_reference, configuration, samples=samples).folds
+    schedule = realize_partition_schedule(split_reference, configuration, samples=samples)
 
-    assert fold.training_sample_ids == ("2", "3")
-    assert fold.testing_sample_ids == ("1",)
+    assert schedule.fold_id_map == (FoldId("1"),)
+    assert _selected_sample_ids(schedule, schedule.training_sample_mask, 0) == ("2", "3")
+    assert _selected_sample_ids(schedule, schedule.testing_sample_mask, 0) == ("1",)
 
 
 def test_realize_partition_schedule_reports_undersized_training_fold(split_reference: PartitionReference) -> None:
@@ -315,7 +375,7 @@ def test_realize_partition_schedule_reports_undersized_training_fold(split_refer
     samples = (first, replace(second, train_mask=0), replace(third, train_mask=0))
     configuration = PartitionConfiguration(method="leave-one-out")
 
-    with pytest.raises(ValueError, match=r"folds\[0\] must have at least two training samples"):
+    with pytest.raises(ValueError, match="Fold '1' must have at least two training samples"):
         realize_partition_schedule(split_reference, configuration, samples=samples)
 
 
@@ -331,7 +391,7 @@ def test_realize_partition_schedule_preserves_numpy_string_fields(split_referenc
     schedule = realize_partition_schedule(reference, configuration, samples=samples)
 
     assert isinstance(schedule.reference.dataset_id, np.str_)
-    assert isinstance(schedule.folds[0].testing_sample_ids[0], np.str_)
+    assert isinstance(_selected_sample_ids(schedule, schedule.testing_sample_mask, 0)[0], np.str_)
 
 
 def test_realize_partition_schedule_stratifies_whole_eligible_groups(
@@ -347,17 +407,16 @@ def test_realize_partition_schedule_stratifies_whole_eligible_groups(
 
     schedule = realize_partition_schedule(split_reference, configuration, samples=samples)
 
-    assert tuple(fold.testing_sample_ids for fold in schedule.folds) == (
-        ("1", "2", "7", "8"),
-        ("3", "4", "5", "6"),
-    )
-    for fold in schedule.folds:
-        assert fold.training_sample_ids[-2:] == ("9", "10")
+    expected_testing = (("1", "2", "7", "8"), ("3", "4", "5", "6"))
+    assert len(schedule.fold_id_map) == len(expected_testing)
+    for column, expected_ids in enumerate(expected_testing):
+        training_ids = _selected_sample_ids(schedule, schedule.training_sample_mask, column)
+        testing_ids = _selected_sample_ids(schedule, schedule.testing_sample_mask, column)
+        assert testing_ids == expected_ids
+        assert training_ids[-2:] == ("9", "10")
         for group in ("0", "1", "2", "3", "4"):
             group_ids = {sample.sample_id for sample in samples if sample.group == group}
-            in_training = group_ids.intersection(fold.training_sample_ids)
-            in_testing = group_ids.intersection(fold.testing_sample_ids)
-            assert not (in_training and in_testing)
+            assert not (group_ids.intersection(training_ids) and group_ids.intersection(testing_ids))
 
 
 def test_realize_partition_schedule_counts_distinct_test_eligible_groups_per_class(
@@ -416,10 +475,10 @@ def test_realize_partition_schedule_recovers_valid_grouped_stratification(
 
     expected_classes = {label for _, label in rows}
     seen: set[SampleId] = set()
-    assert len(schedule.folds) == 3
-    for fold in schedule.folds:
-        training_ids = set(fold.training_sample_ids)
-        testing_ids = set(fold.testing_sample_ids)
+    assert len(schedule.fold_id_map) == 3
+    for column in range(len(schedule.fold_id_map)):
+        training_ids = set(_selected_sample_ids(schedule, schedule.training_sample_mask, column))
+        testing_ids = set(_selected_sample_ids(schedule, schedule.testing_sample_mask, column))
         assert len(training_ids) >= 2
         assert {sample.target for sample in samples if sample.sample_id in training_ids} == expected_classes
         assert {sample.target for sample in samples if sample.sample_id in testing_ids} == expected_classes
@@ -492,7 +551,7 @@ def test_realize_partition_schedule_enforces_grouped_search_budget(
 
     schedule = realize_partition_schedule(split_reference, configuration, samples=samples, search_limit=search_limit)
 
-    assert len(schedule.folds) == 3
+    assert len(schedule.fold_id_map) == 3
 
 
 def test_realize_partition_schedule_accepts_greedy_success_with_search_disabled(
@@ -504,4 +563,8 @@ def test_realize_partition_schedule_accepts_greedy_success_with_search_disabled(
 
     schedule = realize_partition_schedule(split_reference, configuration, samples=samples, search_limit=0)
 
-    assert tuple(fold.testing_sample_ids for fold in schedule.folds) == (("1", "2"), ("3", "4"), ("5", "6"))
+    testing_ids = tuple(
+        _selected_sample_ids(schedule, schedule.testing_sample_mask, column)
+        for column in range(len(schedule.fold_id_map))
+    )
+    assert testing_ids == (("1", "2"), ("3", "4"), ("5", "6"))

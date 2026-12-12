@@ -119,11 +119,16 @@ def test_publish_staged_file_rejects_existing_immutable_final(
     assert staging.read_bytes() == b"late"
 
 
-def test_publish_staged_file_replaces_execution_state(
+@pytest.mark.parametrize(
+    "filename",
+    ["execution_state.csv", "root_data_reference.parquet", "partition_schedules.parquet", "transfer_manifest.csv"],
+)
+def test_publish_staged_file_replaces_managed_file(
     tmp_path: Path,
+    filename: str,
 ) -> None:
-    """Atomically replace the one mutable authoritative CSV."""
-    final = tmp_path / "execution_state.csv"
+    """Replace the final bytes and consume staging for each permitted filename."""
+    final = tmp_path / filename
     staging = staged_file_path(final)
     final.write_bytes(b"old state")
     staging.write_bytes(b"new state")
@@ -134,11 +139,13 @@ def test_publish_staged_file_replaces_execution_state(
     assert not staging.exists()
 
 
+@pytest.mark.parametrize("filename", ["metadata.csv", "partition_schedules.xlsx", "root_data_reference.xlsx"])
 def test_publish_staged_file_rejects_replacement_for_other_name(
     tmp_path: Path,
+    filename: str,
 ) -> None:
-    """Restrict mutable replacement to execution_state.csv."""
-    final = tmp_path / "metadata.csv"
+    """Reject replacement outside the authoritative filename allowlist."""
+    final = tmp_path / filename
     staging = staged_file_path(final)
     staging.write_bytes(b"metadata")
 

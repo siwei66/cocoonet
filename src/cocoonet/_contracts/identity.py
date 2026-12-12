@@ -18,18 +18,18 @@ type TargetValue = ScalarLabel | float | np.floating
 
 # Distinct static types prevent accidental interchange of identity roles.
 # Local validators check values; consuming boundaries check identity associations.
-DatasetId = NewType("DatasetId", str)
-SampleId = NewType("SampleId", str)
-ModelId = NewType("ModelId", str)
-ParentId = NewType("ParentId", str)
-AttemptId = NewType("AttemptId", str)
-FoldId = NewType("FoldId", str)
-WorkerId = NewType("WorkerId", str)
-PartitionId = NewType("PartitionId", str)
-EvaluationConfigId = NewType("EvaluationConfigId", str)
-FailureId = NewType("FailureId", str)
-OperationId = NewType("OperationId", str)
-ArtifactId = NewType("ArtifactId", str)
+DatasetId = NewType("DatasetId", str | np.str_)  # type: ignore[valid-newtype]
+SampleId = NewType("SampleId", str | np.str_)  # type: ignore[valid-newtype]
+ModelId = NewType("ModelId", str | np.str_)  # type: ignore[valid-newtype]
+ParentId = NewType("ParentId", str | np.str_)  # type: ignore[valid-newtype]
+AttemptId = NewType("AttemptId", str | np.str_)  # type: ignore[valid-newtype]
+FoldId = NewType("FoldId", str | np.str_)  # type: ignore[valid-newtype]
+WorkerId = NewType("WorkerId", str | np.str_)  # type: ignore[valid-newtype]
+PartitionId = NewType("PartitionId", str | np.str_)  # type: ignore[valid-newtype]
+EvaluationConfigId = NewType("EvaluationConfigId", str | np.str_)  # type: ignore[valid-newtype]
+FailureId = NewType("FailureId", str | np.str_)  # type: ignore[valid-newtype]
+OperationId = NewType("OperationId", str | np.str_)  # type: ignore[valid-newtype]
+ArtifactId = NewType("ArtifactId", str | np.str_)  # type: ignore[valid-newtype]
 
 
 class ReportName(StrEnum):

@@ -93,8 +93,8 @@ def test_evaluation_task_constructs_missing_work_dir_with_empty_configuration(
         "attempt_results",
         "logs",
     }
-    assert not (work_dir / "root_data_reference.xlsx").exists()
-    assert not (work_dir / "partition_schedules.xlsx").exists()
+    assert not (work_dir / "root_data_reference.parquet").exists()
+    assert not (work_dir / "partition_schedules.parquet").exists()
     assert not (work_dir / "execution_configuration.csv").exists()
     assert not (work_dir / "execution_state.csv").exists()
 
@@ -658,7 +658,7 @@ def test_clone_rejects_running_before_destination_mutation(
 
 @pytest.mark.parametrize("with_progress", [False, True])
 def test_clone_retains_active_dataset_configuration(tmp_path: Path, with_progress: bool) -> None:
-    """Retain the accepted dataset and its workbook in both clone modes."""
+    """Retain the accepted dataset and its Parquet reference in both clone modes."""
     task = EvaluationTask(tmp_path / "source-work-dir")
     table = pd.DataFrame({"sample_label": ["oak"], "target_value": [1.5], "x1": [0.25]})
     configuration, sources, metadata, fingerprint = _prepare_root_dataset_registration(
@@ -669,9 +669,9 @@ def test_clone_retains_active_dataset_configuration(tmp_path: Path, with_progres
         shape=(1,),
         floating_precision="float32",
     )
-    workbook = task.work_dir / "root_data_reference.xlsx"
+    dataset_reference = task.work_dir / "root_data_reference.parquet"
     _publish_root_dataset_reference(
-        workbook,
+        dataset_reference,
         configuration,
         sources=sources,
         source_metadata=metadata,
@@ -684,7 +684,7 @@ def test_clone_retains_active_dataset_configuration(tmp_path: Path, with_progres
     cloned = task.clone(destination) if with_progress else task.clone_configuration(destination)
 
     assert cloned._dataset_configuration is configuration
-    assert (cloned.work_dir / workbook.name).read_bytes() == workbook.read_bytes()
+    assert (cloned.work_dir / dataset_reference.name).read_bytes() == dataset_reference.read_bytes()
     cloned._dataset_configuration = None
     assert task._dataset_configuration is configuration
 
@@ -694,22 +694,22 @@ def test_load_dataset_registers_csv_source_and_preserves_existing_dataset_by_def
     source = tmp_path / "source.csv"
     source.write_text("sample_label,target_value,x1\noak,1.5,0.25\n", encoding="utf-8")
     task = EvaluationTask(tmp_path / "managed")
-    workbook = task.work_dir / "root_data_reference.xlsx"
+    dataset_reference = task.work_dir / "root_data_reference.parquet"
 
     assert task.load_dataset(source, "inline", "regression") is None
     original = task._dataset_configuration
     assert original is not None
     assert original.configuration_source == source.resolve()
     assert task._dataset_sources == (source.resolve(),)
-    assert _load_root_dataset_reference(workbook).dataset_id == original.dataset_id
-    original_bytes = workbook.read_bytes()
+    assert _load_root_dataset_reference(dataset_reference).dataset_id == original.dataset_id
+    original_bytes = dataset_reference.read_bytes()
     replacement = pd.DataFrame({"sample_label": ["pine"], "target_value": [2.5], "x1": [0.5]})
 
     with pytest.raises(ValueError, match="An active dataset already exists"):
         task.load_dataset(replacement, "inline", "regression")
 
     assert task._dataset_configuration is original
-    assert workbook.read_bytes() == original_bytes
+    assert dataset_reference.read_bytes() == original_bytes
 
 
 def test_load_dataset_replacement_updates_state_only_after_publication(tmp_path: Path) -> None:
@@ -721,9 +721,9 @@ def test_load_dataset_replacement_updates_state_only_after_publication(tmp_path:
     split = PartitionReference(partition_id=PartitionId("1"), dataset_id=original.dataset_id)
     task._data_partition = split
     task._consolidation_state = ConsolidationState.CONSOLIDATED
-    workbook = task.work_dir / "root_data_reference.xlsx"
-    original_bytes = workbook.read_bytes()
-    staging = workbook.with_suffix(".xlsx.partial")
+    dataset_reference = task.work_dir / "root_data_reference.parquet"
+    original_bytes = dataset_reference.read_bytes()
+    staging = dataset_reference.with_suffix(".parquet.partial")
     staging.write_bytes(b"occupied")
     replacement = table.assign(x1=[0.5])
 
@@ -733,7 +733,7 @@ def test_load_dataset_replacement_updates_state_only_after_publication(tmp_path:
     assert task._dataset_configuration is original
     assert task._data_partition is split
     assert task.state is ConsolidationState.CONSOLIDATED
-    assert workbook.read_bytes() == original_bytes
+    assert dataset_reference.read_bytes() == original_bytes
     assert staging.read_bytes() == b"occupied"
 
     staging.unlink()
@@ -744,7 +744,7 @@ def test_load_dataset_replacement_updates_state_only_after_publication(tmp_path:
     assert task._dataset_configuration is accepted
     assert task._data_partition is None
     assert task.state is ConsolidationState.UNCONSOLIDATED
-    assert _load_root_dataset_reference(workbook).dataset_id == accepted.dataset_id
+    assert _load_root_dataset_reference(dataset_reference).dataset_id == accepted.dataset_id
 
 
 def test_load_dataset_rejects_running_execution(tmp_path: Path) -> None:
@@ -757,11 +757,11 @@ def test_load_dataset_rejects_running_execution(tmp_path: Path) -> None:
         task.load_dataset(table, "inline", "regression")
 
     assert task._dataset_configuration is None
-    assert not (task.work_dir / "root_data_reference.xlsx").exists()
+    assert not (task.work_dir / "root_data_reference.parquet").exists()
 
 
 def test_split_data_persists_schedule_and_replaces_active_partition(tmp_path: Path) -> None:
-    """Save both workbook copies and assign a new ID only on explicit replacement."""
+    """Save both Parquet copies and assign a new ID only on explicit replacement."""
     task = EvaluationTask(tmp_path / "managed")
     table = pd.DataFrame(
         {
@@ -772,8 +772,8 @@ def test_split_data_persists_schedule_and_replaces_active_partition(tmp_path: Pa
     )
     dataset = task.load_dataset(table, "inline", "regression", suppress_return=False)
     assert dataset is not None
-    managed = task.work_dir / "partition_schedules.xlsx"
-    backup = tmp_path / "backup.xlsx"
+    managed = task.work_dir / "partition_schedules.parquet"
+    backup = tmp_path / "backup.parquet"
 
     first = task.split_data("k-fold", 2, save_as=backup)
 
@@ -792,8 +792,8 @@ def test_split_data_persists_schedule_and_replaces_active_partition(tmp_path: Pa
     second = load_partition_schedule(managed, dataset_id=dataset.dataset_id, samples=dataset.records)
     assert second.reference.partition_id == PartitionId("2")
     assert task._data_partition == second.reference
-    assert len(second.folds[0].training_sample_ids) == 3
-    assert len(second.folds[0].testing_sample_ids) == 1
+    assert second.training_sample_mask[:, 0].sum() == 3
+    assert second.testing_sample_mask[:, 0].sum() == 1
     assert load_partition_schedule(backup, dataset_id=dataset.dataset_id, samples=dataset.records) == first
 
 
@@ -810,12 +810,12 @@ def test_split_data_preserves_active_partition_if_backup_is_occupied(tmp_path: P
     task.load_dataset(table, "inline", "regression")
     first = task.split_data("k-fold", 2)
     assert first is not None
-    managed = task.work_dir / "partition_schedules.xlsx"
+    managed = task.work_dir / "partition_schedules.parquet"
     original_bytes = managed.read_bytes()
-    backup = tmp_path / "occupied.xlsx"
+    backup = tmp_path / "occupied.parquet"
     backup.write_bytes(b"existing backup")
 
-    with pytest.raises(ValueError, match="Partition workbook already exists"):
+    with pytest.raises(ValueError, match="Partition schedule already exists"):
         task.split_data("train-test-split", (3, 1), replace=True, save_as=backup)
 
     assert task._data_partition == first.reference
@@ -830,19 +830,19 @@ def test_split_writes_reject_dangling_managed_symlink(tmp_path: Path, operation:
     task = EvaluationTask(tmp_path / "managed")
     table = pd.DataFrame({"sample_label": ["oak", "pine", "birch"], "target_value": [1, 2, 3], "x1": [1, 2, 3]})
     task.load_dataset(table, "inline", "regression")
-    managed = task.work_dir / "partition_schedules.xlsx"
-    target = tmp_path / "missing-target.xlsx"
-    backup = tmp_path / "backup.xlsx"
+    managed = task.work_dir / "partition_schedules.parquet"
+    target = tmp_path / "missing-target.parquet"
+    backup = tmp_path / "backup.parquet"
     try:
         managed.symlink_to(target)
     except OSError as error:
         pytest.skip(f"file symlinks are unavailable: {error}")
 
-    with pytest.raises(ValueError, match="Active partition workbook must not be a symlink"):
+    with pytest.raises(ValueError, match="Active partition schedule must not be a symlink"):
         if operation == "split_data":
             task.split_data("train-test-split", (2, 1), save_as=backup, replace=replace)
         else:
-            task.load_split(tmp_path / "missing-source.xlsx", replace=replace)
+            task.load_split(tmp_path / "missing-source.parquet", replace=replace)
 
     assert managed.is_symlink()
     assert not target.exists()
@@ -854,8 +854,8 @@ def test_split_writes_reject_dangling_managed_symlink(tmp_path: Path, operation:
     ("case", "message"),
     [
         ("inside", "working directory"),
-        ("suffix", "must use the '.xlsx' suffix"),
-        ("occupied", "Partition workbook already exists"),
+        ("suffix", "must use the '.parquet' suffix"),
+        ("occupied", "Partition schedule already exists"),
         ("symlink", "Partition backup must not be a symlink"),
     ],
 )
@@ -864,7 +864,7 @@ def test_split_data_checks_backup_before_realization(tmp_path: Path, case: str, 
     task = EvaluationTask(tmp_path / "managed")
     table = pd.DataFrame({"sample_label": ["oak", "pine", "birch"], "target_value": [1, 2, 3], "x1": [1, 2, 3]})
     task.load_dataset(table, "inline", "regression")
-    backup = tmp_path / "backup.xlsx"
+    backup = tmp_path / "backup.parquet"
     if case == "inside":
         backup = task.work_dir / backup.name
     elif case == "suffix":
@@ -873,7 +873,7 @@ def test_split_data_checks_backup_before_realization(tmp_path: Path, case: str, 
         backup.write_bytes(b"existing backup")
     else:
         try:
-            backup.symlink_to(tmp_path / "missing-target.xlsx")
+            backup.symlink_to(tmp_path / "missing-target.parquet")
         except OSError as error:
             pytest.skip(f"file symlinks are unavailable: {error}")
 
@@ -881,7 +881,7 @@ def test_split_data_checks_backup_before_realization(tmp_path: Path, case: str, 
         task.split_data("k-fold", 5, save_as=backup)
 
     assert task.list_split() is None
-    assert not (task.work_dir / "partition_schedules.xlsx").exists()
+    assert not (task.work_dir / "partition_schedules.parquet").exists()
 
 
 def test_split_data_requires_an_active_dataset(tmp_path: Path) -> None:
@@ -891,7 +891,7 @@ def test_split_data_requires_an_active_dataset(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="An active dataset is required"):
         task.split_data("k-fold", 2)
 
-    assert not (task.work_dir / "partition_schedules.xlsx").exists()
+    assert not (task.work_dir / "partition_schedules.parquet").exists()
 
 
 def test_load_split_preserves_saved_schedule_and_requires_explicit_replacement(tmp_path: Path) -> None:
@@ -905,7 +905,7 @@ def test_load_split_preserves_saved_schedule_and_requires_explicit_replacement(t
     )
     source_task = EvaluationTask(tmp_path / "source")
     source_task.load_dataset(table, "inline", "regression")
-    backup = tmp_path / "backup.xlsx"
+    backup = tmp_path / "backup.parquet"
     saved = source_task.split_data("k-fold", 2, save_as=backup)
     assert saved is not None
     original_backup = backup.read_bytes()
@@ -913,7 +913,7 @@ def test_load_split_preserves_saved_schedule_and_requires_explicit_replacement(t
     task = EvaluationTask(tmp_path / "target")
     dataset = task.load_dataset(table, "inline", "regression", suppress_return=False)
     assert dataset is not None
-    managed = task.work_dir / "partition_schedules.xlsx"
+    managed = task.work_dir / "partition_schedules.parquet"
 
     assert task.load_split(backup) is None
     assert task._data_partition == saved.reference
@@ -934,7 +934,7 @@ def test_load_split_preserves_saved_schedule_and_requires_explicit_replacement(t
 
 
 def test_load_split_rejects_another_dataset_without_changing_active_split(tmp_path: Path) -> None:
-    """Keep the active partition when the saved workbook belongs to another dataset."""
+    """Keep the active partition when the saved schedule belongs to another dataset."""
     table = pd.DataFrame(
         {
             "sample_label": ["oak", "pine", "birch", "fir"],
@@ -944,14 +944,14 @@ def test_load_split_rejects_another_dataset_without_changing_active_split(tmp_pa
     )
     source_task = EvaluationTask(tmp_path / "source")
     source_task.load_dataset(table, "inline", "regression")
-    backup = tmp_path / "foreign.xlsx"
+    backup = tmp_path / "foreign.parquet"
     source_task.split_data("k-fold", 2, save_as=backup)
 
     task = EvaluationTask(tmp_path / "target")
     task.load_dataset(table.assign(x1=[2.0, 3.0, 4.0, 5.0]), "inline", "regression")
     current = task.split_data("train-test-split", (3, 1))
     assert current is not None
-    managed = task.work_dir / "partition_schedules.xlsx"
+    managed = task.work_dir / "partition_schedules.parquet"
     original_bytes = managed.read_bytes()
 
     with pytest.raises(ValueError, match="dataset_id does not match the active dataset"):
@@ -978,7 +978,7 @@ def test_list_split_returns_the_saved_partition(tmp_path: Path) -> None:
 
     schedule = task.split_data("train-test-split", (2, 1))
     assert schedule is not None
-    managed = task.work_dir / "partition_schedules.xlsx"
+    managed = task.work_dir / "partition_schedules.parquet"
     original_bytes = managed.read_bytes()
 
     assert task.list_split() == schedule
@@ -987,7 +987,7 @@ def test_list_split_returns_the_saved_partition(tmp_path: Path) -> None:
 
 
 def test_list_split_rejects_a_different_managed_partition_reference(tmp_path: Path) -> None:
-    """Reject an older workbook that belongs to the same dataset."""
+    """Reject an older schedule that belongs to the same dataset."""
     task = EvaluationTask(tmp_path / "managed")
     table = pd.DataFrame(
         {
@@ -997,12 +997,12 @@ def test_list_split_rejects_a_different_managed_partition_reference(tmp_path: Pa
         }
     )
     task.load_dataset(table, "inline", "regression")
-    backup = tmp_path / "older.xlsx"
+    backup = tmp_path / "older.parquet"
     task.split_data("train-test-split", (2, 1), save_as=backup)
     active = task.split_data("train-test-split", (2, 1), replace=True)
     assert active is not None
 
-    managed = task.work_dir / "partition_schedules.xlsx"
+    managed = task.work_dir / "partition_schedules.parquet"
     older_bytes = backup.read_bytes()
     managed.write_bytes(older_bytes)
 
@@ -1025,9 +1025,9 @@ def test_remove_split_preserves_dataset_and_external_backup(tmp_path: Path) -> N
     )
     dataset = task.load_dataset(table, "inline", "regression", suppress_return=False)
     assert dataset is not None
-    dataset_workbook = task.work_dir / "root_data_reference.xlsx"
-    original_dataset = dataset_workbook.read_bytes()
-    backup = tmp_path / "backup.xlsx"
+    dataset_reference = task.work_dir / "root_data_reference.parquet"
+    original_dataset = dataset_reference.read_bytes()
+    backup = tmp_path / "backup.parquet"
     task.split_data("train-test-split", (2, 1), save_as=backup)
     original_backup = backup.read_bytes()
     task._consolidation_state = ConsolidationState.CONSOLIDATED
@@ -1036,9 +1036,9 @@ def test_remove_split_preserves_dataset_and_external_backup(tmp_path: Path) -> N
 
     assert task.list_split() is None
     assert task._data_partition is None
-    assert not (task.work_dir / "partition_schedules.xlsx").exists()
+    assert not (task.work_dir / "partition_schedules.parquet").exists()
     assert task._dataset_configuration is dataset
-    assert dataset_workbook.read_bytes() == original_dataset
+    assert dataset_reference.read_bytes() == original_dataset
     assert backup.read_bytes() == original_backup
     assert task.state is ConsolidationState.UNCONSOLIDATED
 
@@ -1048,7 +1048,7 @@ def test_remove_split_preserves_dataset_and_external_backup(tmp_path: Path) -> N
 
 
 def test_remove_split_rejects_running_execution(tmp_path: Path) -> None:
-    """Preserve the active split and workbook while execution is running."""
+    """Preserve the active split and its file while execution is running."""
     task = EvaluationTask(tmp_path / "managed")
     table = pd.DataFrame(
         {
@@ -1060,7 +1060,7 @@ def test_remove_split_rejects_running_execution(tmp_path: Path) -> None:
     task.load_dataset(table, "inline", "regression")
     schedule = task.split_data("train-test-split", (2, 1))
     assert schedule is not None
-    managed = task.work_dir / "partition_schedules.xlsx"
+    managed = task.work_dir / "partition_schedules.parquet"
     original_bytes = managed.read_bytes()
     task._execution_status = ExecutionStatus.RUNNING
 
@@ -1212,8 +1212,8 @@ def test_data_split_config_tracks_saved_split_configuration(tmp_path: Path) -> N
         pytest.param(True, marks=pytest.mark.skipif(os.name != "nt", reason="requires Windows file sharing")),
     ],
 )
-def test_remove_dataset_clears_workbooks_or_restores_split_on_failure(tmp_path: Path, file_in_use: bool) -> None:
-    """Remove managed workbooks and preserve them if dataset removal fails."""
+def test_remove_dataset_clears_files_or_restores_split_on_failure(tmp_path: Path, file_in_use: bool) -> None:
+    """Remove managed files and preserve them if dataset removal fails."""
     source = tmp_path / "dataset.csv"
     source.write_text(
         "sample_label,target_value,x1\noak,1.0,0.25\npine,2.0,0.5\nbirch,3.0,0.75\n",
@@ -1222,13 +1222,13 @@ def test_remove_dataset_clears_workbooks_or_restores_split_on_failure(tmp_path: 
     task = EvaluationTask(tmp_path / "managed")
     configuration = task.load_dataset(source, "inline", "regression", suppress_return=False)
     assert configuration is not None
-    backup = tmp_path / "backup.xlsx"
+    backup = tmp_path / "backup.parquet"
     schedule = task.split_data("train-test-split", (2, 1), save_as=backup)
     assert schedule is not None
     task._consolidation_state = ConsolidationState.CONSOLIDATED
 
-    dataset = task.work_dir / "root_data_reference.xlsx"
-    split = task.work_dir / "partition_schedules.xlsx"
+    dataset = task.work_dir / "root_data_reference.parquet"
+    split = task.work_dir / "partition_schedules.parquet"
     original_source = source.read_bytes()
     original_backup = backup.read_bytes()
     original_dataset = dataset.read_bytes()

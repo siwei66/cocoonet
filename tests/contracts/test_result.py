@@ -9,7 +9,6 @@ import pytest
 
 import cocoonet._contracts.result as result_contracts
 from cocoonet._contracts.data import (
-    FoldRecord,
     PartitionConfiguration,
     PartitionReference,
     PartitionSchedule,
@@ -514,25 +513,17 @@ def _samples(*, task_kind: TaskKind = TaskKind.REGRESSION) -> tuple[SampleRecord
 
 
 def _schedule() -> PartitionSchedule:
-    """Build a two-fold schedule with distinct training and testing groups."""
+    """Build two ordered membership masks with distinct training and testing groups."""
     return PartitionSchedule(
         reference=PartitionReference(
             partition_id=PartitionId("partition-a"),
             dataset_id=DatasetId("dataset-a"),
         ),
         configuration=PartitionConfiguration(method="k-fold", n_splits=2),
-        folds=(
-            FoldRecord(
-                fold_id=FoldId("fold-a"),
-                training_sample_ids=(SampleId("sample-1"), SampleId("sample-2")),
-                testing_sample_ids=(SampleId("sample-3"), SampleId("sample-4")),
-            ),
-            FoldRecord(
-                fold_id=FoldId("fold-b"),
-                training_sample_ids=(SampleId("sample-3"), SampleId("sample-4")),
-                testing_sample_ids=(SampleId("sample-1"), SampleId("sample-2")),
-            ),
-        ),
+        sample_id_map=tuple(sample.sample_id for sample in _samples()),
+        fold_id_map=(FoldId("fold-a"), FoldId("fold-b")),
+        training_sample_mask=np.array([[True, False], [True, False], [False, True], [False, True]], dtype=np.bool_),
+        testing_sample_mask=np.array([[False, True], [False, True], [True, False], [True, False]], dtype=np.bool_),
     )
 
 
@@ -1530,6 +1521,16 @@ def test_result_requires_every_fold_in_saved_order(predictions: tuple[Regression
     assert ("batches in schedule order" if len(predictions) != 2 else "fold_id") in str(error.value)
 
 
+def test_result_requires_testing_samples_in_dataset_order() -> None:
+    """Reject a prediction batch with the right members in the wrong order."""
+    first, second = _regression_predictions()
+    reordered = replace(first, sample_ids=first.sample_ids[::-1])
+    result = replace(_complete_result(), predictions=(reordered, second))
+
+    with pytest.raises(ValueError, match=r"sample_ids\[0\]"):
+        validate_attempt_result(result, parent=_parent(), schedule=_schedule(), samples=_samples())
+
+
 def test_classification_parent_rejects_regression_batches() -> None:
     """Enforce task-specific prediction type in both task directions."""
     with pytest.raises(ValueError, match="ClassificationPredictions"):
@@ -1707,9 +1708,10 @@ def test_blocked_ordinary_report_derives_completion_with_errors(scope: FailureSc
 def test_primary_failure_with_empty_testing_population(stage: str) -> None:
     """Derive primary failure from provenance even without unavailable prediction positions."""
     schedule = _schedule()
-    empty_fold = replace(schedule.folds[0], testing_sample_ids=())
-    schedule = replace(schedule, folds=(empty_fold, schedule.folds[1]))
-    empty_batch = RegressionPredictions(fold_id=empty_fold.fold_id, sample_ids=(), values=(), failure_ids=())
+    testing_sample_mask = schedule.testing_sample_mask.copy()
+    testing_sample_mask[:, 0] = False
+    schedule = replace(schedule, testing_sample_mask=testing_sample_mask)
+    empty_batch = RegressionPredictions(fold_id=schedule.fold_id_map[0], sample_ids=(), values=(), failure_ids=())
     result = replace(
         _validation_failed_result(),
         predictions=(empty_batch, _regression_predictions()[1]),

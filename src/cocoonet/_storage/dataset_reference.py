@@ -1,7 +1,6 @@
-"""Encode root dataset reference workbook rows."""
+"""Persist and validate root dataset references."""
 
 from collections.abc import Iterable, Iterator, Mapping
-from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import file_digest, sha256
@@ -15,9 +14,9 @@ from typing import BinaryIO, Literal
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 from numpy.typing import ArrayLike
-from openpyxl import Workbook, load_workbook
-from openpyxl.cell import WriteOnlyCell
 
 from cocoonet._contracts.data import FeatureValues, SampleRecord
 from cocoonet._contracts.identity import DatasetId, SampleId
@@ -68,23 +67,22 @@ def _encode_root_dataset_metadata(
     version: str,
     modified_at: datetime,
     original_dataset_sha256: str,
-) -> tuple[tuple[str, str | None], ...]:
-    """Encode root dataset configuration and provenance as workbook metadata rows."""
+) -> dict[str, str]:
+    """Encode root dataset configuration and provenance as Parquet metadata text."""
     if modified_at.utcoffset() is None:
         raise ValueError("Dataset metadata last_modified_datetime must include a timezone.")
 
-    return (
-        ("field", "value"),
-        ("dataset_id", configuration.dataset_id),
-        ("storage_schema_version", "1"),
-        ("cocoonet_version", version),
-        ("last_modified_datetime", modified_at.astimezone(UTC).isoformat()),
-        ("input_kind", configuration.input_kind),
-        ("task_kind", configuration.task_kind),
-        ("feature_float_precision", configuration.floating_precision),
-        ("shape", str(configuration.shape) if configuration.shape is not None else None),
-        ("original_dataset_sha256", original_dataset_sha256),
-    )
+    return {
+        "dataset_id": str(configuration.dataset_id),
+        "storage_schema_version": "1",
+        "cocoonet_version": version,
+        "last_modified_datetime": modified_at.astimezone(UTC).isoformat(),
+        "input_kind": configuration.input_kind,
+        "task_kind": configuration.task_kind,
+        "feature_float_precision": configuration.floating_precision,
+        "shape": str(configuration.shape) if configuration.shape is not None else "",
+        "original_dataset_sha256": original_dataset_sha256,
+    }
 
 
 def _encode_root_inline_features(
@@ -211,24 +209,7 @@ def _derive_dataset_identity(
     return dataset_id, fingerprint
 
 
-def _discard_unfinished_dataset_worksheets(workbook: Workbook, error: BaseException, /) -> None:
-    """Remove temporary worksheets after a failed write and note cleanup errors."""
-    for sheet in workbook.worksheets:
-        # openpyxl removes these files during save and exposes no workbook abort API.
-        try:
-            writer = sheet._writer
-            if writer is None or not Path(writer.out).exists():
-                continue
-            with ExitStack() as cleanup:
-                cleanup.callback(writer.cleanup)
-                cleanup.callback(writer.close)
-                if not sheet.closed:
-                    sheet.close()
-        except Exception as cleanup_error:
-            error.add_note(f"Could not clean up worksheet {sheet.title!r}: {cleanup_error}")
-
-
-def _write_root_dataset_reference(
+def _write_root_dataset_reference_parquet(
     destination: BinaryIO,
     configuration: DatasetConfiguration,
     /,
@@ -239,46 +220,63 @@ def _write_root_dataset_reference(
     version: str,
     modified_at: datetime,
 ) -> None:
-    """Write the root dataset workbook to a caller-owned binary stream."""
-    worksheet_rows: dict[str, Iterable[tuple[str | int | float | None, ...]]] = {
-        "samples": _encode_root_dataset_samples(configuration.records, sources=sources),
-        "metadata": _encode_root_dataset_metadata(
-            configuration,
-            version=version,
-            modified_at=modified_at,
-            original_dataset_sha256=original_dataset_sha256,
-        ),
-        "original_sources": _encode_root_original_sources(sources, source_metadata=source_metadata),
-    }
-    if configuration.input_kind == "inline" and configuration.configuration_source is None:
-        schema = configuration.schema
-        if not isinstance(schema, InlineDatasetSchema):
-            raise ValueError("An inline dataset workbook requires an inline dataset schema.")
-        worksheet_rows["inline_features"] = _encode_root_inline_features(
-            configuration.records, feature_columns=schema.feature_columns
-        )
+    """Write the contracted root dataset Parquet table to a caller-owned stream."""
+    metadata = _encode_root_dataset_metadata(
+        configuration,
+        version=version,
+        modified_at=modified_at,
+        original_dataset_sha256=original_dataset_sha256,
+    )
+    target_type = pa.string() if configuration.task_kind == "classification" else pa.float64()
+    original_source_type = pa.struct(
+        [
+            pa.field("source", pa.string()),
+            pa.field("size_bytes", pa.int64()),
+            pa.field("modified_time", pa.string()),
+            pa.field("sha256", pa.string()),
+        ]
+    )
+    fields = [
+        pa.field("sample_id", pa.string()),
+        pa.field("sample_label", pa.string()),
+        pa.field("target", target_type),
+        pa.field("group", pa.string()),
+        pa.field("train_mask", pa.int8()),
+        pa.field("test_mask", pa.int8()),
+        pa.field("source", pa.string()),
+        pa.field("original_sources", original_source_type),
+    ]
 
-    workbook = Workbook(write_only=True)
-    try:
-        # Force text cells so Excel preserves labels that resemble formulas or errors.
-        for name, rows in worksheet_rows.items():
-            sheet = workbook.create_sheet(name)
-            for row in rows:
-                cells = []
-                for value in row:
-                    if isinstance(value, str):
-                        cell = WriteOnlyCell(sheet, value=value)
-                        cell.data_type = "s"
-                        cells.append(cell)
-                    else:
-                        cells.append(value)
-                sheet.append(cells)
-        workbook.save(destination)
-    except BaseException as error:
-        _discard_unfinished_dataset_worksheets(workbook, error)
-        raise
-    finally:
-        workbook.close()
+    feature_rows: Iterator[tuple[str, ...]] | None = None
+    feature_columns: tuple[str, ...] = ()
+    if configuration.input_kind == "inline" and configuration.configuration_source is None:
+        inline_schema = configuration.schema
+        if not isinstance(inline_schema, InlineDatasetSchema):
+            raise ValueError("An inline dataset reference requires an inline dataset schema.")
+        feature_columns = inline_schema.feature_columns
+        feature_rows = _encode_root_inline_features(configuration.records, feature_columns=feature_columns)
+        next(feature_rows)
+        fields.append(pa.field("inline_features", pa.struct([pa.field(name, pa.string()) for name in feature_columns])))
+
+    # Source mappings can have a different insertion order from the dataset records.
+    original_rows = _encode_root_original_sources(sources, source_metadata=source_metadata)
+    _, *source_fields = map(str, next(original_rows))
+    originals = {str(sample_id): dict(zip(source_fields, values, strict=True)) for sample_id, *values in original_rows}
+
+    # Both sample and feature encoders traverse the same dataset records in order.
+    sample_rows = _encode_root_dataset_samples(configuration.records, sources=sources)
+    sample_fields = tuple(map(str, next(sample_rows)))
+    rows: list[dict[str, object]] = []
+    for values in sample_rows:
+        row: dict[str, object] = dict(zip(sample_fields, values, strict=True))
+        row["original_sources"] = originals.get(str(values[0]))
+        if feature_rows is not None:
+            _, *features = next(feature_rows)
+            row["inline_features"] = dict(zip(feature_columns, features, strict=True))
+        rows.append(row)
+
+    table = pa.Table.from_pylist(rows, schema=pa.schema(fields, metadata=metadata))
+    pq.write_table(table, destination)
 
 
 def _publish_root_dataset_reference(
@@ -291,8 +289,10 @@ def _publish_root_dataset_reference(
     original_dataset_sha256: str,
     replace: bool = False,
 ) -> None:
-    """Atomically publish or explicitly replace the root dataset reference workbook."""
+    """Atomically publish or explicitly replace a root dataset reference as Parquet."""
     validate_declared_types(replace, expected_type=bool, field="replace")
+    if path.suffix.casefold() != ".parquet":
+        raise ValueError("Root dataset reference paths must use the '.parquet' suffix.")
     if path.is_symlink() or (path.exists() and not replace):
         raise ValueError(f"Root dataset reference already exists: {str(path)!r}.")
 
@@ -301,7 +301,7 @@ def _publish_root_dataset_reference(
     staging = staged_file_path(path).open("xb")
     try:
         with staging:
-            _write_root_dataset_reference(
+            _write_root_dataset_reference_parquet(
                 staging,
                 configuration,
                 sources=sources,
@@ -565,7 +565,7 @@ def _decode_root_dataset_identity(metadata: Mapping[str, str], /) -> tuple[Datas
 
 @dataclass(frozen=True, slots=True)
 class _StoredRootDatasetReference:
-    """Hold the validated contents of a root dataset reference workbook."""
+    """Hold the validated contents of a root dataset reference."""
 
     dataset_id: DatasetId
     original_dataset_sha256: str
@@ -590,87 +590,149 @@ def _validate_root_dataset_integrity(
     seen: set[str] = set()
     for label in sample_labels:
         if label in seen:
-            raise ValueError(f"Duplicate sample_label {label!r} in the root dataset workbook.")
+            raise ValueError(f"Duplicate sample_label {label!r} in the root dataset reference.")
         seen.add(label)
 
     if feature_columns and shape is not None and prod(shape) != len(feature_columns):
         raise ValueError("Inline dataset shape must match the number of feature columns.")
 
 
-def _load_root_dataset_reference(path: Path, /) -> _StoredRootDatasetReference:
-    """Read and validate the saved root dataset reference without opening its original sources."""
-    workbook = load_workbook(path, read_only=True, keep_links=False)
-    try:
-        required_sheets = {"samples", "metadata", "original_sources"}
-        sheets = set(workbook.sheetnames)
-        if sheets not in (required_sheets, required_sheets | {"inline_features"}):
-            raise ValueError("Root dataset workbook has invalid worksheet names.")
+def _read_root_dataset_reference_parquet(path: Path, /) -> tuple[pa.Table, dict[str, str]]:
+    """Read root Parquet data after validating file metadata and column layout."""
+    with pq.ParquetFile(path) as parquet:
+        schema = parquet.schema_arrow
 
-        metadata_rows = workbook["metadata"].iter_rows(values_only=True)
+        # Validate metadata and field types before reading the sample data.
         metadata = _decode_root_dataset_metadata(
-            next(metadata_rows, ()),
-            tuple(metadata_rows),
+            ("field", "value"),
+            tuple((key.decode("utf-8"), value.decode("utf-8")) for key, value in (schema.metadata or {}).items()),
             expected_version=current_compatibility_metadata().cocoonet_version,
         )
-        dataset_id, fingerprint = _decode_root_dataset_identity(metadata)
-        input_kind, task_kind, precision, shape = _decode_root_dataset_settings(metadata)
+        target_type = {"classification": pa.string(), "regression": pa.float64()}.get(metadata["task_kind"])
+        if target_type is None:
+            raise ValueError("Root dataset metadata task_kind must be 'regression' or 'classification'.")
 
-        sample_rows = workbook["samples"].iter_rows(values_only=True)
-        samples = _decode_root_dataset_samples(next(sample_rows, ()), tuple(sample_rows), task_kind=task_kind)
-        sources = {sample_id: source for sample_id, _, _, _, _, _, source in samples if source is not None}
-
-        # File-backed samples each need a source. File-based inline samples share the configuration file.
-        if (input_kind == "file" or sources) and len(sources) != len(samples):
-            raise ValueError("Root dataset workbook must provide a source for every file-based sample.")
-        if input_kind == "inline" and len(set(sources.values())) > 1:
-            raise ValueError("File-based inline samples must share one configuration source.")
-        if any(not source.is_absolute() for source in sources.values()):
-            raise ValueError("Root dataset workbook sources must be absolute paths.")
-
-        original_rows = workbook["original_sources"].iter_rows(values_only=True)
-        original_sources = _decode_root_original_sources(next(original_rows, ()), tuple(original_rows), sources=sources)
-
-        needs_inline_features = input_kind == "inline" and not sources
-        if ("inline_features" in sheets) != needs_inline_features:
-            raise ValueError("The inline_features sheet is required exactly for inline Python-table input.")
-
-        feature_columns: tuple[str, ...] = ()
-        inline_features: Mapping[SampleId, FeatureValues] = {}
-        if needs_inline_features:
-            feature_rows = workbook["inline_features"].iter_rows(values_only=True)
-            header, rows = next(feature_rows, ()), tuple(feature_rows)
-            sample_ids = tuple(sample[0] for sample in samples)
-            match precision:
-                case "float16":
-                    feature_columns, inline_features = _decode_root_inline_features(
-                        header, rows, sample_ids=sample_ids, scalar_type=np.float16
-                    )
-                case "float32":
-                    feature_columns, inline_features = _decode_root_inline_features(
-                        header, rows, sample_ids=sample_ids, scalar_type=np.float32
-                    )
-                case "float64":
-                    feature_columns, inline_features = _decode_root_inline_features(
-                        header, rows, sample_ids=sample_ids, scalar_type=np.float64
-                    )
-
-        _validate_root_dataset_integrity(
-            (sample[1] for sample in samples), shape=shape, feature_columns=feature_columns
+        original_source_type = pa.struct(
+            [
+                pa.field("source", pa.string()),
+                pa.field("size_bytes", pa.int64()),
+                pa.field("modified_time", pa.string()),
+                pa.field("sha256", pa.string()),
+            ]
         )
-        return _StoredRootDatasetReference(
-            dataset_id=dataset_id,
-            original_dataset_sha256=fingerprint,
-            input_kind=input_kind,
-            task_kind=task_kind,
-            floating_precision=precision,
-            shape=shape,
-            samples=samples,
-            original_sources=original_sources,
-            inline_feature_columns=feature_columns,
-            inline_features=inline_features,
+        sample_fields = {
+            "sample_id": pa.string(),
+            "sample_label": pa.string(),
+            "target": target_type,
+            "group": pa.string(),
+            "train_mask": pa.int8(),
+            "test_mask": pa.int8(),
+            "source": pa.string(),
+            "original_sources": original_source_type,
+        }
+        base_names = list(sample_fields)
+        has_features = schema.names == [*base_names, "inline_features"]
+        if schema.names != base_names and not has_features:
+            raise ValueError("Root dataset Parquet table has invalid column names or order.")
+        if schema.types[: len(base_names)] != list(sample_fields.values()):
+            raise ValueError("Root dataset Parquet table has invalid sample or original-source column types.")
+
+        if has_features:
+            feature_type = schema.field("inline_features").type
+            if not pa.types.is_struct(feature_type) or feature_type.num_fields == 0:
+                raise ValueError("Root dataset inline_features must be a nonempty struct.")
+            expected_features = pa.struct(
+                [pa.field(f"x{index}", pa.string()) for index in range(1, feature_type.num_fields + 1)]
+            )
+            if feature_type != expected_features:
+                raise ValueError("Root dataset inline_features must contain consecutive text fields starting at x1.")
+
+        table = parquet.read()
+
+    # Missing paths or provenance are permitted here. The semantic reader checks their associations.
+    required_values = base_names[:-2]
+    if has_features:
+        required_values.append("inline_features")
+    if any(table[name].null_count for name in required_values):
+        raise ValueError("Root dataset Parquet table has null values in required columns.")
+
+    return table, metadata
+
+
+def _load_root_dataset_reference(path: Path, /) -> _StoredRootDatasetReference:
+    """Load and validate a Parquet dataset reference without opening its original sources."""
+    table, metadata = _read_root_dataset_reference_parquet(path)
+    dataset_id, fingerprint = _decode_root_dataset_identity(metadata)
+    input_kind, task_kind, precision, shape = _decode_root_dataset_settings(metadata)
+
+    # The layout reader has already checked the seven ordered sample columns.
+    sample_fields = tuple(table.column_names[:7])
+    sample_rows = tuple(zip(*(table[name].to_pylist() for name in sample_fields), strict=True))
+    if any(row[-1] == "" for row in sample_rows):
+        raise ValueError("Root dataset Parquet sources must be paths or null.")
+    samples = _decode_root_dataset_samples(sample_fields, sample_rows, task_kind=task_kind)
+    sources = {sample_id: source for sample_id, _, _, _, _, _, source in samples if source is not None}
+
+    # File-backed samples each need a source, and inline files share one configuration source.
+    if (input_kind == "file" or sources) and len(sources) != len(samples):
+        raise ValueError("Root dataset Parquet table must provide a source for every file-based sample.")
+    if input_kind == "inline" and len(set(sources.values())) > 1:
+        raise ValueError("File-based inline samples must share one configuration source.")
+    if any(not source.is_absolute() for source in sources.values()):
+        raise ValueError("Root dataset Parquet sources must be absolute paths.")
+
+    # Bind each non-null provenance record to the sample on the same row.
+    original_fields = ("source", "size_bytes", "modified_time", "sha256")
+    original_rows = tuple(
+        (sample[0], *(original[name] for name in original_fields))
+        for sample, original in zip(samples, table["original_sources"].to_pylist(), strict=True)
+        if original is not None
+    )
+    original_sources = _decode_root_original_sources(("sample_id", *original_fields), original_rows, sources=sources)
+
+    needs_inline_features = input_kind == "inline" and not sources
+    if ("inline_features" in table.column_names) != needs_inline_features:
+        raise ValueError("The inline_features column is required exactly for inline Python-table input.")
+
+    feature_columns: tuple[str, ...] = ()
+    inline_features: Mapping[SampleId, FeatureValues] = {}
+    if needs_inline_features:
+        # Reuse the decimal decoder with the precision saved in the file metadata.
+        feature_column = table["inline_features"]
+        feature_columns = tuple(field.name for field in feature_column.type)
+        header = ("sample_id", *feature_columns)
+        sample_ids = tuple(sample[0] for sample in samples)
+        rows = tuple(
+            (sample_id, *(features[name] for name in feature_columns))
+            for sample_id, features in zip(sample_ids, feature_column.to_pylist(), strict=True)
         )
-    finally:
-        workbook.close()
+        match precision:
+            case "float16":
+                feature_columns, inline_features = _decode_root_inline_features(
+                    header, rows, sample_ids=sample_ids, scalar_type=np.float16
+                )
+            case "float32":
+                feature_columns, inline_features = _decode_root_inline_features(
+                    header, rows, sample_ids=sample_ids, scalar_type=np.float32
+                )
+            case "float64":
+                feature_columns, inline_features = _decode_root_inline_features(
+                    header, rows, sample_ids=sample_ids, scalar_type=np.float64
+                )
+
+    _validate_root_dataset_integrity((sample[1] for sample in samples), shape=shape, feature_columns=feature_columns)
+    return _StoredRootDatasetReference(
+        dataset_id=dataset_id,
+        original_dataset_sha256=fingerprint,
+        input_kind=input_kind,
+        task_kind=task_kind,
+        floating_precision=precision,
+        shape=shape,
+        samples=samples,
+        original_sources=original_sources,
+        inline_feature_columns=feature_columns,
+        inline_features=inline_features,
+    )
 
 
 def _prepare_root_dataset_registration(
@@ -683,7 +745,7 @@ def _prepare_root_dataset_registration(
     shape: tuple[int, ...] | None,
     floating_precision: FloatingPrecision,
 ) -> tuple[DatasetConfiguration, dict[SampleId, Path], dict[Path, tuple[int, int, str]], str]:
-    """Prepare a validated dataset and its workbook provenance before publication."""
+    """Prepare a validated dataset and its provenance before publication."""
     configuration_source = resolve_physical_path(source) if isinstance(source, (str, PathLike)) else None
     acquired = read_dataset_source(source if configuration_source is None else configuration_source)
     table, schema = standardize_dataset_source(
@@ -704,7 +766,7 @@ def _prepare_root_dataset_registration(
             shape=parsed_shape,
         )
 
-    # Reuse the same inspected originals for identity derivation and workbook provenance.
+    # Reuse the same inspected originals for identity derivation and saved provenance.
     originals = _collect_original_sources(physical_sources, configuration_source=configuration_source)
     dataset_id, fingerprint = _derive_dataset_identity(
         originals, python_table=table if configuration_source is None else None
@@ -735,12 +797,12 @@ def _publish_root_dataset_registration(
     replace: bool,
 ) -> None:
     """Publish a dataset and clear its dependent split with rollback on publication failure."""
-    split = layout.partition_schedules_xlsx
+    split = layout.partition_schedules_parquet
     has_split = split.exists()
     if split.is_symlink() or (has_split and not split.is_file()):
-        raise ValueError(f"Active partition workbook must be a regular file: {str(split)!r}.")
+        raise ValueError(f"Active partition schedule must be a regular file: {str(split)!r}.")
     if has_split and not replace:
-        raise ValueError(f"Active partition workbook already exists: {str(split)!r}.")
+        raise ValueError(f"Active partition schedule already exists: {str(split)!r}.")
 
     # Keep a reversible copy of the authoritative split path until dataset publication succeeds.
     backup_directory = (
@@ -758,7 +820,7 @@ def _publish_root_dataset_registration(
         if backup is not None:
             split.rename(backup)
         _publish_root_dataset_reference(
-            layout.root_data_reference_xlsx,
+            layout.root_data_reference_parquet,
             configuration,
             sources=sources,
             source_metadata=source_metadata,
@@ -771,7 +833,7 @@ def _publish_root_dataset_registration(
                 backup.rename(split)
             except OSError as restore_error:
                 backup_directory = None
-                error.add_note(f"Could not restore the partition workbook from {str(backup)!r}: {restore_error}")
+                error.add_note(f"Could not restore the partition schedule from {str(backup)!r}: {restore_error}")
         raise
     finally:
         if backup_directory is not None:

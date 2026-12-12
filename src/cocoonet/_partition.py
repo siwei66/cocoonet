@@ -2,15 +2,15 @@
 
 from ast import literal_eval
 from collections import Counter
-from collections.abc import Iterable
 from fractions import Fraction
 from itertools import product
+from json import loads
 from math import ceil, floor, fsum
-from random import Random
 from typing import get_args
 
+import numpy as np
+
 from cocoonet._contracts.data import (
-    FoldRecord,
     PartitionConfiguration,
     PartitionReference,
     PartitionSchedule,
@@ -84,17 +84,18 @@ def validate_partition_configuration(configuration: PartitionConfiguration, /) -
 
 @validate_args
 def _decode_partition_configuration(method_text: str, params_text: str, /) -> PartitionConfiguration:
-    """Decode saved method parameters and validate their applicability to the method."""
+    """Decode saved split parameters and worker shuffle settings."""
     methods: tuple[ValidationMethod, ...] = get_args(ValidationMethod.__value__)
     method = next((name for name in methods if name == method_text), None)
     if method is None:
         raise ValueError(f"Unknown partition validation method: {method_text!r}.")
 
-    # The workbook stores the public parameter forms as text literals.
+    # Keep the existing literal forms and use JSON objects for extended settings.
+    structured = params_text.lstrip().startswith("{")
     try:
-        params: object = literal_eval(params_text) if params_text else None
+        params: object = loads(params_text) if structured else literal_eval(params_text) if params_text else None
     except (SyntaxError, ValueError) as error:
-        raise ValueError("Invalid validation_method_params literal.") from error
+        raise ValueError("Invalid validation_method_params literal or JSON object.") from error
 
     match params:
         case None:
@@ -105,8 +106,29 @@ def _decode_partition_configuration(method_text: str, params_text: str, /) -> Pa
             isinstance(params, tuple) and type(train_size) is not bool and type(test_size) is not bool
         ):
             configuration = PartitionConfiguration(method=method, train_size=train_size, test_size=test_size)
+        case {
+            "n_splits": (int() | None) as saved_n_splits,
+            "train_size": (int() | float() | None) as saved_train_size,
+            "test_size": (int() | float() | None) as saved_test_size,
+            "shuffle": bool() as shuffle,
+            "random_state": (int() | None) as random_state,
+            **extra_fields,
+        } if (
+            structured and not extra_fields
+        ):
+            configuration = PartitionConfiguration(
+                method=method,
+                n_splits=saved_n_splits,
+                train_size=saved_train_size,
+                test_size=saved_test_size,
+                shuffle=shuffle,
+                random_state=random_state,
+            )
         case _:
-            raise ValueError("validation_method_params must be omitted, an integer, or a numeric size tuple.")
+            raise ValueError(
+                "validation_method_params must be omitted, an integer, a numeric size tuple, "
+                "or a JSON object with the declared split and shuffle fields."
+            )
 
     validate_partition_configuration(configuration)
     return configuration
@@ -125,7 +147,7 @@ def validate_realized_partition_schedule(
     schedule : PartitionSchedule
         Candidate schedule produced by realization or read from storage.
     samples : tuple[SampleRecord, ...]
-        Standardized sample records for the active dataset.
+        Standardized sample records in the order used by the mask rows.
 
     Raises
     ------
@@ -137,17 +159,22 @@ def validate_realized_partition_schedule(
 
     Notes
     -----
-    The minimums apply to the final saved memberships for every split method.
-
+    Count true entries in each training and testing mask column after shared
+    validation. The minimums apply to every realized or loaded fold.
     Node usage scope: Root - Checks fold populations before accepting a realized or loaded schedule.
     """
     validate_partition_schedule(schedule, samples=samples)
 
-    for index, fold in enumerate(schedule.folds):
-        if len(fold.training_sample_ids) < 2:
-            raise ValueError(f"folds[{index}] must have at least two training samples.")
-        if not fold.testing_sample_ids:
-            raise ValueError(f"folds[{index}] must have at least one testing sample.")
+    # Count selected rows independently in each fold column.
+    training_counts = schedule.training_sample_mask.sum(axis=0)
+    testing_counts = schedule.testing_sample_mask.sum(axis=0)
+    for fold_id, training_count, testing_count in zip(
+        schedule.fold_id_map, training_counts, testing_counts, strict=True
+    ):
+        if training_count < 2:
+            raise ValueError(f"Fold {fold_id!r} must have at least two training samples.")
+        if testing_count < 1:
+            raise ValueError(f"Fold {fold_id!r} must have at least one testing sample.")
 
 
 def _holdout_indices(
@@ -424,14 +451,14 @@ def realize_partition_schedule(
     samples: tuple[SampleRecord, ...],
     search_limit: int = 10000,
 ) -> PartitionSchedule:
-    """Realize ordered eligible fold memberships for a root dataset.
+    """Realize training and testing membership masks for a root dataset.
 
     Parameters
     ----------
     reference : PartitionReference
         Dataset and partition identities assigned by the root.
     configuration : PartitionConfiguration
-        Split method, optional sizes or fold count, and shuffle settings.
+        Split method, optional sizes or fold count, and worker shuffle settings.
     samples : tuple[SampleRecord, ...]
         Standardized samples in dataset row order.
     search_limit : int, default=10000
@@ -442,7 +469,8 @@ def realize_partition_schedule(
     Returns
     -------
     PartitionSchedule
-        Validated memberships with one-based fold IDs in realization order.
+        Validated Boolean masks with dataset records on the row axis and
+        one-based fold IDs in realization order on the column axis.
 
     Raises
     ------
@@ -457,8 +485,8 @@ def realize_partition_schedule(
     for group methods. Training and testing eligibility are established
     separately before allocation. A held-out unit is excluded from all
     training membership for that fold. Realized folds must have at least
-    two training samples and one testing sample.
-
+    two training samples and one testing sample. The worker applies
+    configured shuffling when consuming the selected populations.
     Node usage scope: Root - Realizes authoritative fold memberships before persistence.
     """
     validate_declared_types(search_limit, expected_type=int, field="search_limit")
@@ -475,14 +503,10 @@ def realize_partition_schedule(
         validate_sample_record(sample)
         units.setdefault(sample.group if grouped else index, []).append(sample)
 
-    ordered = list(units.values())
-    if configuration.shuffle:
-        Random(configuration.random_state).shuffle(ordered)
-
     # Keep unit identities shared across the two eligible pools.
     training: _EligibleUnits = {}
     testing: _EligibleUnits = {}
-    for index, unit in enumerate(ordered):
+    for index, unit in enumerate(units.values()):
         train_samples = tuple(sample for sample in unit if sample.train_mask == 1)
         test_samples = tuple(sample for sample in unit if sample.test_mask == 1)
         if train_samples:
@@ -490,22 +514,33 @@ def realize_partition_schedule(
         if test_samples:
             testing[index] = test_samples
 
-    pairs: Iterable[tuple[tuple[int, ...], tuple[int, ...]]]
+    pairs: tuple[tuple[tuple[int, ...], tuple[int, ...]], ...]
     if method in ("train-test-split", "group-train-test-split"):
         pairs = (_holdout_indices(training, testing, configuration),)
     else:
         blocks = _cross_validation_test_blocks(training, testing, configuration, search_limit=search_limit)
-        pairs = ((tuple(index for index in training if index not in block), tuple(sorted(block))) for block in blocks)
-
-    # Save the selected samples in unit order and validate final sample counts and associations.
-    folds = tuple(
-        FoldRecord(
-            fold_id=FoldId(str(number)),
-            training_sample_ids=tuple(sample.sample_id for index in train_indices for sample in training[index]),
-            testing_sample_ids=tuple(sample.sample_id for index in test_indices for sample in testing[index]),
+        pairs = tuple(
+            (tuple(index for index in training if index not in block), tuple(sorted(block))) for block in blocks
         )
-        for number, (train_indices, test_indices) in enumerate(pairs, start=1)
+
+    # Write unit selections back to the original dataset rows, including interleaved groups.
+    sample_id_map = tuple(sample.sample_id for sample in samples)
+    sample_rows = {sample_id: row for row, sample_id in enumerate(sample_id_map)}
+    training_sample_mask = np.zeros((len(samples), len(pairs)), dtype=np.bool_)
+    testing_sample_mask = np.zeros_like(training_sample_mask)
+    for column, (train_indices, test_indices) in enumerate(pairs):
+        train_rows = [sample_rows[sample.sample_id] for index in train_indices for sample in training[index]]
+        test_rows = [sample_rows[sample.sample_id] for index in test_indices for sample in testing[index]]
+        training_sample_mask[train_rows, column] = True
+        testing_sample_mask[test_rows, column] = True
+
+    schedule = PartitionSchedule(
+        reference=reference,
+        configuration=configuration,
+        sample_id_map=sample_id_map,
+        fold_id_map=tuple(FoldId(str(number)) for number in range(1, len(pairs) + 1)),
+        training_sample_mask=training_sample_mask,
+        testing_sample_mask=testing_sample_mask,
     )
-    schedule = PartitionSchedule(reference=reference, configuration=configuration, folds=folds)
     validate_realized_partition_schedule(schedule, samples=samples)
     return schedule

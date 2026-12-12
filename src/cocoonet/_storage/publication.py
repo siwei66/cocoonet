@@ -97,8 +97,8 @@ def publish_staged_file(
         appending ``.partial``.
     replace
         Whether to replace an existing final ``execution_state.csv``,
-        ``partition_schedules.xlsx``, ``root_data_reference.xlsx``, or
-        ``transfer_manifest.csv``.
+        ``partition_schedules.parquet``, ``root_data_reference.parquet``,
+        or ``transfer_manifest.csv``.
 
     Raises
     ------
@@ -117,8 +117,7 @@ def publish_staged_file(
     The caller must finish writing and close the staging file before calling
     this function. Immutable publication uses one same-directory rename after
     confirming that no final entry exists. Mutable replacement is restricted
-    to ``execution_state.csv``, ``partition_schedules.xlsx``,
-    ``root_data_reference.xlsx``, and ``transfer_manifest.csv``.
+    to the authoritative filenames listed under ``replace``.
 
     Node usage scope: Shared - Used by root and worker file publication.
     """
@@ -129,13 +128,13 @@ def publish_staged_file(
 
     if replace and final.name not in (
         "execution_state.csv",
-        "partition_schedules.xlsx",
-        "root_data_reference.xlsx",
+        "partition_schedules.parquet",
+        "root_data_reference.parquet",
         "transfer_manifest.csv",
     ):
         raise ValueError(
-            "replace=True is permitted only for execution_state.csv, partition_schedules.xlsx, "
-            f"root_data_reference.xlsx, or transfer_manifest.csv; got {str(final)!r}."
+            "replace=True is permitted only for execution_state.csv, partition_schedules.parquet, "
+            f"root_data_reference.parquet, or transfer_manifest.csv; got {str(final)!r}."
         )
 
     if staging.is_symlink():

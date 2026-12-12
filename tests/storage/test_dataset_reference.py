@@ -9,9 +9,9 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
-from openpyxl import Workbook, load_workbook
-from openpyxl.worksheet._writer import ALL_TEMP_FILES
 
 from cocoonet._contracts.data import FeatureValues, PartitionConfiguration, PartitionReference, SampleRecord
 from cocoonet._contracts.identity import DatasetId, PartitionId, SampleId, TargetValue
@@ -33,7 +33,6 @@ from cocoonet._storage.dataset_reference import (
     _decode_root_original_sources,
     _derive_dataset_identity,
     _derive_file_dataset_id,
-    _discard_unfinished_dataset_worksheets,
     _encode_root_dataset_metadata,
     _encode_root_dataset_samples,
     _encode_root_inline_features,
@@ -45,8 +44,10 @@ from cocoonet._storage.dataset_reference import (
     _prepare_root_dataset_registration,
     _publish_root_dataset_reference,
     _publish_root_dataset_registration,
-    _write_root_dataset_reference,
+    _read_root_dataset_reference_parquet,
+    _write_root_dataset_reference_parquet,
 )
+from cocoonet._storage.metadata import current_compatibility_metadata
 from cocoonet._storage.partition_schedule import persist_partition_schedule
 from cocoonet._storage.paths import build_root_storage_layout
 
@@ -111,33 +112,32 @@ def metadata_configuration() -> DatasetConfiguration:
     )
 
 
-@pytest.mark.parametrize(("shape", "shape_cell"), [(None, None), ((2, 3), "(2, 3)")])
+@pytest.mark.parametrize(("shape", "shape_text"), [(None, ""), ((2, 3), "(2, 3)")])
 def test_encode_root_dataset_metadata(
     metadata_configuration: DatasetConfiguration,
     shape: tuple[int, ...] | None,
-    shape_cell: str | None,
+    shape_text: str,
 ) -> None:
-    """Serialize all metadata fields with UTC time and the contracted shape cell."""
+    """Encode all metadata fields as text with UTC time and the contracted shape value."""
     fingerprint = "a" * 64
-    rows = _encode_root_dataset_metadata(
+    metadata = _encode_root_dataset_metadata(
         replace(metadata_configuration, shape=shape),
         version="0.3.0",
         modified_at=datetime(2026, 12, 6, 8, tzinfo=timezone(timedelta(hours=8))),
         original_dataset_sha256=fingerprint,
     )
 
-    assert rows == (
-        ("field", "value"),
-        ("dataset_id", "0123456789ab"),
-        ("storage_schema_version", "1"),
-        ("cocoonet_version", "0.3.0"),
-        ("last_modified_datetime", "2026-12-06T00:00:00+00:00"),
-        ("input_kind", "inline"),
-        ("task_kind", "regression"),
-        ("feature_float_precision", "float32"),
-        ("shape", shape_cell),
-        ("original_dataset_sha256", fingerprint),
-    )
+    assert metadata == {
+        "dataset_id": "0123456789ab",
+        "storage_schema_version": "1",
+        "cocoonet_version": "0.3.0",
+        "last_modified_datetime": "2026-12-06T00:00:00+00:00",
+        "input_kind": "inline",
+        "task_kind": "regression",
+        "feature_float_precision": "float32",
+        "shape": shape_text,
+        "original_dataset_sha256": fingerprint,
+    }
 
 
 def test_encode_root_dataset_metadata_rejects_naive_timestamp(
@@ -459,36 +459,57 @@ def test_derive_dataset_identity_uses_full_fingerprint_for_python_table(
     assert dataset_id == DatasetId(expected[:12])
 
 
-@pytest.mark.parametrize("python_input", [False, True])
-def test_write_root_dataset_reference(
+@pytest.mark.parametrize("source_kind", ["inline-python", "inline-file", "file"])
+def test_write_root_dataset_reference_parquet(
     tmp_path: Path,
     metadata_configuration: DatasetConfiguration,
-    python_input: bool,
+    source_kind: str,
 ) -> None:
-    """Write contracted sheets and preserve formula-like text as literal text."""
-    sample = SampleRecord(
-        sample_id=SampleId("1"),
+    """Write typed sample rows, associated provenance, and root file metadata."""
+    python_input = source_kind == "inline-python"
+    file_input = source_kind == "file"
+    configuration_source = None if python_input else tmp_path / "input.csv"
+    first_path = tmp_path / "first.npy"
+    second_path = tmp_path / "second.npy"
+
+    first = SampleRecord(
+        sample_id=SampleId("2"),
         sample_label="=oak",
         group="woods",
         train_mask=1,
         test_mask=0,
-        target="#N/A",
-        sources=(np.float32(0.25),),
+        target=0.25 if python_input else "#N/A",
+        sources=str(first_path) if file_input else (np.float32(0.25),),
     )
-    source = tmp_path / "input.csv"
-    file_digest = "b" * 64
+    second = replace(
+        first,
+        sample_id=SampleId("1"),
+        sample_label="pine",
+        train_mask=0,
+        test_mask=1,
+        target=1.5 if python_input else "pine",
+        sources=str(second_path) if file_input else (np.float32(0.5),),
+    )
     configuration = replace(
         metadata_configuration,
-        task_kind="classification",
-        schema=InlineDatasetSchema(feature_columns=("x1",)),
-        configuration_source=None if python_input else source,
-        records=(sample,),
+        input_kind="file" if file_input else "inline",
+        task_kind="regression" if python_input else "classification",
+        schema=FileDatasetSchema() if file_input else InlineDatasetSchema(feature_columns=("x1",)),
+        configuration_source=configuration_source,
+        records=(first, second),
     )
-    sources = {} if python_input else {sample.sample_id: source}
-    source_metadata = {} if python_input else {source: (12, 1_000_000_123, file_digest)}
 
+    sources: dict[SampleId, Path] = {}
+    if file_input:
+        sources = {second.sample_id: second_path, first.sample_id: first_path}
+    elif configuration_source is not None:
+        sources = {second.sample_id: configuration_source, first.sample_id: configuration_source}
+
+    source_metadata = {
+        path: (size, 1_000_000_123, "b" * 64) for size, path in enumerate(dict.fromkeys(sources.values()), start=12)
+    }
     with BytesIO() as destination:
-        _write_root_dataset_reference(
+        _write_root_dataset_reference_parquet(
             destination,
             configuration,
             sources=sources,
@@ -498,90 +519,67 @@ def test_write_root_dataset_reference(
             modified_at=datetime(2026, 12, 6, tzinfo=timezone.utc),
         )
         destination.seek(0)
-        workbook = load_workbook(destination)
-        try:
-            expected_sheets = ["samples", "metadata", "original_sources"]
-            if python_input:
-                expected_sheets.append("inline_features")
-            assert workbook.sheetnames == expected_sheets
+        table = pq.ParquetFile(destination).read()
 
-            samples = workbook["samples"]
-            expected_source = None if python_input else str(source)
-            assert tuple(samples.values) == (
-                ("sample_id", "sample_label", "target", "group", "train_mask", "test_mask", "source"),
-                ("1", "=oak", "#N/A", "woods", 1, 0, expected_source),
-            )
-            assert samples["B2"].data_type == samples["C2"].data_type == "s"
-
-            metadata = dict(workbook["metadata"].values)
-            assert metadata["dataset_id"] == configuration.dataset_id
-            assert metadata["original_dataset_sha256"] == "a" * 64
-
-            originals = tuple(workbook["original_sources"].values)
-            assert originals[0] == ("sample_id", "source", "size_bytes", "modified_time", "sha256")
-            if python_input:
-                assert originals[1:] == ()
-                features = tuple(workbook["inline_features"].values)
-                assert features == (("sample_id", "x1"), ("1", "2.5e-01"))
-            else:
-                assert originals[1:] == (("1", str(source), 12, "1970-01-01T00:00:01.000000123+00:00", file_digest),)
-        finally:
-            workbook.close()
-
-
-def test_write_root_dataset_reference_cleans_up_after_encoding_failure(
-    metadata_configuration: DatasetConfiguration,
-) -> None:
-    """Remove temporary worksheet files when a feature row cannot be encoded."""
-    sample = SampleRecord(
-        sample_id=SampleId("1"),
-        sample_label="oak",
-        group="woods",
-        train_mask=1,
-        test_mask=1,
-        target=1.5,
-        sources=(np.float32(0.25),),
+    expected_columns = [
+        "sample_id",
+        "sample_label",
+        "target",
+        "group",
+        "train_mask",
+        "test_mask",
+        "source",
+        "original_sources",
+    ]
+    if python_input:
+        expected_columns.append("inline_features")
+    assert table.column_names == expected_columns
+    assert table.schema.field("target").type == (pa.float64() if python_input else pa.string())
+    assert table.schema.field("source").type == pa.string()
+    assert table.schema.field("train_mask").type == table.schema.field("test_mask").type == pa.int8()
+    assert table.schema.field("original_sources").type == pa.struct(
+        [
+            pa.field("source", pa.string()),
+            pa.field("size_bytes", pa.int64()),
+            pa.field("modified_time", pa.string()),
+            pa.field("sha256", pa.string()),
+        ]
     )
-    configuration = replace(
-        metadata_configuration,
-        schema=InlineDatasetSchema(feature_columns=("x1", "x2")),
-        records=(sample,),
-    )
-    temporary_files = set(ALL_TEMP_FILES)
 
-    with BytesIO() as destination:
-        with pytest.raises(ValueError, match="Inline features for sample '1' must match the feature columns"):
-            _write_root_dataset_reference(
-                destination,
-                configuration,
-                sources={},
-                source_metadata={},
-                original_dataset_sha256="a" * 64,
-                version="0.3.0",
-                modified_at=datetime(2026, 12, 6, tzinfo=timezone.utc),
-            )
+    metadata = table.schema.metadata
+    assert metadata is not None
+    assert metadata[b"dataset_id"] == b"0123456789ab"
+    assert metadata[b"shape"] == b""
+    assert metadata[b"original_dataset_sha256"] == b"a" * 64
 
-    assert set(ALL_TEMP_FILES) == temporary_files
+    rows = table.to_pylist()
+    assert [row["sample_id"] for row in rows] == ["2", "1"]
+    assert [row["sample_label"] for row in rows] == ["=oak", "pine"]
+    assert [row["target"] for row in rows] == [first.target, second.target]
+    assert [(row["train_mask"], row["test_mask"]) for row in rows] == [(1, 0), (0, 1)]
 
-
-def test_discard_unfinished_dataset_worksheets_preserves_error_without_writer() -> None:
-    """Keep the original error and attach a note if private cleanup is unavailable."""
-    workbook = Workbook()
-    error = ValueError("Original workbook encoding error.")
-    try:
-        _discard_unfinished_dataset_worksheets(workbook, error)
-    finally:
-        workbook.close()
-
-    assert any("Could not clean up worksheet" in note and "_writer" in note for note in getattr(error, "__notes__", ()))
+    if python_input:
+        assert table.schema.field("inline_features").type == pa.struct([pa.field("x1", pa.string())])
+        assert [row["inline_features"] for row in rows] == [{"x1": "2.5e-01"}, {"x1": "5e-01"}]
+        assert all(row["source"] is None and row["original_sources"] is None for row in rows)
+    else:
+        for row, sample in zip(rows, configuration.records, strict=True):
+            path = sources[sample.sample_id]
+            assert row["source"] == str(path)
+            assert row["original_sources"] == {
+                "source": str(path),
+                "size_bytes": source_metadata[path][0],
+                "modified_time": "1970-01-01T00:00:01.000000123+00:00",
+                "sha256": "b" * 64,
+            }
 
 
 def test_publish_root_dataset_reference(
     tmp_path: Path,
     metadata_configuration: DatasetConfiguration,
 ) -> None:
-    """Publish a readable workbook and consume the staging file."""
-    path = tmp_path / "root_data_reference.xlsx"
+    """Publish a readable reference and consume the staging file."""
+    path = tmp_path / "root_data_reference.parquet"
     configuration = replace(
         metadata_configuration,
         schema=InlineDatasetSchema(feature_columns=("x1",)),
@@ -602,15 +600,10 @@ def test_publish_root_dataset_reference(
         path, configuration, sources={}, source_metadata={}, original_dataset_sha256="a" * 64
     )
 
-    workbook = load_workbook(path, read_only=True)
-    try:
-        header, row = tuple(workbook["samples"].values)
-        assert header == ("sample_id", "sample_label", "target", "group", "train_mask", "test_mask", "source")
-        assert row + (None,) * max(0, len(header) - len(row)) == ("1", "oak", 1.5, "woods", 1, 1, None)
-        assert tuple(workbook["inline_features"].values)[1] == ("1", "2.5e-01")
-    finally:
-        workbook.close()
-    assert not path.with_suffix(".xlsx.partial").exists()
+    loaded = _load_root_dataset_reference(path)
+    assert loaded.samples == ((SampleId("1"), "oak", 1.5, "woods", 1, 1, None),)
+    assert loaded.inline_features == {SampleId("1"): (np.float32(0.25),)}
+    assert not path.with_suffix(".parquet.partial").exists()
 
 
 @pytest.mark.parametrize("occupied_stage", [False, True])
@@ -620,8 +613,8 @@ def test_publish_root_dataset_reference_preserves_occupied_paths(
     occupied_stage: bool,
 ) -> None:
     """Refuse an occupied destination or stage while preserving its bytes."""
-    path = tmp_path / "root_data_reference.xlsx"
-    staging = path.with_suffix(".xlsx.partial")
+    path = tmp_path / "root_data_reference.parquet"
+    staging = path.with_suffix(".parquet.partial")
     occupied = staging if occupied_stage else path
     occupied.write_bytes(b"existing content")
 
@@ -647,8 +640,8 @@ def test_publish_root_dataset_reference_replaces_only_after_encoding(
     metadata_configuration: DatasetConfiguration,
     fail_encoding: bool,
 ) -> None:
-    """Replace the workbook on success and preserve its bytes on encoding failure."""
-    path = tmp_path / "root_data_reference.xlsx"
+    """Replace the reference on success and preserve its bytes on encoding failure."""
+    path = tmp_path / "root_data_reference.parquet"
     sample = SampleRecord(
         sample_id=SampleId("1"),
         sample_label="oak",
@@ -683,26 +676,40 @@ def test_publish_root_dataset_reference_replaces_only_after_encoding(
         _publish_root_dataset_reference(
             path, candidate, sources={}, source_metadata={}, original_dataset_sha256="b" * 64, replace=True
         )
-        workbook = load_workbook(path, read_only=True)
-        try:
-            assert workbook["samples"]["B2"].value == "pine"
-        finally:
-            workbook.close()
+        loaded = _load_root_dataset_reference(path)
+        assert loaded.samples[0][1] == "pine"
 
+    assert not path.with_suffix(".parquet.partial").exists()
+
+
+def test_publish_root_dataset_reference_rejects_workbook_path(
+    tmp_path: Path,
+    metadata_configuration: DatasetConfiguration,
+) -> None:
+    """Reject a workbook destination before claiming a staging file."""
+    path = tmp_path / "root_data_reference.xlsx"
+
+    with pytest.raises(ValueError, match=r"must use the '\.parquet' suffix"):
+        _publish_root_dataset_reference(
+            path, metadata_configuration, sources={}, source_metadata={}, original_dataset_sha256="a" * 64
+        )
+
+    assert not path.exists()
     assert not path.with_suffix(".xlsx.partial").exists()
 
 
 @pytest.fixture
 def encoded_root_metadata(
     metadata_configuration: DatasetConfiguration,
-) -> tuple[tuple[str, str | None], ...]:
-    """Supply metadata rows from the root workbook encoder."""
-    return _encode_root_dataset_metadata(
+) -> tuple[tuple[str, str], ...]:
+    """Supply worksheet metadata rows for the existing decoder tests."""
+    metadata = _encode_root_dataset_metadata(
         metadata_configuration,
         version="0.3.0",
         modified_at=datetime(2026, 12, 6, tzinfo=timezone.utc),
         original_dataset_sha256="a" * 64,
     )
+    return (("field", "value"), *metadata.items())
 
 
 @pytest.mark.parametrize("blank_shape", [("shape",), ("shape", None)])
@@ -957,13 +964,186 @@ def test_decode_root_dataset_identity_rejects_invalid_values(
         _decode_root_dataset_identity(metadata)
 
 
+@pytest.mark.parametrize(
+    ("invalid", "expected_error"),
+    [
+        (None, None),
+        ("metadata", "exactly nine fields"),
+        ("column_order", "invalid column names or order"),
+        ("missing_column", "invalid column names or order"),
+        ("source_type", "invalid sample or original-source column types"),
+        ("feature_type", "must contain consecutive text fields"),
+        ("null_label", "null values in required columns"),
+    ],
+)
+def test_read_root_dataset_reference_parquet(
+    tmp_path: Path,
+    metadata_configuration: DatasetConfiguration,
+    invalid: str | None,
+    expected_error: str | None,
+) -> None:
+    """Accept the writer's layout and reject malformed Parquet metadata and columns."""
+    sample = SampleRecord(
+        sample_id=SampleId("1"),
+        sample_label="oak",
+        group="woods",
+        train_mask=1,
+        test_mask=0,
+        target=1.5,
+        sources=(np.float32(0.25),),
+    )
+    configuration = replace(
+        metadata_configuration,
+        schema=InlineDatasetSchema(feature_columns=("x1",)),
+        records=(sample,),
+    )
+    path = tmp_path / "root_data_reference.parquet"
+    with path.open("wb") as stream:
+        _write_root_dataset_reference_parquet(
+            stream,
+            configuration,
+            sources={},
+            source_metadata={},
+            original_dataset_sha256="a" * 64,
+            version=current_compatibility_metadata().cocoonet_version,
+            modified_at=datetime(2026, 12, 6, tzinfo=timezone.utc),
+        )
+
+    if expected_error is None:
+        table, metadata = _read_root_dataset_reference_parquet(path)
+        assert metadata["dataset_id"] == configuration.dataset_id
+        assert metadata["shape"] == ""
+        assert table["sample_id"].to_pylist() == ["1"]
+        assert table["original_sources"].to_pylist() == [None]
+        assert table["inline_features"].to_pylist() == [{"x1": "2.5e-01"}]
+        return
+
+    with pq.ParquetFile(path) as parquet:
+        table = parquet.read()
+
+    match invalid:
+        case "metadata":
+            table = table.replace_schema_metadata(None)
+        case "column_order":
+            names = table.column_names
+            table = table.select([names[1], names[0], *names[2:]])
+        case "missing_column":
+            table = table.drop_columns(["original_sources"])
+        case "source_type":
+            table = table.set_column(7, "original_sources", pa.array([None], type=pa.string()))
+        case "feature_type":
+            table = table.set_column(8, "inline_features", pa.array([{"x2": "0.25"}]))
+        case "null_label":
+            table = table.set_column(1, "sample_label", pa.array([None], type=pa.string()))
+
+    pq.write_table(table, path)
+    with pytest.raises(ValueError, match=expected_error):
+        _read_root_dataset_reference_parquet(path)
+
+
+@pytest.mark.parametrize(
+    ("source_kind", "invalid", "expected_error"),
+    [
+        ("inline-python", None, None),
+        ("inline-file", None, None),
+        ("file", None, None),
+        ("inline-python", "features", "inline_features column is required"),
+        ("inline-python", "decimal", "invalid decimal text"),
+        ("file", "provenance", "mismatched metadata digest"),
+    ],
+)
+def test_load_root_dataset_reference_parquet(
+    tmp_path: Path,
+    metadata_configuration: DatasetConfiguration,
+    source_kind: str,
+    invalid: str | None,
+    expected_error: str | None,
+) -> None:
+    """Recover saved samples and reject inconsistent features or provenance."""
+    python_input = source_kind == "inline-python"
+    file_input = source_kind == "file"
+    configuration_source = None if python_input else tmp_path / "input.csv"
+    file_source = tmp_path / "source.npy"
+    saved_source = file_source if file_input else configuration_source
+    sample_id = SampleId("1")
+    sample = SampleRecord(
+        sample_id=sample_id,
+        sample_label="oak",
+        group="woods",
+        train_mask=1,
+        test_mask=0,
+        target=1.5,
+        sources=str(file_source) if file_input else (np.float32(0.25),),
+    )
+    configuration = replace(
+        metadata_configuration,
+        input_kind="file" if file_input else "inline",
+        schema=FileDatasetSchema() if file_input else InlineDatasetSchema(feature_columns=("x1",)),
+        configuration_source=configuration_source,
+        shape=(1,),
+        records=(sample,),
+    )
+    digest = sha256(b"12:1000000123").hexdigest()
+    sources = {} if saved_source is None else {sample_id: saved_source}
+    source_metadata = {} if saved_source is None else {saved_source: (12, 1_000_000_123, digest)}
+    path = tmp_path / "root_data_reference.parquet"
+
+    with path.open("wb") as stream:
+        _write_root_dataset_reference_parquet(
+            stream,
+            configuration,
+            sources=sources,
+            source_metadata=source_metadata,
+            original_dataset_sha256="a" * 64,
+            version=current_compatibility_metadata().cocoonet_version,
+            modified_at=datetime(2026, 12, 6, tzinfo=timezone.utc),
+        )
+
+    if expected_error is not None:
+        with pq.ParquetFile(path) as parquet:
+            table = parquet.read()
+        match invalid:
+            case "features":
+                table = table.drop_columns(["inline_features"])
+            case "decimal":
+                feature_type = table.schema.field("inline_features").type
+                table = table.set_column(8, "inline_features", pa.array([{"x1": "invalid"}], type=feature_type))
+            case "provenance":
+                original = table["original_sources"].to_pylist()[0]
+                original["sha256"] = "b" * 64
+                original_type = table.schema.field("original_sources").type
+                table = table.set_column(7, "original_sources", pa.array([original], type=original_type))
+        pq.write_table(table, path)
+
+        with pytest.raises(ValueError, match=expected_error):
+            _load_root_dataset_reference(path)
+        return
+
+    loaded = _load_root_dataset_reference(path)
+
+    assert loaded.dataset_id == configuration.dataset_id
+    assert loaded.original_dataset_sha256 == "a" * 64
+    assert loaded.input_kind == configuration.input_kind
+    assert loaded.task_kind == "regression"
+    assert loaded.floating_precision == "float32"
+    assert loaded.shape == (1,)
+    assert loaded.samples == ((sample_id, "oak", 1.5, "woods", 1, 0, saved_source),)
+    assert loaded.original_sources == source_metadata
+    assert loaded.inline_feature_columns == (("x1",) if python_input else ())
+    if python_input:
+        assert loaded.inline_features == {sample_id: (np.float32(0.25),)}
+        assert type(loaded.inline_features[sample_id][0]) is np.float32
+    else:
+        assert loaded.inline_features == {}
+
+
 @pytest.mark.parametrize("file_backed", [False, True])
 def test_load_root_dataset_reference_recovers_saved_contents(
     tmp_path: Path,
     metadata_configuration: DatasetConfiguration,
     file_backed: bool,
 ) -> None:
-    """Recover persisted records and provenance for inline and file-backed samples."""
+    """Recover inline and file-backed records and provenance from Parquet."""
     sample_id = SampleId("1")
     source = tmp_path / "source.npy"
     sample = SampleRecord(
@@ -985,7 +1165,7 @@ def test_load_root_dataset_reference_recovers_saved_contents(
     digest = sha256(b"12:1000000123").hexdigest()
     sources = {sample_id: source} if file_backed else {}
     source_metadata = {source: (12, 1_000_000_123, digest)} if file_backed else {}
-    path = tmp_path / "root_data_reference.xlsx"
+    path = tmp_path / "root_data_reference.parquet"
     _publish_root_dataset_reference(
         path,
         configuration,
@@ -1019,7 +1199,7 @@ def test_load_root_dataset_reference_recovers_saved_contents(
         ("shape", "Inline dataset shape must match the number of feature columns"),
     ],
 )
-def test_load_root_dataset_reference_rejects_inconsistent_inline_workbook(
+def test_load_root_dataset_reference_rejects_inconsistent_inline_parquet(
     tmp_path: Path, field: str, message: str
 ) -> None:
     """Reject duplicate saved labels and an incompatible saved inline shape."""
@@ -1032,38 +1212,23 @@ def test_load_root_dataset_reference_rejects_inconsistent_inline_workbook(
         shape=(1,),
         floating_precision="float32",
     )
-    path = tmp_path / "root_data_reference.xlsx"
+    path = tmp_path / "root_data_reference.parquet"
     _publish_root_dataset_reference(
         path, configuration, sources=sources, source_metadata=metadata, original_dataset_sha256=fingerprint
     )
 
-    workbook = load_workbook(path)
-    try:
-        if field == "sample_label":
-            workbook["samples"]["B3"] = "oak"
-        else:
-            for field_cell, value_cell in workbook["metadata"].iter_rows(min_row=2, max_col=2):
-                if field_cell.value == "shape":
-                    value_cell.value = "(2,)"
-                    break
-        workbook.save(path)
-    finally:
-        workbook.close()
+    with pq.ParquetFile(path) as parquet:
+        table = parquet.read()
+
+    if field == "sample_label":
+        table = table.set_column(1, "sample_label", pa.array(["oak", "oak"], type=pa.string()))
+    else:
+        saved_metadata = dict(table.schema.metadata or {})
+        saved_metadata[b"shape"] = b"(2,)"
+        table = table.replace_schema_metadata(saved_metadata)
+    pq.write_table(table, path)
 
     with pytest.raises(ValueError, match=message):
-        _load_root_dataset_reference(path)
-
-
-def test_load_root_dataset_reference_rejects_missing_worksheets(tmp_path: Path) -> None:
-    """Reject a workbook without the required root reference worksheets."""
-    path = tmp_path / "root_data_reference.xlsx"
-    workbook = Workbook()
-    try:
-        workbook.save(path)
-    finally:
-        workbook.close()
-
-    with pytest.raises(ValueError, match="invalid worksheet names"):
         _load_root_dataset_reference(path)
 
 
@@ -1175,7 +1340,7 @@ def test_publish_root_dataset_registration_preserves_split_on_failure(
         floating_precision="float32",
     )
     _publish_root_dataset_reference(
-        layout.root_data_reference_xlsx,
+        layout.root_data_reference_parquet,
         configuration,
         sources=sources,
         source_metadata=metadata,
@@ -1186,10 +1351,10 @@ def test_publish_root_dataset_registration_preserves_split_on_failure(
         PartitionConfiguration(method="train-test-split", train_size=2, test_size=1),
         samples=configuration.records,
     )
-    split = layout.partition_schedules_xlsx
+    split = layout.partition_schedules_parquet
     persist_partition_schedule(split, schedule, samples=configuration.records)
     original_split = split.read_bytes()
-    original_dataset = layout.root_data_reference_xlsx.read_bytes()
+    original_dataset = layout.root_data_reference_parquet.read_bytes()
 
     candidate, sources, metadata, fingerprint = _prepare_root_dataset_registration(
         table.assign(x1=[1.0, 2.0, 3.0]),
@@ -1199,7 +1364,7 @@ def test_publish_root_dataset_registration_preserves_split_on_failure(
         shape=(1,),
         floating_precision="float32",
     )
-    staging = layout.root_data_reference_xlsx.with_suffix(".xlsx.partial")
+    staging = layout.root_data_reference_parquet.with_suffix(".parquet.partial")
 
     if fail_publication:
         staging.write_bytes(b"occupied")
@@ -1213,7 +1378,7 @@ def test_publish_root_dataset_registration_preserves_split_on_failure(
                 replace=True,
             )
         assert split.read_bytes() == original_split
-        assert layout.root_data_reference_xlsx.read_bytes() == original_dataset
+        assert layout.root_data_reference_parquet.read_bytes() == original_dataset
         assert staging.read_bytes() == b"occupied"
     else:
         _publish_root_dataset_registration(
@@ -1226,6 +1391,6 @@ def test_publish_root_dataset_registration_preserves_split_on_failure(
         )
         assert not split.exists()
         assert not staging.exists()
-        assert _load_root_dataset_reference(layout.root_data_reference_xlsx).dataset_id == candidate.dataset_id
+        assert _load_root_dataset_reference(layout.root_data_reference_parquet).dataset_id == candidate.dataset_id
 
     assert not list(layout.work_dir.glob(".dataset-split-*"))

@@ -273,8 +273,8 @@ def _clone_configuration_work_directory(  # noqa: C901
         raise ValueError("Clone source and destination must be separate non-nested working directories.")
 
     configuration_files = (
-        source_layout.root_data_reference_xlsx,
-        source_layout.partition_schedules_xlsx,
+        source_layout.root_data_reference_parquet,
+        source_layout.partition_schedules_parquet,
     )
     try:
         target_preexisted = canonical_target.exists()
@@ -287,7 +287,7 @@ def _clone_configuration_work_directory(  # noqa: C901
         if target_preexisted and any(canonical_target.iterdir()):
             raise ValueError("Clone destination must be empty; " f"got nonempty directory {str(canonical_target)!r}.")
 
-        # Validate only the authoritative workbooks carried by the clone.
+        # Validate only the authoritative configuration files carried by the clone.
         for configuration_file in configuration_files:
             if configuration_file.is_symlink() or configuration_file.is_junction():
                 raise ValueError(
@@ -308,8 +308,8 @@ def _clone_configuration_work_directory(  # noqa: C901
         dataset_sources=dataset_sources,
     )
     target_configuration_files = (
-        target_layout.root_data_reference_xlsx,
-        target_layout.partition_schedules_xlsx,
+        target_layout.root_data_reference_parquet,
+        target_layout.partition_schedules_parquet,
     )
 
     try:

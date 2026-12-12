@@ -28,6 +28,7 @@ from cocoonet._storage.paths import PathInput
 type ScalarLabel = str | np.str_
 
 
+# Identity values accept built-in and NumPy strings without conversion.
 DatasetId = NewType("DatasetId", str)
 SampleId = NewType("SampleId", str)
 ModelId = NewType("ModelId", str)

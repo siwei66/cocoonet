@@ -3,57 +3,22 @@
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
-from openpyxl import Workbook, load_workbook
 
-from cocoonet._contracts.data import PartitionConfiguration, PartitionReference, SampleRecord
+from cocoonet._contracts.data import PartitionConfiguration, PartitionReference, PartitionSchedule, SampleRecord
 from cocoonet._contracts.identity import DatasetId, FoldId, PartitionId, SampleId
+from cocoonet._partition import _decode_partition_configuration, realize_partition_schedule
 from cocoonet._storage.metadata import current_compatibility_metadata
 from cocoonet._storage.partition_schedule import (
-    _decode_partition_memberships,
     _decode_partition_metadata,
-    _encode_partition_memberships,
     _encode_partition_metadata,
+    _write_partition_schedule_parquet,
     load_partition_schedule,
     persist_partition_schedule,
 )
-
-
-def test_decode_partition_memberships_recovers_order_independently_per_fold() -> None:
-    """Use stored positions to restore each fold's population order."""
-    sample_ids = (SampleId("1"), SampleId("2"), SampleId("3"))
-    rows = (("1", 2, None), ("2", None, 2), ("3", 1, 1))
-
-    decoded = _decode_partition_memberships(("sample_id", "1", "2"), rows, sample_ids=sample_ids)
-
-    assert list(decoded.items()) == [
-        (FoldId("1"), (sample_ids[2], sample_ids[0])),
-        (FoldId("2"), (sample_ids[2], sample_ids[1])),
-    ]
-
-
-@pytest.mark.parametrize(
-    ("header", "rows", "expected_error"),
-    [
-        (("sample_id", 1), (("1", 1), ("2", 2)), "consecutive text fold IDs"),
-        (("sample_id", "2"), (("1", 1), ("2", 2)), "consecutive text fold IDs"),
-        (("sample_id", "1"), (("1", 1),), "one row per dataset sample"),
-        (("sample_id", "1"), (("2", 1), ("1", 2)), "row 2 must match dataset sample '1'"),
-        (("sample_id", "1"), (("1", True), ("2", 2)), "must contain a positive integer"),
-        (("sample_id", "1"), (("1", "1"), ("2", 2)), "must contain a positive integer"),
-        (("sample_id", "1"), (("1", 1), ("2", 1)), "consecutive membership positions"),
-        (("sample_id", "1"), (("1", 1), ("2", 3)), "consecutive membership positions"),
-        (("sample_id", "1"), (("1", None), ("2", None)), "consecutive membership positions"),
-    ],
-)
-def test_decode_partition_memberships_rejects_malformed_sheet(
-    header: tuple[object, ...],
-    rows: tuple[tuple[object, ...], ...],
-    expected_error: str,
-) -> None:
-    """Reject invalid layout, sample order, and population positions."""
-    with pytest.raises(ValueError, match=expected_error):
-        _decode_partition_memberships(header, rows, sample_ids=(SampleId("1"), SampleId("2")))
 
 
 @pytest.fixture
@@ -125,37 +90,8 @@ def test_decode_partition_metadata_rejects_duplicate_fields(
 
 
 @pytest.fixture
-def saved_partition_workbook(tmp_path: Path, partition_metadata_rows: tuple[tuple[object, ...], ...]) -> Path:
-    """Write a real workbook with population orders reversed from dataset order."""
-    path = tmp_path / "partition_schedules.xlsx"
-    workbook = Workbook()
-    workbook.remove(workbook["Sheet"])
-    train = workbook.create_sheet("train")
-    test = workbook.create_sheet("test")
-    meta = workbook.create_sheet("meta")
-
-    for sheet, positions in ((train, (2, 1, None, None)), (test, (None, None, 2, 1))):
-        sheet.append(("sample_id", "1"))
-        for index, position in enumerate(positions, start=1):
-            sheet.append((str(index), position))
-
-    meta.append(("field", "value"))
-    overrides = {
-        "cocoonet_version": current_compatibility_metadata().cocoonet_version,
-        "validation_method": "train-test-split",
-        "validation_method_params": "(2, 2)",
-    }
-    for field, value in partition_metadata_rows:
-        meta.append((field, overrides.get(str(field), value)))
-
-    workbook.save(path)
-    workbook.close()
-    return path
-
-
-@pytest.fixture
-def workbook_partition_samples() -> tuple[SampleRecord, ...]:
-    """Supply active dataset samples in workbook row order."""
+def partition_samples() -> tuple[SampleRecord, ...]:
+    """Supply active dataset samples in normalized row order."""
     return tuple(
         SampleRecord(
             sample_id=SampleId(str(number)),
@@ -170,91 +106,24 @@ def workbook_partition_samples() -> tuple[SampleRecord, ...]:
     )
 
 
-def test_load_partition_schedule_preserves_saved_membership_order(
-    saved_partition_workbook: Path,
-    workbook_partition_samples: tuple[SampleRecord, ...],
-) -> None:
-    """Load saved positions and configuration from the actual workbook."""
-    dataset_id = DatasetId("0123456789ab")
-
-    schedule = load_partition_schedule(
-        saved_partition_workbook, dataset_id=dataset_id, samples=workbook_partition_samples
-    )
-
-    assert schedule.reference == PartitionReference(partition_id=PartitionId("3"), dataset_id=dataset_id)
-    assert schedule.configuration == PartitionConfiguration(method="train-test-split", train_size=2, test_size=2)
-    (fold,) = schedule.folds
-    assert fold.fold_id == "1"
-    assert fold.training_sample_ids == ("2", "1")
-    assert fold.testing_sample_ids == ("4", "3")
-
-
-@pytest.mark.parametrize(
-    ("change", "expected_error"),
-    [
-        ("extra-sheet", "must contain the train, test, and meta sheets"),
-        ("different-folds", "must contain identical fold IDs"),
-        ("undersized-training", "must have at least two training samples"),
-    ],
-)
-def test_load_partition_schedule_rejects_invalid_workbook(
-    saved_partition_workbook: Path,
-    workbook_partition_samples: tuple[SampleRecord, ...],
-    change: str,
-    expected_error: str,
-) -> None:
-    """Reject invalid sheet layout, fold alignment, and final populations."""
-    workbook = load_workbook(saved_partition_workbook)
-    if change == "extra-sheet":
-        workbook.create_sheet("unexpected")
-    elif change == "different-folds":
-        workbook["test"]["C1"] = "2"
-        workbook["test"]["C4"] = 1
-    else:
-        workbook["train"]["B2"] = None
-    workbook.save(saved_partition_workbook)
-    workbook.close()
-
-    with pytest.raises(ValueError, match=expected_error):
-        load_partition_schedule(
-            saved_partition_workbook,
-            dataset_id=DatasetId("0123456789ab"),
-            samples=workbook_partition_samples,
-        )
-
-
-def test_load_partition_schedule_rejects_membership_beyond_header(
-    tmp_path: Path,
-    saved_partition_workbook: Path,
-    workbook_partition_samples: tuple[SampleRecord, ...],
-) -> None:
-    """Reject an extra membership cell in a worksheet without stored dimensions."""
-    source = load_workbook(saved_partition_workbook, read_only=True)
-    workbook = Workbook(write_only=True)
-    for name in source.sheetnames:
-        sheet = workbook.create_sheet(name)
-        for row_number, row in enumerate(source[name].iter_rows(values_only=True), start=1):
-            sheet.append((*row, 1) if name == "train" and row_number == 2 else row)
-    source.close()
-
-    path = tmp_path / "extra_membership.xlsx"
-    workbook.save(path)
-    workbook.close()
-
-    with pytest.raises(ValueError, match="Membership row 2 must match dataset sample '1'"):
-        load_partition_schedule(
-            path,
-            dataset_id=DatasetId("0123456789ab"),
-            samples=workbook_partition_samples,
-        )
-
-
 @pytest.mark.parametrize(
     ("configuration", "expected_params"),
     [
         (PartitionConfiguration(method="leave-one-out"), ""),
         (PartitionConfiguration(method="stratified-group-k-fold", n_splits=3), "3"),
         (PartitionConfiguration(method="train-test-split", train_size=2, test_size=1), "(2, 1)"),
+        (
+            PartitionConfiguration(method="k-fold", n_splits=3, shuffle=True, random_state=7),
+            '{"n_splits":3,"train_size":null,"test_size":null,"shuffle":true,"random_state":7}',
+        ),
+        (
+            PartitionConfiguration(method="train-test-split", test_size=0.25, shuffle=True),
+            '{"n_splits":null,"train_size":null,"test_size":0.25,"shuffle":true,"random_state":null}',
+        ),
+        (
+            PartitionConfiguration(method="leave-one-out", random_state=0),
+            '{"n_splits":null,"train_size":null,"test_size":null,"shuffle":false,"random_state":0}',
+        ),
     ],
 )
 def test_encode_partition_metadata_round_trips_supported_settings(
@@ -268,17 +137,17 @@ def test_encode_partition_metadata_round_trips_supported_settings(
     header, *rows = _encode_partition_metadata(reference, configuration, version="0.3.0", modified_at=modified_at)
 
     assert ("last_modified_datetime", "2026-12-05T00:00:00+00:00") in rows
-    assert _decode_partition_metadata(header, tuple(rows), dataset_id=dataset_id, expected_version="0.3.0") == (
-        reference,
-        configuration.method,
-        expected_params,
+    saved_reference, method, params = _decode_partition_metadata(
+        header, tuple(rows), dataset_id=dataset_id, expected_version="0.3.0"
     )
+    assert (saved_reference, method, params) == (reference, configuration.method, expected_params)
+    assert _decode_partition_configuration(method, params) == configuration
 
 
 @pytest.mark.parametrize(
     "configuration",
     [
-        PartitionConfiguration(method="k-fold", n_splits=3, shuffle=True, random_state=7),
+        PartitionConfiguration(method="leave-one-out", n_splits=3, shuffle=True, random_state=7),
         PartitionConfiguration(method="train-test-split", train_size=2),
     ],
 )
@@ -294,102 +163,219 @@ def test_encode_partition_metadata_rejects_lossy_configuration(
         )
 
 
-def test_encode_partition_memberships_round_trips_population_order() -> None:
-    """Encode dataset-ordered rows with independent positions for each fold."""
-    sample_ids = (SampleId("1"), SampleId("2"), SampleId("3"))
-    first, second, third = sample_ids
-    memberships: dict[FoldId, tuple[SampleId, ...]] = {
-        FoldId("1"): (third, first),
-        FoldId("2"): (second, third),
-    }
-
-    header, *rows = _encode_partition_memberships(memberships, sample_ids=sample_ids)
-
-    assert header == ("sample_id", "1", "2")
-    assert rows == [("1", 2, None), ("2", None, 1), ("3", 1, 2)]
-    assert _decode_partition_memberships(header, tuple(rows), sample_ids=sample_ids) == memberships
-
-
-@pytest.mark.parametrize("fold_ids", [(), ("2",), ("1", "3")])
-def test_encode_partition_memberships_rejects_noncanonical_fold_ids(fold_ids: tuple[str, ...]) -> None:
-    """Reject headers that the membership reader cannot accept."""
-    sample_id = SampleId("1")
-    memberships: dict[FoldId, tuple[SampleId, ...]] = dict.fromkeys(
-        (FoldId(fold_id) for fold_id in fold_ids), (sample_id,)
-    )
-
-    with pytest.raises(ValueError, match="require consecutive fold IDs"):
-        next(_encode_partition_memberships(memberships, sample_ids=(sample_id,)))
-
-
-def test_encode_partition_memberships_rejects_excess_fold_columns() -> None:
-    """Reserve one worksheet column for the sample ID."""
-    sample_id = SampleId("1")
-    memberships: dict[FoldId, tuple[SampleId, ...]] = dict.fromkeys(
-        (FoldId(str(number)) for number in range(1, 16_385)), (sample_id,)
-    )
-
-    with pytest.raises(ValueError, match="exceeds Excel row or column limits"):
-        next(_encode_partition_memberships(memberships, sample_ids=(sample_id,)))
-
-
-def test_persist_partition_schedule_round_trips_workbook(
+def test_write_partition_schedule_parquet(
     tmp_path: Path,
-    saved_partition_workbook: Path,
-    workbook_partition_samples: tuple[SampleRecord, ...],
+    partition_samples: tuple[SampleRecord, ...],
 ) -> None:
-    """Publish a complete workbook preserving the loaded schedule exactly."""
+    """Write ordered, non-null Boolean fold fields and the seven metadata values."""
+    samples = partition_samples
+    schedule = PartitionSchedule(
+        reference=PartitionReference(partition_id=PartitionId("3"), dataset_id=DatasetId("0123456789ab")),
+        configuration=PartitionConfiguration(method="k-fold", n_splits=2),
+        sample_id_map=tuple(sample.sample_id for sample in samples),
+        fold_id_map=(FoldId("1"), FoldId("2")),
+        training_sample_mask=np.array([[True, False], [False, True], [True, False], [False, True]], dtype=np.bool_),
+        testing_sample_mask=np.array([[False, True], [True, False], [False, True], [True, False]], dtype=np.bool_),
+    )
+    path = tmp_path / "partition_schedules.parquet"
+    with path.open("wb") as stream:
+        _write_partition_schedule_parquet(
+            stream,
+            schedule,
+            samples=samples,
+            version="0.3.0",
+            modified_at=datetime(2026, 12, 5, tzinfo=UTC),
+        )
+
+    with pq.ParquetFile(path) as parquet:
+        table = parquet.read()
+
+    membership_type = pa.struct([pa.field("1", pa.bool_(), nullable=False), pa.field("2", pa.bool_(), nullable=False)])
+    assert table.schema.remove_metadata() == pa.schema(
+        [
+            pa.field("sample_id", pa.string(), nullable=False),
+            pa.field("train", membership_type, nullable=False),
+            pa.field("test", membership_type, nullable=False),
+        ]
+    )
+    assert table.schema.metadata == {
+        b"partition_id": b"3",
+        b"storage_schema_version": b"1",
+        b"cocoonet_version": b"0.3.0",
+        b"last_modified_datetime": b"2026-12-05T00:00:00+00:00",
+        b"dataset_id": b"0123456789ab",
+        b"validation_method": b"k-fold",
+        b"validation_method_params": b"2",
+    }
+    assert table["sample_id"].to_pylist() == ["1", "2", "3", "4"]
+    assert table["train"].to_pylist() == [
+        {"1": True, "2": False},
+        {"1": False, "2": True},
+        {"1": True, "2": False},
+        {"1": False, "2": True},
+    ]
+    assert table["test"].to_pylist() == [
+        {"1": False, "2": True},
+        {"1": True, "2": False},
+        {"1": False, "2": True},
+        {"1": True, "2": False},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("invalid", "expected_error"),
+    [
+        (None, None),
+        ("metadata", "exactly seven fields"),
+        ("row_order", "sample IDs in dataset record order"),
+        ("missing_sample", "sample IDs in dataset record order"),
+        ("nonconsecutive_folds", "require consecutive fold IDs starting at 1"),
+        ("fold_order", "identical non-null Boolean fold fields"),
+        ("integer_membership", "identical non-null Boolean fold fields"),
+        ("null_struct", "train membership values must not be null"),
+        ("extra_column", "must contain sample_id text followed by train and test"),
+        ("undersized_training", "Fold '1' must have at least two training samples"),
+    ],
+)
+def test_load_partition_schedule_parquet(  # noqa: C901
+    tmp_path: Path,
+    partition_samples: tuple[SampleRecord, ...],
+    invalid: str | None,
+    expected_error: str | None,
+) -> None:
+    """Recover both masks and reject malformed partition tables."""
+    samples = partition_samples
     dataset_id = DatasetId("0123456789ab")
-    samples = workbook_partition_samples
-    schedule = load_partition_schedule(saved_partition_workbook, dataset_id=dataset_id, samples=samples)
-    destination = tmp_path / "export.xlsx"
+    schedule = realize_partition_schedule(
+        PartitionReference(partition_id=PartitionId("3"), dataset_id=dataset_id),
+        PartitionConfiguration(method="k-fold", n_splits=2),
+        samples=samples,
+    )
+    path = tmp_path / "partition_schedules.parquet"
+    with path.open("wb") as stream:
+        _write_partition_schedule_parquet(
+            stream,
+            schedule,
+            samples=samples,
+            version=current_compatibility_metadata().cocoonet_version,
+            modified_at=datetime(2026, 12, 5, tzinfo=UTC),
+        )
+
+    if expected_error is None:
+        loaded = load_partition_schedule(path, dataset_id=dataset_id, samples=samples)
+        assert loaded == schedule
+        assert loaded.training_sample_mask.dtype == loaded.testing_sample_mask.dtype == np.dtype(np.bool_)
+        return
+
+    with pq.ParquetFile(path) as parquet:
+        table = parquet.read()
+
+    match invalid:
+        case "metadata":
+            table = table.replace_schema_metadata(None)
+        case "row_order":
+            table = table.take(pa.array([1, 0, 2, 3]))
+        case "missing_sample":
+            table = table.slice(0, table.num_rows - 1)
+        case "nonconsecutive_folds":
+            fold_type = pa.struct(
+                [pa.field("1", pa.bool_(), nullable=False), pa.field("3", pa.bool_(), nullable=False)]
+            )
+            train_rows = [{"1": row["1"], "3": row["2"]} for row in table["train"].to_pylist()]
+            table = table.set_column(1, "train", pa.array(train_rows, type=fold_type))
+        case "fold_order":
+            fold_type = pa.struct(list(reversed(list(table.schema.field("test").type))))
+            values = pa.array(table["test"].to_pylist(), type=fold_type)
+            table = table.set_column(2, "test", values)
+        case "integer_membership":
+            fold_type = pa.struct([pa.field("1", pa.int8(), nullable=False), pa.field("2", pa.bool_(), nullable=False)])
+            values = pa.array([{"1": 1, "2": False}] * len(samples), type=fold_type)
+            table = table.set_column(1, "train", values)
+        case "null_struct":
+            train_rows = table["train"].to_pylist()
+            train_rows[0] = None
+            values = pa.array(train_rows, type=table.schema.field("train").type)
+            table = table.set_column(1, "train", values)
+        case "extra_column":
+            table = table.append_column("unexpected", pa.array([False] * table.num_rows))
+        case "undersized_training":
+            train_rows = table["train"].to_pylist()
+            train_rows[-1]["1"] = False
+            values = pa.array(train_rows, type=table.schema.field("train").type)
+            table = table.set_column(1, "train", values)
+
+    pq.write_table(table, path)
+    with pytest.raises(ValueError, match=expected_error):
+        load_partition_schedule(path, dataset_id=dataset_id, samples=samples)
+
+
+@pytest.fixture
+def partition_schedule_for_publication(
+    partition_samples: tuple[SampleRecord, ...],
+) -> PartitionSchedule:
+    """Realize a schedule whose saved configuration includes worker shuffle settings."""
+    return realize_partition_schedule(
+        PartitionReference(partition_id=PartitionId("3"), dataset_id=DatasetId("0123456789ab")),
+        PartitionConfiguration(method="k-fold", n_splits=2, shuffle=True, random_state=7),
+        samples=partition_samples,
+    )
+
+
+def test_persist_partition_schedule_round_trips_parquet(
+    tmp_path: Path,
+    partition_samples: tuple[SampleRecord, ...],
+    partition_schedule_for_publication: PartitionSchedule,
+) -> None:
+    """Publish a complete file and recover its masks and shuffle settings."""
+    samples = partition_samples
+    schedule = partition_schedule_for_publication
+    destination = tmp_path / "export.parquet"
 
     persist_partition_schedule(destination, schedule, samples=samples)
 
-    assert load_partition_schedule(destination, dataset_id=dataset_id, samples=samples) == schedule
-    assert not destination.with_suffix(".xlsx.partial").exists()
+    assert load_partition_schedule(destination, dataset_id=schedule.reference.dataset_id, samples=samples) == schedule
+    assert not destination.with_suffix(".parquet.partial").exists()
 
 
 @pytest.mark.parametrize("replace", [False, True])
-def test_persist_partition_schedule_handles_existing_managed_workbook(
+def test_persist_partition_schedule_handles_existing_managed_parquet(
     tmp_path: Path,
-    saved_partition_workbook: Path,
-    workbook_partition_samples: tuple[SampleRecord, ...],
+    partition_samples: tuple[SampleRecord, ...],
+    partition_schedule_for_publication: PartitionSchedule,
     replace: bool,
 ) -> None:
     """Preserve the existing file or publish the current schedule as requested."""
-    dataset_id = DatasetId("0123456789ab")
-    samples = workbook_partition_samples
-    schedule = load_partition_schedule(saved_partition_workbook, dataset_id=dataset_id, samples=samples)
-    destination = tmp_path / "managed" / "partition_schedules.xlsx"
-    destination.parent.mkdir()
-    existing_bytes = saved_partition_workbook.read_bytes()
+    samples = partition_samples
+    schedule = partition_schedule_for_publication
+    destination = tmp_path / "partition_schedules.parquet"
+    existing_bytes = b"existing content"
     destination.write_bytes(existing_bytes)
 
     if replace:
         persist_partition_schedule(destination, schedule, samples=samples, replace=True)
-        assert destination.read_bytes() != existing_bytes
-        assert load_partition_schedule(destination, dataset_id=dataset_id, samples=samples) == schedule
+        assert (
+            load_partition_schedule(destination, dataset_id=schedule.reference.dataset_id, samples=samples) == schedule
+        )
     else:
         with pytest.raises(ValueError, match="already exists"):
             persist_partition_schedule(destination, schedule, samples=samples, replace=False)
         assert destination.read_bytes() == existing_bytes
 
-    assert not destination.with_suffix(".xlsx.partial").exists()
+    assert not destination.with_suffix(".parquet.partial").exists()
 
 
 @pytest.mark.parametrize("occupied_stage", [False, True])
 def test_persist_partition_schedule_preserves_existing_files(
     tmp_path: Path,
-    saved_partition_workbook: Path,
-    workbook_partition_samples: tuple[SampleRecord, ...],
+    partition_samples: tuple[SampleRecord, ...],
+    partition_schedule_for_publication: PartitionSchedule,
     occupied_stage: bool,
 ) -> None:
     """Reject an occupied destination or staging path and preserve its bytes."""
-    samples = workbook_partition_samples
-    schedule = load_partition_schedule(saved_partition_workbook, dataset_id=DatasetId("0123456789ab"), samples=samples)
-    destination = tmp_path / "export.xlsx"
-    staging = destination.with_suffix(".xlsx.partial")
+    samples = partition_samples
+    schedule = partition_schedule_for_publication
+    destination = tmp_path / "export.parquet"
+    staging = destination.with_suffix(".parquet.partial")
     occupied = staging if occupied_stage else destination
     occupied.write_bytes(b"existing content")
 
@@ -403,3 +389,22 @@ def test_persist_partition_schedule_preserves_existing_files(
         assert not staging.exists()
 
     assert occupied.read_bytes() == b"existing content"
+
+
+def test_persist_partition_schedule_preserves_final_on_validation_failure(
+    tmp_path: Path,
+    partition_samples: tuple[SampleRecord, ...],
+    partition_schedule_for_publication: PartitionSchedule,
+) -> None:
+    """Discard the claimed stage and preserve the final file on validation failure."""
+    samples = partition_samples
+    schedule = partition_schedule_for_publication
+    destination = tmp_path / "partition_schedules.parquet"
+    persist_partition_schedule(destination, schedule, samples=samples)
+    original_bytes = destination.read_bytes()
+
+    with pytest.raises(ValueError, match="sample IDs in dataset record order"):
+        persist_partition_schedule(destination, schedule, samples=samples[::-1], replace=True)
+
+    assert destination.read_bytes() == original_bytes
+    assert not destination.with_suffix(".parquet.partial").exists()

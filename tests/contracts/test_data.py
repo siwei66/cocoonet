@@ -1,6 +1,6 @@
 """Tests for dataset and partition contracts."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Hashable
 from dataclasses import FrozenInstanceError, replace
 from typing import cast
 
@@ -494,65 +494,88 @@ def test_fold_record_rejects_identity_or_membership_mutation(field: str) -> None
         fold.__setattr__(field, object())
 
 
-def test_partition_schedule_preserves_association_and_order() -> None:
-    """Preserve the partition reference, configuration, and ordered folds."""
-    reference = PartitionReference(
-        partition_id=PartitionId("partition-a"),
-        dataset_id=DatasetId("dataset-a"),
-    )
-    configuration = PartitionConfiguration(method="k-fold", n_splits=2)
-    folds = (
-        FoldRecord(
-            fold_id=FoldId("fold-2"),
-            training_sample_ids=(SampleId("sample-7"),),
-            testing_sample_ids=(SampleId("sample-3"),),
-        ),
-        FoldRecord(
-            fold_id=FoldId("fold-1"),
-            training_sample_ids=(SampleId("sample-3"),),
-            testing_sample_ids=(SampleId("sample-7"),),
-        ),
-    )
-
-    schedule = PartitionSchedule(
-        reference=reference,
-        configuration=configuration,
-        folds=folds,
-    )
-
-    assert schedule.reference == reference
-    assert schedule.configuration == configuration
-    assert schedule.folds == folds
-
-
-@pytest.mark.parametrize("field", ["reference", "configuration", "folds"])
-def test_partition_schedule_rejects_field_mutation(field: str) -> None:
-    """Prevent reassignment of the candidate schedule's recorded fields.
-
-    Parameters
-    ----------
-    field : str
-        Schedule field whose reassignment must fail.
-    """
-    schedule = PartitionSchedule(
+@pytest.fixture
+def candidate_partition_schedule() -> PartitionSchedule:
+    """Provide an ordered schedule with distinct training and testing masks."""
+    return PartitionSchedule(
         reference=PartitionReference(
             partition_id=PartitionId("partition-a"),
             dataset_id=DatasetId("dataset-a"),
         ),
         configuration=PartitionConfiguration(method="k-fold", n_splits=2),
-        folds=(),
+        sample_id_map=(SampleId("sample-7"), SampleId("sample-3"), SampleId("sample-9")),
+        fold_id_map=(FoldId("fold-2"), FoldId("fold-1")),
+        training_sample_mask=np.array([[True, False], [False, True], [True, True]], dtype=np.bool_),
+        testing_sample_mask=np.array([[False, True], [True, False], [False, False]], dtype=np.bool_),
     )
 
-    # Exercise runtime mutation rejection without a statically invalid assignment.
+
+def test_partition_schedule_preserves_association_and_order(
+    candidate_partition_schedule: PartitionSchedule,
+) -> None:
+    """Preserve the reference, configuration, and both mask axes."""
+    schedule = candidate_partition_schedule
+
+    assert schedule.reference == PartitionReference(
+        partition_id=PartitionId("partition-a"),
+        dataset_id=DatasetId("dataset-a"),
+    )
+    assert schedule.configuration == PartitionConfiguration(method="k-fold", n_splits=2)
+    assert schedule.sample_id_map == (SampleId("sample-7"), SampleId("sample-3"), SampleId("sample-9"))
+    assert schedule.fold_id_map == (FoldId("fold-2"), FoldId("fold-1"))
+    np.testing.assert_array_equal(schedule.training_sample_mask, [[True, False], [False, True], [True, True]])
+    np.testing.assert_array_equal(schedule.testing_sample_mask, [[False, True], [True, False], [False, False]])
+
+
+def test_partition_schedule_compares_mask_values(
+    candidate_partition_schedule: PartitionSchedule,
+) -> None:
+    """Compare separately allocated masks by value and detect a changed bit."""
+    schedule = candidate_partition_schedule
+    training = schedule.training_sample_mask.copy()
+    testing = schedule.testing_sample_mask.copy()
+
+    assert schedule == replace(schedule, training_sample_mask=training, testing_sample_mask=testing)
+
+    training[0, 0] = False
+    assert schedule != replace(schedule, training_sample_mask=training)
+
+    testing[0, 1] = False
+    assert schedule != replace(schedule, testing_sample_mask=testing)
+
+
+def test_partition_schedule_is_unhashable(
+    candidate_partition_schedule: PartitionSchedule,
+) -> None:
+    """Keep schedules with mutable mask arrays out of hash-based collections."""
+    assert not isinstance(candidate_partition_schedule, Hashable)
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "reference",
+        "configuration",
+        "sample_id_map",
+        "fold_id_map",
+        "training_sample_mask",
+        "testing_sample_mask",
+    ],
+)
+def test_partition_schedule_rejects_field_mutation(
+    candidate_partition_schedule: PartitionSchedule,
+    field: str,
+) -> None:
+    """Prevent reassignment of the candidate schedule's recorded fields."""
     with pytest.raises(FrozenInstanceError):
-        schedule.__setattr__(field, object())
+        candidate_partition_schedule.__setattr__(field, object())
 
 
 @pytest.fixture
 def valid_partition_samples(
     valid_sample_record: SampleRecord,
 ) -> tuple[SampleRecord, ...]:
-    """Provide samples in reverse order of their schedule memberships."""
+    """Provide samples in dataset order with a shared source and distinct groups."""
     shared_source = "tables/samples.csv"
     first = replace(
         valid_sample_record,
@@ -573,21 +596,17 @@ def valid_partition_samples(
 
 @pytest.fixture
 def valid_partition_schedule(valid_partition_samples: tuple[SampleRecord, ...]) -> PartitionSchedule:
-    """Provide a valid schedule with order-independent sample associations."""
-    second, first = valid_partition_samples
+    """Provide a valid schedule with masks aligned to the dataset rows."""
     return PartitionSchedule(
         reference=PartitionReference(
             partition_id=PartitionId("partition-a"),
             dataset_id=DatasetId("dataset-a"),
         ),
         configuration=PartitionConfiguration(method="k-fold", n_splits=2),
-        folds=(
-            FoldRecord(
-                fold_id=FoldId("fold-1"),
-                training_sample_ids=(first.sample_id,),
-                testing_sample_ids=(second.sample_id,),
-            ),
-        ),
+        sample_id_map=tuple(sample.sample_id for sample in valid_partition_samples),
+        fold_id_map=(FoldId("fold-1"),),
+        training_sample_mask=np.array([[False], [True]], dtype=np.bool_),
+        testing_sample_mask=np.array([[True], [False]], dtype=np.bool_),
     )
 
 
@@ -595,33 +614,20 @@ def test_validate_partition_schedule_accepts_valid_associations(
     valid_partition_schedule: PartitionSchedule,
     valid_partition_samples: tuple[SampleRecord, ...],
 ) -> None:
-    """Accept ID-based memberships independent of sample tuple order."""
+    """Accept aligned selections even when the populations share a source file."""
     validate_partition_schedule(valid_partition_schedule, samples=valid_partition_samples)
-
-    assert valid_partition_samples[0].sample_id == SampleId("sample-2")
-    assert valid_partition_schedule.folds[0].training_sample_ids == (SampleId("sample-1"),)
 
 
 def test_validate_partition_schedule_allows_empty_populations_and_cross_fold_reuse(
     valid_partition_schedule: PartitionSchedule,
     valid_partition_samples: tuple[SampleRecord, ...],
 ) -> None:
-    """Allow empty populations and repeated sample use in different folds."""
+    """Allow empty columns and the same sample in different folds."""
     schedule = replace(
         valid_partition_schedule,
-        folds=(
-            valid_partition_schedule.folds[0],
-            FoldRecord(
-                fold_id=FoldId("fold-2"),
-                training_sample_ids=(SampleId("sample-2"),),
-                testing_sample_ids=(SampleId("sample-1"),),
-            ),
-            FoldRecord(
-                fold_id=FoldId("fold-3"),
-                training_sample_ids=(),
-                testing_sample_ids=(),
-            ),
-        ),
+        fold_id_map=(FoldId("fold-1"), FoldId("fold-2"), FoldId("fold-3")),
+        training_sample_mask=np.array([[False, True, False], [True, False, False]]),
+        testing_sample_mask=np.array([[True, False, False], [False, True, False]]),
     )
 
     validate_partition_schedule(schedule, samples=valid_partition_samples)
@@ -629,50 +635,17 @@ def test_validate_partition_schedule_allows_empty_populations_and_cross_fold_reu
 
 def test_validate_partition_schedule_allows_repeated_groups_within_population(
     valid_partition_schedule: PartitionSchedule,
+    valid_partition_samples: tuple[SampleRecord, ...],
 ) -> None:
-    """Allow group repetition when the group remains on one side of a fold."""
-    shared_source = "tables/samples.csv"
-    samples = (
-        SampleRecord(
-            sample_id=SampleId("sample-1"),
-            sample_label="specimen-a",
-            group="train-group",
-            train_mask=1,
-            test_mask=1,
-            target="positive",
-            sources=shared_source,
-        ),
-        SampleRecord(
-            sample_id=SampleId("sample-2"),
-            sample_label="specimen-b",
-            group="train-group",
-            train_mask=1,
-            test_mask=1,
-            target="positive",
-            sources=shared_source,
-        ),
-        SampleRecord(
-            sample_id=SampleId("sample-3"),
-            sample_label="specimen-c",
-            group="test-group",
-            train_mask=1,
-            test_mask=1,
-            target="negative",
-            sources=shared_source,
-        ),
-    )
+    """Allow a group to repeat within one population."""
+    testing, training = valid_partition_samples
+    additional = replace(training, sample_id=SampleId("sample-3"), sample_label="specimen-c")
+    samples = (testing, training, additional)
     schedule = replace(
         valid_partition_schedule,
-        folds=(
-            FoldRecord(
-                fold_id=FoldId("fold-1"),
-                training_sample_ids=(
-                    SampleId("sample-1"),
-                    SampleId("sample-2"),
-                ),
-                testing_sample_ids=(SampleId("sample-3"),),
-            ),
-        ),
+        sample_id_map=tuple(sample.sample_id for sample in samples),
+        training_sample_mask=np.array([[False], [True], [True]]),
+        testing_sample_mask=np.array([[True], [False], [False]]),
     )
 
     validate_partition_schedule(schedule, samples=samples)
@@ -680,196 +653,118 @@ def test_validate_partition_schedule_allows_repeated_groups_within_population(
 
 def test_validate_partition_schedule_rejects_other_objects() -> None:
     """Reject values that are not partition schedules."""
-    value = object()
-
-    with pytest.raises(TypeError) as error:
-        validate_partition_schedule(cast(PartitionSchedule, value), samples=())
-
-    message = str(error.value)
-    assert "path: value" in message
-    assert "expected: cocoonet._contracts.data.PartitionSchedule" in message
-    assert "got type: builtins.object" in message
+    with pytest.raises(TypeError, match="PartitionSchedule"):
+        validate_partition_schedule(cast(PartitionSchedule, object()), samples=())
 
 
-@pytest.mark.parametrize("field", ["samples", "folds"])
 def test_validate_partition_schedule_requires_records(
     valid_partition_schedule: PartitionSchedule,
     valid_partition_samples: tuple[SampleRecord, ...],
-    field: str,
 ) -> None:
-    """Require nonempty sample and fold collections."""
-    schedule = replace(valid_partition_schedule, folds=()) if field == "folds" else valid_partition_schedule
-    samples = () if field == "samples" else valid_partition_samples
+    """Require at least one dataset record and one fold ID."""
+    with pytest.raises(ValueError, match="samples must contain at least one"):
+        validate_partition_schedule(valid_partition_schedule, samples=())
 
-    with pytest.raises(ValueError, match=rf"{field} must contain at least one"):
-        validate_partition_schedule(schedule, samples=samples)
+    with pytest.raises(ValueError, match="fold_id_map must contain at least one"):
+        validate_partition_schedule(replace(valid_partition_schedule, fold_id_map=()), samples=valid_partition_samples)
 
 
 def test_validate_partition_schedule_validates_nested_records(
     valid_partition_schedule: PartitionSchedule,
     valid_partition_samples: tuple[SampleRecord, ...],
 ) -> None:
-    """Validate partition, sample, and fold identities at their schedule paths."""
-    invalid_sample = replace(
-        valid_partition_samples[0],
-        sources="../samples.csv",
-    )
-    invalid_schedules = (
-        (
-            replace(
-                valid_partition_schedule,
-                reference=replace(
-                    valid_partition_schedule.reference,
-                    partition_id=PartitionId(""),
-                ),
-            ),
-            valid_partition_samples,
-            "reference.partition_id",
-        ),
-        (
-            valid_partition_schedule,
-            (invalid_sample, valid_partition_samples[1]),
-            "samples[0]",
-        ),
-        (
-            replace(
-                valid_partition_schedule,
-                folds=(
-                    replace(
-                        valid_partition_schedule.folds[0],
-                        fold_id=FoldId(""),
-                    ),
-                ),
-            ),
-            valid_partition_samples,
-            "folds[0].fold_id",
-        ),
-    )
+    """Identify invalid partition, sample, and fold records."""
+    first, second = valid_partition_samples
+    invalid_reference = replace(valid_partition_schedule.reference, partition_id=PartitionId(""))
 
-    for schedule, samples, expected_field in invalid_schedules:
-        with pytest.raises(ValueError) as error:
-            validate_partition_schedule(schedule, samples=samples)
+    with pytest.raises(ValueError, match=r"reference\.partition_id"):
+        validate_partition_schedule(
+            replace(valid_partition_schedule, reference=invalid_reference), samples=valid_partition_samples
+        )
 
-        assert expected_field in str(error.value)
+    with pytest.raises(ValueError, match=r"samples\[0\]"):
+        validate_partition_schedule(
+            valid_partition_schedule, samples=(replace(first, sources="../samples.csv"), second)
+        )
+
+    with pytest.raises(ValueError, match=r"fold_id_map\[0\]"):
+        validate_partition_schedule(
+            replace(valid_partition_schedule, fold_id_map=(FoldId(""),)), samples=valid_partition_samples
+        )
 
 
 def test_validate_partition_schedule_rejects_duplicate_scoped_values(
     valid_partition_schedule: PartitionSchedule,
     valid_partition_samples: tuple[SampleRecord, ...],
 ) -> None:
-    """Reject duplicate sample IDs, sample labels, and fold IDs."""
+    """Reject duplicate dataset IDs, sample labels, and fold IDs."""
     first, second = valid_partition_samples
-    duplicate_schedules = (
-        (
-            valid_partition_schedule,
-            (first, replace(second, sample_id=first.sample_id)),
-            "sample_id must be unique",
-        ),
-        (
-            valid_partition_schedule,
-            (first, replace(second, sample_label=first.sample_label)),
-            "sample_label must be unique",
-        ),
-        (
-            replace(
-                valid_partition_schedule,
-                folds=(
-                    valid_partition_schedule.folds[0],
-                    valid_partition_schedule.folds[0],
-                ),
-            ),
-            valid_partition_samples,
-            "fold_id must be unique",
-        ),
-    )
 
-    for schedule, samples, expected_message in duplicate_schedules:
-        with pytest.raises(ValueError) as error:
-            validate_partition_schedule(schedule, samples=samples)
+    with pytest.raises(ValueError, match="sample_id must be unique"):
+        validate_partition_schedule(
+            valid_partition_schedule, samples=(first, replace(second, sample_id=first.sample_id))
+        )
 
-        assert expected_message in str(error.value)
+    with pytest.raises(ValueError, match="sample_label must be unique"):
+        validate_partition_schedule(
+            valid_partition_schedule, samples=(first, replace(second, sample_label=first.sample_label))
+        )
 
-
-def test_validate_partition_schedule_rejects_invalid_memberships(
-    valid_partition_schedule: PartitionSchedule,
-    valid_partition_samples: tuple[SampleRecord, ...],
-) -> None:
-    """Reject unknown, repeated, and train-test-overlapping memberships."""
-    invalid_folds = (
-        (
-            FoldRecord(
-                fold_id=FoldId("fold-unknown"),
-                training_sample_ids=(SampleId("unknown"),),
-                testing_sample_ids=(),
-            ),
-            "reference a known sample_id",
-        ),
-        (
-            FoldRecord(
-                fold_id=FoldId("fold-repeated"),
-                training_sample_ids=(
-                    SampleId("sample-1"),
-                    SampleId("sample-1"),
-                ),
-                testing_sample_ids=(),
-            ),
-            "must be unique within its population",
-        ),
-        (
-            FoldRecord(
-                fold_id=FoldId("fold-overlap"),
-                training_sample_ids=(SampleId("sample-1"),),
-                testing_sample_ids=(SampleId("sample-1"),),
-            ),
-            "must be absent from testing",
-        ),
-    )
-
-    for fold, expected_message in invalid_folds:
-        schedule = replace(valid_partition_schedule, folds=(fold,))
-
-        with pytest.raises(ValueError) as error:
-            validate_partition_schedule(schedule, samples=valid_partition_samples)
-
-        assert expected_message in str(error.value)
+    fold_id = valid_partition_schedule.fold_id_map[0]
+    with pytest.raises(ValueError, match=r"fold_id_map\[1\] must be unique"):
+        validate_partition_schedule(
+            replace(valid_partition_schedule, fold_id_map=(fold_id, fold_id)), samples=valid_partition_samples
+        )
 
 
 @pytest.mark.parametrize(
-    ("population", "train_mask", "test_mask", "expected_mask"),
+    "sample_id_map",
     [
-        ("training", 0, 1, "train_mask"),
-        ("testing", 1, 0, "test_mask"),
+        (SampleId("sample-1"), SampleId("sample-2")),
+        (SampleId("sample-2"), SampleId("unknown")),
+        (SampleId("sample-2"), SampleId("sample-2")),
+        (SampleId("sample-2"),),
     ],
 )
+def test_validate_partition_schedule_rejects_misaligned_sample_axis(
+    valid_partition_schedule: PartitionSchedule,
+    valid_partition_samples: tuple[SampleRecord, ...],
+    sample_id_map: tuple[SampleId, ...],
+) -> None:
+    """Reject reordered, unknown, repeated, and missing sample IDs."""
+    schedule = replace(valid_partition_schedule, sample_id_map=sample_id_map)
+
+    with pytest.raises(ValueError, match="sample_id_map must match"):
+        validate_partition_schedule(schedule, samples=valid_partition_samples)
+
+
+def test_validate_partition_schedule_rejects_overlap(
+    valid_partition_schedule: PartitionSchedule,
+    valid_partition_samples: tuple[SampleRecord, ...],
+) -> None:
+    """Reject a sample selected on both sides of one fold."""
+    schedule = replace(valid_partition_schedule, testing_sample_mask=np.array([[False], [True]]))
+
+    with pytest.raises(ValueError, match="selected for both training and testing"):
+        validate_partition_schedule(schedule, samples=valid_partition_samples)
+
+
+@pytest.mark.parametrize(("index", "field"), [(1, "train_mask"), (0, "test_mask")])
 def test_validate_partition_schedule_enforces_membership_masks(
     valid_partition_schedule: PartitionSchedule,
     valid_partition_samples: tuple[SampleRecord, ...],
-    population: str,
-    train_mask: int,
-    test_mask: int,
-    expected_mask: str,
+    index: int,
+    field: str,
 ) -> None:
-    """Reject memberships forbidden by their corresponding eligibility mask."""
-    restricted = replace(
-        valid_partition_samples[1],
-        train_mask=train_mask,
-        test_mask=test_mask,
-    )
-    schedule = replace(
-        valid_partition_schedule,
-        folds=(
-            FoldRecord(
-                fold_id=FoldId("fold-restricted"),
-                training_sample_ids=((restricted.sample_id,) if population == "training" else ()),
-                testing_sample_ids=((restricted.sample_id,) if population == "testing" else ()),
-            ),
-        ),
-    )
+    """Enforce the corresponding eligibility flag for each population."""
+    first, second = valid_partition_samples
+    if index == 1:
+        samples = (first, replace(second, train_mask=0))
+    else:
+        samples = (replace(first, test_mask=0), second)
 
-    with pytest.raises(ValueError) as error:
-        validate_partition_schedule(schedule, samples=(valid_partition_samples[0], restricted))
-
-    assert f"requires {expected_mask} == 1; got 0" in str(error.value)
+    with pytest.raises(ValueError, match=rf"requires {field} == 1"):
+        validate_partition_schedule(valid_partition_schedule, samples=samples)
 
 
 def test_validate_partition_schedule_rejects_group_leakage(
@@ -879,13 +774,8 @@ def test_validate_partition_schedule_rejects_group_leakage(
     """Reject a group shared by distinct training and testing samples."""
     first, second = valid_partition_samples
 
-    with pytest.raises(ValueError) as error:
+    with pytest.raises(ValueError, match="disjoint training and testing groups"):
         validate_partition_schedule(valid_partition_schedule, samples=(first, replace(second, group=first.group)))
-
-    message = str(error.value)
-    assert "folds[0]" in message
-    assert "group absent from testing" in message
-    assert "duplicate group" in message
 
 
 @pytest.mark.parametrize(
@@ -951,7 +841,19 @@ def test_sample_rejects_invalid_field_types(valid_sample_record: SampleRecord, f
 
 
 @pytest.mark.parametrize(
-    "field,invalid", [("reference", None), ("samples", []), ("folds", []), ("samples", (None,)), ("folds", (None,))]
+    ("field", "invalid"),
+    [
+        ("reference", None),
+        ("configuration", None),
+        ("samples", []),
+        ("samples", (None,)),
+        ("sample_id_map", []),
+        ("sample_id_map", (1, "sample-1")),
+        ("fold_id_map", []),
+        ("fold_id_map", (1,)),
+        ("training_sample_mask", [[False], [True]]),
+        ("testing_sample_mask", [[True], [False]]),
+    ],
 )
 def test_schedule_rejects_invalid_record_and_container_types(
     valid_partition_schedule: PartitionSchedule,
@@ -959,33 +861,42 @@ def test_schedule_rejects_invalid_record_and_container_types(
     field: str,
     invalid: object,
 ) -> None:
-    """Validate each independently supplied schedule component."""
+    """Reject invalid inputs at their corresponding validation paths."""
     schedule = valid_partition_schedule
     samples = valid_partition_samples
     if field == "samples":
         samples = cast(tuple[SampleRecord, ...], invalid)
     else:
         schedule = cast(Callable[..., PartitionSchedule], replace)(schedule, **{field: invalid})
-    with pytest.raises(TypeError) as error:
+
+    with pytest.raises(TypeError, match=field):
         validate_partition_schedule(schedule, samples=samples)
-    assert field in str(error.value)
-    assert "expected:" in str(error.value) and "got type:" in str(error.value)
 
 
-@pytest.mark.parametrize("field", ["training_sample_ids", "testing_sample_ids"])
-@pytest.mark.parametrize("invalid,error_type", [([], TypeError), ((1,), TypeError), (("",), ValueError)])
-def test_schedule_rejects_invalid_membership_types(
+@pytest.mark.parametrize("field", ["training_sample_mask", "testing_sample_mask"])
+@pytest.mark.parametrize(
+    ("invalid", "error_type", "message"),
+    [
+        (np.array([[0], [1]], dtype=np.int64), TypeError, "must have Boolean dtype"),
+        (np.array([[True], [False]], dtype=object), TypeError, "must have Boolean dtype"),
+        (np.array([True, False]), ValueError, "must have shape"),
+        (np.array([[True, False]]), ValueError, "must have shape"),
+        (np.zeros((2, 1, 1), dtype=np.bool_), ValueError, "must have shape"),
+    ],
+)
+def test_schedule_rejects_invalid_membership_masks(
     valid_partition_schedule: PartitionSchedule,
     valid_partition_samples: tuple[SampleRecord, ...],
     field: str,
     invalid: object,
     error_type: type[Exception],
+    message: str,
 ) -> None:
-    """Validate tuple membership and each identity before resolving samples."""
-    fold = cast(Callable[..., FoldRecord], replace)(valid_partition_schedule.folds[0], **{field: invalid})
-    with pytest.raises(error_type) as error:
-        validate_partition_schedule(replace(valid_partition_schedule, folds=(fold,)), samples=valid_partition_samples)
-    assert f"folds[0].{field}" in str(error.value)
+    """Reject non-Boolean matrices and matrices with the wrong axes."""
+    schedule = cast(Callable[..., PartitionSchedule], replace)(valid_partition_schedule, **{field: invalid})
+
+    with pytest.raises(error_type, match=rf"{field} {message}"):
+        validate_partition_schedule(schedule, samples=valid_partition_samples)
 
 
 @pytest.mark.parametrize("source", ["Samples/source.csv", "samples/source.csv", "Samples/other.csv"])

@@ -37,8 +37,8 @@ def test_prepare_work_directory_creates_exact_fresh_layout(
     assert layout.models_for_transfer.is_dir()
     assert layout.attempt_results.is_dir()
     assert layout.logs.is_dir()
-    assert not layout.root_data_reference_xlsx.exists()
-    assert not layout.partition_schedules_xlsx.exists()
+    assert not layout.root_data_reference_parquet.exists()
+    assert not layout.partition_schedules_parquet.exists()
     assert not layout.execution_configuration_csv.exists()
     assert not layout.execution_state_csv.exists()
     assert not layout.root_running_log.exists()
@@ -382,8 +382,8 @@ def test_clone_configuration_work_directory_excludes_transfer_artifacts(
     source = prepare_work_directory(tmp_path / "source")
     managed_model = source.models_for_transfer / "model.pkl"
     managed_model.write_bytes(b"model")
-    source.root_data_reference_xlsx.write_bytes(b"dataset reference")
-    source.partition_schedules_xlsx.write_bytes(b"partition schedule")
+    source.root_data_reference_parquet.write_bytes(b"dataset reference")
+    source.partition_schedules_parquet.write_bytes(b"partition schedule")
     source.execution_state_csv.write_text("progress", encoding="utf-8")
     (source.attempt_results / "result.txt").write_text("result", encoding="utf-8")
     source.root_running_log.write_text("log", encoding="utf-8")
@@ -395,8 +395,8 @@ def test_clone_configuration_work_directory_excludes_transfer_artifacts(
     )
 
     assert not any(cloned.models_for_transfer.iterdir())
-    assert cloned.root_data_reference_xlsx.read_bytes() == b"dataset reference"
-    assert cloned.partition_schedules_xlsx.read_bytes() == b"partition schedule"
+    assert cloned.root_data_reference_parquet.read_bytes() == b"dataset reference"
+    assert cloned.partition_schedules_parquet.read_bytes() == b"partition schedule"
     assert cloned.metadata_csv.is_file()
     assert not cloned.execution_state_csv.exists()
     assert not (cloned.attempt_results / "result.txt").exists()
@@ -409,7 +409,7 @@ def test_clone_configuration_work_directory_cleans_incomplete_destination_after_
 ) -> None:
     """Remove fresh destination entries after configuration copying fails."""
     source = prepare_work_directory(tmp_path / "source")
-    configuration_file = source.root_data_reference_xlsx
+    configuration_file = source.root_data_reference_parquet
     configuration_file.write_bytes(b"dataset reference")
     destination = tmp_path / "clone"
 
