@@ -1239,12 +1239,13 @@ class EvaluationTask:
             count for k-fold methods, or ``None`` for method defaults.
         random_state_split : int or None, default=None
             Nonnegative seed for assigning samples or groups to folds.
-            ``None`` uses dataset order for allocation.
+            If ``None``, the root draws one seed for the new schedule.
         random_state_order : int or None, default=None
-            Nonnegative seed for ordering samples within each selected
-            population. If ``None``, the root draws one seed for the new
-            schedule. The order seed is saved with the schedule. Fold
-            memberships and mask row order are independent of this seed.
+            Nonnegative seed for shuffling sample order within each selected
+            population on workers.
+            If ``None``, the root draws one seed for the new schedule. The
+            order seed is saved with the schedule. Fold memberships and mask
+            row order are independent of this seed.
         search_limit : int, default=10000
             Maximum number of assignments allowed for exact recovery when
             greedy stratified group k-fold allocation fails. Zero disables
@@ -1330,7 +1331,7 @@ class EvaluationTask:
             reference,
             configuration,
             samples=dataset.records,
-            random_state_split=random_state_split,
+            random_state_split=randbits(32) if random_state_split is None else random_state_split,
             search_limit=search_limit,
         )
 
