@@ -1047,7 +1047,7 @@ def test_remove_split_preserves_dataset_and_external_backup(tmp_path: Path) -> N
     task.remove_split()
     assert task.state is ConsolidationState.CONSOLIDATED
 
-    second = task.split_data("train-test-split", (1, 2))
+    second = task.split_data("train-test-split", (2, 1))
     assert second is not None
     assert second.reference.dataset_id == first.reference.dataset_id == dataset.dataset_id
     assert re.fullmatch(r"[a-z0-9]{8}", second.reference.partition_id) is not None

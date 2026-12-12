@@ -401,7 +401,7 @@ def _validate_file_sample_shapes(
 
         try:
             actual_shape = np.lib.format.open_memmap(path, mode="r").shape
-        except ValueError as error:
+        except (ValueError, EOFError) as error:
             raise ValueError(
                 f"File-backed sample {sample_id!r} has an unreadable NumPy array: {str(path)!r}."
             ) from error

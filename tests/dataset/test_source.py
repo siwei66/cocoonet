@@ -794,3 +794,14 @@ def test_validate_file_sample_shapes_reports_corrupt_npz_deflate_member(tmp_path
         _validate_file_sample_shapes({sample_id: path}, sample_labels={sample_id: "oak"}, shape=(2, 3))
 
     assert isinstance(exc_info.value.__cause__, zlib.error)
+
+
+@pytest.mark.parametrize("content", [b"", b"\x93NUMPY\x01\x00\x20\x00{"])
+def test_validate_file_sample_shapes_rejects_truncated_npy_header(tmp_path: Path, content: bytes) -> None:
+    """Reject empty or header-truncated .npy files as unreadable NumPy arrays."""
+    path = tmp_path / "truncated.npy"
+    path.write_bytes(content)
+    sample_id = SampleId("1")
+
+    with pytest.raises(ValueError, match="sample '1' has an unreadable NumPy array:.*truncated.npy"):
+        _validate_file_sample_shapes({sample_id: path}, sample_labels={sample_id: "oak"}, shape=(2, 3))
