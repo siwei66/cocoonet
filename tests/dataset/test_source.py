@@ -598,7 +598,7 @@ def test_read_dataset_source_reads_csv_in_stored_order(tmp_path: Path) -> None:
 
     result = read_dataset_source(source_path)
 
-    pd.testing.assert_frame_equal(result, expected)
+    pd.testing.assert_frame_equal(result, expected.astype("str"))
 
 
 def test_read_dataset_source_accepts_general_path_like(tmp_path: Path) -> None:
@@ -618,7 +618,7 @@ def test_read_dataset_source_accepts_general_path_like(tmp_path: Path) -> None:
 
     result = read_dataset_source(source)
 
-    pd.testing.assert_frame_equal(result, expected)
+    pd.testing.assert_frame_equal(result, expected.astype("str"))
 
 
 def test_read_dataset_source_rejects_unsupported_path_format(

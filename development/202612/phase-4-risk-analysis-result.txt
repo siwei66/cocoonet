@@ -1,0 +1,95 @@
+Analyzed roadmap.md:L110-145
+Analyzed contracts.md:L80-310
+Analyzed pyproject.toml:L1-104
+Analyzed contracts.md:L480-740
+Analyzed data.py:L1-436
+Analyzed _partition.py:L1-546
+Analyzed partition_schedule.py:L1-329
+Analyzed dataset_reference.py:L1-800
+Analyzed transfer_preparation.py:L1-412
+Analyzed _dataset.py:L120-335
+Analyzed evaluation_task.py:L950-1500
+Analyzed types.py:L1-6
+Analyzed paths.py:L1-420
+Analyzed work_directory.py:L1-400
+Analyzed publication.py:L85-170
+Ran search for Phase 4 symbols in src
+Analyzed evaluation_task.py:L1-120
+Analyzed evaluation_task.py:L435-480
+Analyzed dataset_reference.py:L789-840
+Analyzed paths.py:L470-620
+
+Static verification of the complete **Phase 4** implementation against [roadmap.md](file:///e:/swectral_new/cocoonet/roadmap.md#L112-L132) and [contracts.md](file:///e:/swectral_new/cocoonet/contracts.md#L83-L310) / [§2.4–2.5](file:///e:/swectral_new/cocoonet/contracts.md#L483-L716).
+
+### Overall Verdict
+The core Phase 4 pipeline—standardization, `.npy`/`.npz` validation, mask-aware partitioning, Parquet persistence for `root_data_reference.parquet` and `partition_schedules.parquet`, transfer preparation, and `EvaluationTask` dataset/split management—is **cohesive, well-structured, and leakage-free**. Many earlier review items (Parquet migration, `Fraction`-exact holdout rounding, upfront backup/symlink checks, reload integrity checks, `openpyxl`/`pyarrow` dependencies) are cleanly resolved.
+
+However, static inspection found **3 high-priority contract/correctness bugs** and several **medium-risk edge cases** to address before considering Phase 4 complete.
+
+---
+
+### 1. High-Priority Bugs & Contract Gaps
+
+1. **`EvaluationTask.initialize()` desynchronizes in-memory dataset/split state from fresh disk storage** ([evaluation_task.py](file:///e:/swectral_new/cocoonet/src/cocoonet/evaluation_task.py#L962-L975))
+   - `initialize(work_dir, overwrite=...)` calls `prepare_work_directory(...)`, which creates an empty managed directory containing only `cocoonet_metadata.csv`, `models_for_transfer/`, `attempt_results/`, and `logs/`—**without** `root_data_reference.parquet` or `partition_schedules.parquet`.
+   - Yet `self._dataset_configuration` and `self._data_partition` remain set in memory. Immediately afterward, `task.list_split()`, `task.data_split_config`, and `task.validation_method` raise `FileNotFoundError`, and `task.dataset_id` / `task.list_dataset()` report an active dataset that does not exist on disk.
+   - `initialize()` should either clear dataset/split state (if fresh init drops them) or republish/copy the active dataset and split Parquet files (if the docstring's *"dataset/evaluation references ... remain prospective configuration"* is intended).
+
+2. **`EvaluationTask.get_sample_order(fold_id)` declared in contracts is not implemented** ([contracts.md](file:///e:/swectral_new/cocoonet/contracts.md#L302-L305))
+   - `contracts.md` declares `EvaluationTask.get_sample_order(self, fold_id) -> tuple[SampleId, ...]`, which is absent from [evaluation_task.py](file:///e:/swectral_new/cocoonet/src/cocoonet/evaluation_task.py).
+   - Related public-surface gap: [types.py](file:///e:/swectral_new/cocoonet/src/cocoonet/types.py) exports only `ModelReference` and `WorkerConfiguration`, omitting the Phase 4 output records declared in [contracts.md](file:///e:/swectral_new/cocoonet/contracts.md#L100-L171) (`SampleRecord`, `InlineDatasetSchema`, `FileDatasetSchema`, `DatasetConfiguration`, `PartitionReference`, `PartitionConfiguration`, `PartitionSchedule`).
+
+3. **One-sided holdout `PartitionConfiguration` fails Parquet metadata encoding** ([partition_schedule.py](file:///e:/swectral_new/cocoonet/src/cocoonet/_storage/partition_schedule.py#L190-L213) + [_partition.py](file:///e:/swectral_new/cocoonet/src/cocoonet/_partition.py#L105-L108))
+   - A valid holdout config with only one side specified and default shuffle (e.g., `PartitionConfiguration(method="train-test-split", test_size=0.2)`) passes `validate_partition_configuration` and `realize_partition_schedule`, but `_encode_partition_metadata` encodes it as `repr((None, 0.2))` (`"(None, 0.2)"`), which `_decode_partition_configuration` rejects because `None` does not match `int() | float()` in the tuple `case` branch.
+   - Routing one-sided holdouts through the JSON branch (or permitting `None` in the tuple `case`) fixes the round-trip failure.
+
+---
+
+### 2. Safety, Data Leakage & Integrity Assessment
+
+**What is solidly protected**
+- **No train/test, group, or mask leakage**:
+  - [_partition.py](file:///e:/swectral_new/cocoonet/src/cocoonet/_partition.py#L500-L546) builds separate `training` and `testing` eligibility pools before allocation, keeps whole groups atomic in grouped methods, enforces both-sides class coverage in `stratified-k-fold` and `stratified-group-k-fold` (with globally optimal bounded exact recovery), and validates every fold against [validate_partition_schedule](file:///e:/swectral_new/cocoonet/src/cocoonet/_contracts/data.py#L369-L436) and [validate_realized_partition_schedule](file:///e:/swectral_new/cocoonet/src/cocoonet/_partition.py#L137-L177) (disjoint samples, disjoint groups, exact masks, `>= 2` train / `>= 1` test).
+  - Exact decimal rounding via `Fraction(str(...))` in [_holdout_indices](file:///e:/swectral_new/cocoonet/src/cocoonet/_partition.py#L189-L191) eliminates IEEE 754 overshoot.
+- **No pickle execution or `.npy` duplication**:
+  - [_validate_file_sample_shapes](file:///e:/swectral_new/cocoonet/src/cocoonet/_dataset.py#L380-L451) enforces `.npy`/`.npz` only, forbids duplicate resolved `.npy` paths across rows, uses `open_memmap(..., mode="r")` for `.npy`, and loads `.npz` with `allow_pickle=False`.
+- **Strong storage atomicity & rollback**:
+  - All Parquet and manifest publications claim `.partial` exclusively with `"xb"`/`"x"`, `fsync`, and atomically rename/replace via [publish_staged_file](file:///e:/swectral_new/cocoonet/src/cocoonet/_storage/publication.py#L85-L163).
+  - [_publish_root_dataset_registration](file:///e:/swectral_new/cocoonet/src/cocoonet/_storage/dataset_reference.py#L789-L840) and [remove_dataset](file:///e:/swectral_new/cocoonet/src/cocoonet/evaluation_task.py#L1146-L1212) back up `partition_schedules.parquet` and restore it on any `BaseException`.
+  - [_clone_configuration_work_directory](file:///e:/swectral_new/cocoonet/src/cocoonet/_storage/work_directory.py#L250-L337) copies only `root_data_reference.parquet` and `partition_schedules.parquet` and ignores `dataset_for_transfer/`, matching [roadmap.md](file:///e:/swectral_new/cocoonet/roadmap.md#L120).
+  - [_find_reusable_transfer_artifacts](file:///e:/swectral_new/cocoonet/src/cocoonet/_storage/transfer_preparation.py#L164-L202) verifies `dataset_id`, `original_dataset_sha256`, exact ordered artifact list, containment in `transfer_root`, `st_size`, and full SHA-256 before reusing any shard.
+
+---
+
+### 3. Medium-Risk Edge Cases
+
+1. **CSV type inference conflicts with strict text validation** ([read_dataset_source](file:///e:/swectral_new/cocoonet/src/cocoonet/_dataset.py#L644) + [standardize_dataset_source](file:///e:/swectral_new/cocoonet/src/cocoonet/_dataset.py#L273-L279))
+   - `pd.read_csv(path)` runs with default dtype inference and `keep_default_na=True`. Numeric-looking labels in CSVs (e.g., `sample_label = 101, 102`, `group = 1, 2`, or binary classification `target_value = 0, 1`) are parsed as `int64`, and strings like `"NA"` or `"None"` are parsed as `float('nan')`—all of which are then rejected by `isinstance(value, str)` in `standardize_dataset_source`.
+
+2. **Inline feature non-finiteness and precision overflow go unchecked** ([standardize_dataset_source](file:///e:/swectral_new/cocoonet/src/cocoonet/_dataset.py#L294-L309), [_decode_root_inline_features](file:///e:/swectral_new/cocoonet/src/cocoonet/_storage/dataset_reference.py#L420-L424))
+   - `np.isfinite` is enforced on regression `target_value` only, not on inline feature columns `x1..xn`.
+   - Values like `float('nan')`, `float('inf')`, or values exceeding `float16` range (`> 65504`, which silently cast to `np.float16(inf)`) pass standardization and Parquet round-trip without error, whereas `None` in an object column is rejected.
+
+3. **Uncaught corruption exceptions during `.npy`/`.npz` shape validation** ([_dataset.py](file:///e:/swectral_new/cocoonet/src/cocoonet/_dataset.py#L401-L445))
+   - Truncated `.npy` headers can raise `EOFError` from `open_memmap`, and corrupted compressed `.npz` entries can raise `zlib.error` or `EOFError` from `archive[label]`; none are caught by the existing `except ValueError` / `except (ValueError, BadZipFile)` handlers.
+
+4. **`PartitionId` resets to `"1"` after `remove_split()` on the same `DatasetId`** ([evaluation_task.py](file:///e:/swectral_new/cocoonet/src/cocoonet/evaluation_task.py#L1304))
+   - `number = 1 if active is None else int(active.partition_id) + 1` increments on `replace=True` but reuses `"1"` after `remove_split()`, whereas [contracts.md](file:///e:/swectral_new/cocoonet/contracts.md#L586) states `PartitionId` is unique within its `DatasetId`.
+
+5. **Property access I/O cost on `validation_method` and `data_split_config`** ([evaluation_task.py](file:///e:/swectral_new/cocoonet/src/cocoonet/evaluation_task.py#L664-L715))
+   - Both properties call `self.list_split()`, reading and validating the full `partition_schedules.parquet` table on every property access. (Documented in their `Raises`, just worth noting for large datasets.)
+
+6. **Shared non-dataset-scoped Parquet filenames in `dataset_for_transfer/`** ([transfer_preparation.py](file:///e:/swectral_new/cocoonet/src/cocoonet/_storage/transfer_preparation.py#L292-L305), [contracts.md](file:///e:/swectral_new/cocoonet/contracts.md#L568-L573))
+   - Because `<stem>_compressed.parquet` and `cocoonet_dataset_shard_000001.parquet` are immutable and live directly under `dataset_for_transfer/`, a drifted source file, corrupted shard, or second dataset sharing that directory will cause `prepare_tabular_transfer` to raise `ValueError("Transfer artifact already exists")` until manually cleared.
+
+---
+
+### 4. Low-Risk / Polish Notes
+
+- **Writable mask arrays on `PartitionSchedule`** ([_partition.py](file:///e:/swectral_new/cocoonet/src/cocoonet/_partition.py#L529-L544), [partition_schedule.py](file:///e:/swectral_new/cocoonet/src/cocoonet/_storage/partition_schedule.py#L160-L170)): `training_sample_mask` and `testing_sample_mask` remain `writeable=True`; marking them read-only (`mask.setflags(write=False)`) would harden immutability when schedules are shared later in worker execution.
+- **Unshuffled fold realization when `configuration.shuffle=True`**: Consistent with [contracts.md](file:///e:/swectral_new/cocoonet/contracts.md#L211) (*"Shuffle is applied on worker nodes when consuming..."*), `realize_partition_schedule` always assigns holdout/k-fold blocks in dataset row order (holding out the trailing rows in holdout). Just worth confirming this is the intended behavior for sorted datasets.
+- **`_fingerprint_canonical_python_table`** ([dataset_reference.py](file:///e:/swectral_new/cocoonet/src/cocoonet/_storage/dataset_reference.py#L190-L196)): Safe on standardized tables from `standardize_dataset_source`, but raises `TypeError` via `json.dumps` if ever called directly on a DataFrame with pandas nullable extension dtypes (`Int64`/`Float32`/`pd.NA`) or `object`-column NumPy scalars.
+- **Greedy inner-loop set copying** ([_partition.py](file:///e:/swectral_new/cocoonet/src/cocoonet/_partition.py#L366-L370)): `proposed = block | {index}` + `group_ids <= proposed` is $O(G^2 + G \cdot K \cdot C)$; fine for small/moderate group counts, replaceable with a per-fold `Counter` if large group counts are expected.
+- **Unused legacy code & stale XLSX wording**:
+  - `FoldRecord` in [_contracts/data.py](file:///e:/swectral_new/cocoonet/src/cocoonet/_contracts/data.py#L190-L214) is no longer in `contracts.md`.
+  - Several docstrings/comments still say *"workbook"* / *"worksheet"* / *"sheet"* after the Parquet migration ([_dataset.py:163](file:///e:/swectral_new/cocoonet/src/cocoonet/_dataset.py#L163), [dataset_reference.py:124,341,406,440,487](file:///e:/swectral_new/cocoonet/src/cocoonet/_storage/dataset_reference.py#L124), [evaluation_task.py:804](file:///e:/swectral_new/cocoonet/src/cocoonet/evaluation_task.py#L804)).

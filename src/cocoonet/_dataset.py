@@ -642,7 +642,7 @@ def read_dataset_source(
         path = Path(source)
         if path.suffix.casefold() != ".csv":
             raise ValueError("Dataset source paths must use the '.csv' suffix; " f"got {path.suffix!r}.")
-        return pd.read_csv(path)
+        return pd.read_csv(path, dtype=str, keep_default_na=False)
 
     # Conversion deliberately leaves dimensional and schema interpretation to
     # pandas here and scientific standardization to the next Phase 4 unit.
