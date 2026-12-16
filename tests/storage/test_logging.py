@@ -23,12 +23,13 @@ from cocoonet._storage.logging import (
     LogChannel,
     StructuredLogRecord,
     append_root_log,
+    append_worker_log,
     decode_structured_log_record,
     encode_structured_log_record,
     validate_structured_log_record,
 )
 from cocoonet._storage.metadata import NodeRole
-from cocoonet._storage.paths import build_root_storage_layout
+from cocoonet._storage.paths import build_root_storage_layout, build_worker_storage_layout
 from cocoonet._storage.publication import StorageError, staged_file_path
 
 _CONTEXT = TraceContext(
@@ -386,7 +387,7 @@ def test_append_root_log_preserves_concurrent_complete_lines(
     asyncio.run(exercise())
 
 
-def test_root_log_lock_prevents_overlapping_writes(
+def test_log_append_lock_prevents_overlapping_writes(
     tmp_path: Path,
 ) -> None:
     """Serialize same-path write sections without allowing overlap."""
@@ -396,7 +397,7 @@ def test_root_log_lock_prevents_overlapping_writes(
     async def write_once(path: Path) -> None:
         nonlocal active_writes, maximum_active_writes
 
-        async with storage_logging._root_log_lock(path):
+        async with storage_logging._log_append_lock(path):
             active_writes += 1
             maximum_active_writes = max(
                 maximum_active_writes,
@@ -496,3 +497,70 @@ def test_append_root_log_wraps_operational_failure(
         assert isinstance(captured.value.__cause__, OSError)
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    ("channel", "event", "filename"),
+    [
+        (LogChannel.RUNNING, "worker_started", "worker_system_running.log"),
+        (LogChannel.ERROR, "worker_memory_exhausted", "worker_system_error.log"),
+    ],
+)
+def test_append_worker_log_routes_system_records(
+    tmp_path: Path, channel: LogChannel, event: str, filename: str
+) -> None:
+    """Append complete records to the selected worker system file."""
+    layout = build_worker_storage_layout(tmp_path)
+    layout.sys_logs.mkdir()
+    record = _record(node_role=NodeRole.WORKER, channel=channel, event=event, message=event)
+
+    assert asyncio.run(append_worker_log(layout, record)) is None
+    assert asyncio.run(append_worker_log(layout, record)) is None
+
+    destination = layout.sys_logs / filename
+    assert list(layout.sys_logs.iterdir()) == [destination]
+    lines = destination.read_bytes().splitlines(keepends=True)
+    assert [decode_structured_log_record(line) for line in lines] == [record, record]
+    assert not layout.results.exists()
+
+
+def test_append_worker_log_rejects_root_record(tmp_path: Path) -> None:
+    """Reject a root record before opening the worker log."""
+    layout = build_worker_storage_layout(tmp_path)
+
+    with pytest.raises(ValueError, match="node_role='worker'"):
+        asyncio.run(append_worker_log(layout, _record()))
+
+    assert not layout.sys_logs.exists()
+
+
+def test_append_worker_log_wraps_operational_failure(tmp_path: Path) -> None:
+    """Report a missing system log directory as a storage error."""
+    layout = build_worker_storage_layout(tmp_path)
+    record = _record(node_role=NodeRole.WORKER)
+
+    with pytest.raises(StorageError, match="worker_system_running.log") as captured:
+        asyncio.run(append_worker_log(layout, record))
+
+    assert isinstance(captured.value.__cause__, FileNotFoundError)
+
+
+def test_append_worker_log_falls_back_on_enospc(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Preserve the complete line when the operating system reports ENOSPC."""
+    full_device = Path("/dev/full")
+    if not full_device.is_char_device():
+        pytest.skip("This platform has no /dev/full device.")
+
+    layout = build_worker_storage_layout(tmp_path)
+    layout.sys_logs.mkdir()
+    destination = layout.sys_logs / "worker_system_error.log"
+    destination.symlink_to(full_device)
+    record = _record(
+        node_role=NodeRole.WORKER,
+        channel=LogChannel.ERROR,
+        event="worker_disk_exhausted",
+        message="Worker disk reserve exhausted.",
+    )
+
+    assert asyncio.run(append_worker_log(layout, record)) == encode_structured_log_record(record)
+    assert decode_structured_log_record(capsys.readouterr().err.encode("utf-8")) == record

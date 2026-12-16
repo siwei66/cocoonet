@@ -569,13 +569,14 @@ class WorkerStorageLayout:
     -----
     This record performs no validation or filesystem operations.
 
-    Node usage scope: Worker only - Used exclusively by worker nodes.
+    Node usage scope: Worker - Holds the worker working directory paths.
     """
 
     work_dir: Path
     datasets: Path
     models: Path
     results: Path
+    sys_logs: Path
 
 
 @dataclass(frozen=True, slots=True)
@@ -698,6 +699,7 @@ def build_worker_storage_layout(work_dir: PathInput, /) -> WorkerStorageLayout:
         datasets=canonical_work_dir / "datasets",
         models=canonical_work_dir / "models",
         results=canonical_work_dir / "results",
+        sys_logs=canonical_work_dir / "sys_logs",
     )
 
 

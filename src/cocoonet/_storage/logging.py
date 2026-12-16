@@ -1,8 +1,11 @@
 """Structured JSON Lines records shared by Cocoonet storage."""
 
 import asyncio
+import errno
 import json
 import math
+import sys
+from contextlib import suppress
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -30,7 +33,7 @@ from cocoonet._contracts.identity import (
     WorkerId,
 )
 from cocoonet._storage.metadata import NodeRole
-from cocoonet._storage.paths import RootStorageLayout
+from cocoonet._storage.paths import RootStorageLayout, WorkerStorageLayout
 from cocoonet._storage.publication import StorageError
 from cocoonet._type_validation import validate_declared_types
 
@@ -124,7 +127,7 @@ _FAILURE_KEYS = (
     "origin_failure_id",
 )
 
-_ROOT_LOG_LOCKS: WeakKeyDictionary[
+_LOG_APPEND_LOCKS: WeakKeyDictionary[
     asyncio.AbstractEventLoop,
     dict[Path, asyncio.Lock],
 ] = WeakKeyDictionary()
@@ -756,33 +759,14 @@ def decode_structured_log_record(
     return record
 
 
-def _root_log_lock(path: Path, /) -> asyncio.Lock:
-    """Return the event-loop-local append lock for one root log file.
-
-    Parameters
-    ----------
-    path
-        Destination root log path.
-
-    Returns
-    -------
-    asyncio.Lock
-        Lock shared by appends to this path in the current event loop.
-
-    Notes
-    -----
-    Locks are separated by destination so unrelated root log files do not
-    block one another. Event-loop keys are weakly held so completed loops do
-    not remain retained by the registry.
-
-    Node usage scope: Root - Used only for root log append serialization.
-    """
+def _log_append_lock(path: Path, /) -> asyncio.Lock:
+    """Return the append lock for this path in the current event loop."""
     loop = asyncio.get_running_loop()
-    locks = _ROOT_LOG_LOCKS.get(loop)
+    locks = _LOG_APPEND_LOCKS.get(loop)
 
     if locks is None:
         locks = {}
-        _ROOT_LOG_LOCKS[loop] = locks
+        _LOG_APPEND_LOCKS[loop] = locks
 
     lock = locks.get(path)
     if lock is None:
@@ -844,9 +828,73 @@ async def append_root_log(
     else:
         raise ValueError("append_root_log requires channel 'running' or 'error'; " f"got {record.channel.value!r}.")
 
-    async with _root_log_lock(destination):
+    async with _log_append_lock(destination):
         try:
             async with aiofiles.open(destination, "ab") as log_handle:
                 await log_handle.write(encoded)
         except OSError as error:
             raise StorageError(f"Failed to append root log {str(destination)!r}.") from error
+
+
+async def append_worker_log(
+    layout: WorkerStorageLayout,
+    record: StructuredLogRecord,
+    /,
+) -> bytes | None:
+    """Append one worker-wide system record to its JSON Lines log.
+
+    Parameters
+    ----------
+    layout
+        Worker storage paths with an existing sys_logs directory.
+    record
+        Worker-owned system lifecycle or system error record. The caller
+        classifies the event before passing it to this function.
+
+    Returns
+    -------
+    bytes or None
+        None after a successful file append. On disk exhaustion, the encoded
+        JSON line for the caller to retain if needed.
+
+    Raises
+    ------
+    TypeError
+        If an argument or record field has an incorrect type.
+    ValueError
+        If the record is invalid or has a non-worker node role.
+    StorageError
+        If the file append fails with an operating system error other
+        than ENOSPC.
+
+    Notes
+    -----
+    Appends to the running or error system log according to the record
+    channel. On disk exhaustion, also writes the complete line to stderr
+    when available. The caller owns any in-memory retention.
+
+    Node usage scope: Worker - Records worker-wide system events.
+    """
+    validate_declared_types(layout, expected_type=WorkerStorageLayout, field="layout")
+    encoded = encode_structured_log_record(record)
+    if record.node_role is not NodeRole.WORKER:
+        raise ValueError("append_worker_log requires record.node_role='worker'.")
+
+    destination = layout.sys_logs / f"worker_system_{record.channel.value}.log"
+
+    # Serialize same-file appends and handle disk exhaustion from write or close.
+    try:
+        async with _log_append_lock(destination):
+            async with aiofiles.open(destination, "ab") as log_handle:
+                await log_handle.write(encoded)
+    except OSError as error:
+        if error.errno != errno.ENOSPC:
+            raise StorageError(f"Failed to append worker system log {str(destination)!r}.") from error
+
+        # Preserve the line for the caller even if stderr is unavailable.
+        stderr = sys.stderr
+        if stderr is not None:
+            with suppress(OSError, ValueError):
+                await asyncio.to_thread(print, encoded.decode("utf-8"), end="", file=stderr, flush=True)
+        return encoded
+    return None

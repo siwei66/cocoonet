@@ -134,7 +134,8 @@ class WorkerConfiguration:
         Positive number of logical CPU cores requested for each attempt.
     memory_reserve_pct : float, default=20.0
         Percentage of worker memory reserved when deciding whether another
-        parallel attempt may safely start.
+        parallel attempt may safely start. Valid values range from 1.0 to 100.0
+        inclusive.
 
     Notes
     -----
@@ -172,7 +173,7 @@ def validate_worker_configuration(value: WorkerConfiguration, /) -> None:
     ValueError
         If the worker ID is not six lowercase alphanumeric characters, the
         label or device is empty, a configured capacity is not positive, or
-        the memory reserve is outside zero through one hundred percent.
+        the memory reserve is outside the inclusive range of 1.0 to 100.0 percent.
 
     Notes
     -----
@@ -225,7 +226,7 @@ def validate_worker_configuration(value: WorkerConfiguration, /) -> None:
         expected_type=float,
         field="memory_reserve_pct",
     )
-    if not 0.0 <= value.memory_reserve_pct <= 100.0:
+    if not 1.0 <= value.memory_reserve_pct <= 100.0:
         raise ValueError(
-            "memory_reserve_pct must be between 0.0 and 100.0 inclusive; " f"got {value.memory_reserve_pct!r}."
+            "memory_reserve_pct must be between 1.0 and 100.0 inclusive; " f"got {value.memory_reserve_pct!r}."
         )

@@ -214,6 +214,7 @@ def test_add_worker_rejects_duplicate_id_without_mutation(
         ({"memory_reserve_pct": 20}, TypeError, "memory_reserve_pct"),
         ({"n_attempt": 0}, ValueError, "n_attempt"),
         ({"n_cpu_per_attempt": 0}, ValueError, "n_cpu_per_attempt"),
+        ({"memory_reserve_pct": 0.0}, ValueError, "memory_reserve_pct"),
         (
             {"memory_reserve_pct": -1.0},
             ValueError,
@@ -459,6 +460,7 @@ def test_add_workers_can_suppress_return(
         ({"limit": True}, TypeError, "limit"),
         ({"limit": 0}, ValueError, "positive"),
         ({"kind": "["}, ValueError, "kind"),
+        ({"memory_reserve_pct": {"abc123": 0.99}}, ValueError, "memory_reserve_pct"),
         ({"n_attempt": 0}, ValueError, "n_attempt"),
         ({"n_cpu_per_attempt": 0}, ValueError, "n_cpu_per_attempt"),
         (

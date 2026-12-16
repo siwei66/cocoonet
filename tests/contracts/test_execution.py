@@ -13,6 +13,7 @@ from cocoonet._contracts.execution import (
     AttemptInputs,
     ConsolidationState,
     EvaluationReference,
+    ExecutionTrustMode,
     ModelFamily,
     ModelingSnapshot,
     ModelReference,
@@ -58,6 +59,16 @@ def test_model_family_has_exact_string_vocabulary() -> None:
     assert ModelFamily.SKLEARN_LIKE == "sklearn-like"
     assert ModelFamily.PYTORCH == "pytorch"
     assert ModelFamily.COCOONET == "cocoonet"
+
+
+def test_execution_trust_mode_has_exact_string_vocabulary() -> None:
+    """Resolve the two configured trust modes and reject an unknown mode."""
+    assert tuple(mode.value for mode in ExecutionTrustMode) == ("private", "declarative")
+    assert ExecutionTrustMode("private") is ExecutionTrustMode.PRIVATE
+    assert ExecutionTrustMode("declarative") is ExecutionTrustMode.DECLARATIVE
+
+    with pytest.raises(ValueError):
+        ExecutionTrustMode("public")
 
 
 def test_consolidation_state_has_exact_string_vocabulary() -> None:

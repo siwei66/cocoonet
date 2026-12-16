@@ -68,6 +68,27 @@ class ModelFamily(StrEnum):
     COCOONET = "cocoonet"
 
 
+class ExecutionTrustMode(StrEnum):
+    """Identify the worker-owned model admission mode.
+
+    Attributes
+    ----------
+    PRIVATE : str
+        Root-local and private online workers may admit trusted executable
+        model artifacts for deserialization inside the execution boundary.
+    DECLARATIVE : str
+        Public online workers admit only declarative model specifications
+        and non-executable model data.
+
+    Notes
+    -----
+    Node usage scope: Worker - Identifies the worker's model admission policy.
+    """
+
+    PRIVATE = "private"
+    DECLARATIVE = "declarative"
+
+
 class ConsolidationState(StrEnum):
     """Track whether evaluation configuration is committed to a parent task.
 

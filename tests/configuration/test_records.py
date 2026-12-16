@@ -219,7 +219,7 @@ def test_validate_worker_configuration_accepts_valid_properties() -> None:
         cpu_capacity=16,
         n_attempt=3,
         n_cpu_per_attempt=4,
-        memory_reserve_pct=0.0,
+        memory_reserve_pct=1.0,
     )
     fully_reserved = replace(online, memory_reserve_pct=100.0)
 
@@ -255,6 +255,8 @@ def test_validate_worker_configuration_accepts_valid_properties() -> None:
         ("n_cpu_per_attempt", True, TypeError),
         ("n_cpu_per_attempt", 1.0, TypeError),
         ("memory_reserve_pct", -0.1, ValueError),
+        ("memory_reserve_pct", 0.0, ValueError),
+        ("memory_reserve_pct", 0.99, ValueError),
         ("memory_reserve_pct", 100.1, ValueError),
         ("memory_reserve_pct", 20, TypeError),
         ("memory_reserve_pct", "20.0", TypeError),

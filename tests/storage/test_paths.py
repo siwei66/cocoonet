@@ -67,6 +67,7 @@ def test_path_records_preserve_exact_immutable_slotted_schemas(
             candidate,
             candidate,
             candidate,
+            candidate,
         ),
         WorkerParentStorageLayout(
             candidate,
@@ -101,6 +102,7 @@ def test_path_records_preserve_exact_immutable_slotted_schemas(
             "datasets",
             "models",
             "results",
+            "sys_logs",
         ),
         (
             "parent_root",
@@ -644,6 +646,7 @@ def test_build_worker_storage_layout_returns_exact_paths_without_io(
         datasets=canonical_work_dir / "datasets",
         models=canonical_work_dir / "models",
         results=canonical_work_dir / "results",
+        sys_logs=canonical_work_dir / "sys_logs",
     )
     assert not candidate.exists()
 
@@ -699,6 +702,7 @@ def test_build_worker_parent_storage_layout_rejects_results_escape(
         datasets=work_dir / "datasets",
         models=work_dir / "models",
         results=work_dir.parent / "outside_results",
+        sys_logs=work_dir / "sys_logs",
     )
 
     with pytest.raises(
@@ -883,6 +887,7 @@ def test_unit_paths_reject_layout_escape(
         datasets=worker_path.parent / "outside_datasets",
         models=worker_path.parent / "outside_models",
         results=worker_path / "results",
+        sys_logs=worker_path / "sys_logs",
     )
 
     with pytest.raises(

@@ -1742,6 +1742,7 @@ class EvaluationTask:
             Positive logical CPU cores requested for each attempt.
         memory_reserve_pct : float, default=20.0
             Worker-memory percentage reserved when admitting another attempt.
+            Valid values range from 1.0 to 100.0 inclusive.
 
         Returns
         -------
@@ -1851,7 +1852,8 @@ class EvaluationTask:
             all selected workers or configured by worker ID.
         memory_reserve_pct : float | dict[str, float], default=20.0
             Reserved worker-memory percentage, either shared by all selected
-            workers or configured by worker ID.
+            workers or configured by worker ID. Each value must be between
+            1.0 and 100.0 inclusive.
         use_regex : bool, default=True
             Whether non-ID search criteria use case-sensitive full
             regular-expression matching instead of exact equality.
