@@ -1,0 +1,364 @@
+Analyzed contracts.md:L1-800
+Analyzed roadmap.md:L1-463
+Ran list workspace files · Exited with code 1
+Analyzed contracts.md:L801-904
+Analyzed roadmap.md:L1-463
+Analyzed pyproject.toml:L1-104
+Analyzed execution.py:L1-591
+Analyzed state.py:L1-800
+Analyzed failure.py:L1-423
+Analyzed prediction.py:L1-519
+Analyzed result.py:L1-800
+Analyzed compatibility.py:L1-183
+Analyzed paths.py:L1-800
+Analyzed logging.py:L1-800
+Analyzed __init__.py:L1-28
+Analyzed types.py:L1-27
+Analyzed configuration.py:L1-231
+Analyzed data.py:L1-436
+Analyzed paths.py:L801-1039
+Analyzed phase_4_contract_ambiguities_classified.txt:L1-82
+Analyzed contracts_revision_proposal.txt:L1-224
+Ran search architecture archive for Phase 5 context
+Analyzed _dataset.py:L1-120
+Analyzed _partition.py:L1-120
+Ran list archived architecture headings
+Analyzed architecture.md:L91-185
+Analyzed architecture.md:L1984-2135
+Analyzed architecture.md:L2343-2408
+Analyzed dataset_reference.py:L1-120
+Analyzed work_directory.py:L1-120
+Analyzed transfer_preparation.py:L1-120
+Ran list EvaluationTask declarations
+Analyzed tests.yml:L1-48
+Analyzed evaluation_task.py:L1458-1525
+Ran list _partition.py functions
+
+I reviewed AGENTS.md, contracts.md, roadmap.md, and the implemented Phases 1–4 sources to verify contract readiness for **Phase 5: Technically enforced model execution boundary** (roadmap.md). No files were modified.
+
+---
+
+## 1. Verification Summary Against Phases 1–4
+
+### Ready and reusable from Phases 1–4
+- **Identities, fixed inputs, and compatibility**: identity.py, execution.py, and compatibility.py provide `ParentEvaluation`, `AttemptInputs`, `ModelReference`, `ModelFamily`, `TaskKind`, and `CompatibilityMetadata`.
+- **Standardized prediction & failure records**: prediction.py (`RegressionPredictions`, `ClassificationPredictions`, and their validators) and failure.py (`FailureScope`, `TraceContext`, `FailureRecord`) already enforce exact sample/class order, value finiteness/bounds, and value-level failure provenance.
+- **Lifecycle & cooperative-stop vocabulary**: state.py provides `AttemptStatus`, `StopStatus`, `StopReason`, `StopDisposition`, `AttemptProgress`, and `WorkerObservation`.
+- **Worker layout & log codecs**: paths.py provides `WorkerStorageLayout`, `WorkerParentStorageLayout`, and `worker_dataset_directory`; logging.py provides `StructuredLogRecord` and JSONL codecs.
+
+### Verified gaps and cross-phase mismatches blocking Phase 5
+1. **No technical enforcement mechanism is specified**: roadmap.md requires a technically enforced filesystem and network boundary covering deserialization, reconstruction, model execution, and permitted framework child processes (not Python conventions or plain subprocesses). However, pyproject.toml declares no sandbox/container dependency, CI runs on `ubuntu-latest` (tests.yml), and local development runs on Windows.
+2. **Public vs. trusted trust boundary has no contract type**: configuration.py intentionally omits public/private distinction in `WorkerKind`, yet Phase 5 requires `load_model_in_boundary` to admit trusted executable deserialization only for root-local/private workers and strictly enforce declarative inputs for public workers.
+3. **Training vs. testing shuffle contradiction**: contracts.md states that workers shuffle *both training and testing* samples using `random_state`, whereas Phase 4's evaluation_task.py (`get_sample_order`) shuffles *only training* samples, and Phase 1's prediction.py and result.py require testing predictions in exact saved dataset fold order.
+4. **Worker storage layout gaps**:
+   - paths.py only provides legacy `worker_trusted_model_dill_path` (`.dill`), whereas contracts.md specifies `.pt`, `.joblib`, `.joblib`/`.pkl`/`.dill`, and deferred declarative/Parquet public model layouts.
+   - contracts.md nests `logs/worker_running.log` and `logs/worker_error.log` inside `attempt_results/model_<model_id>/`, while `WorkerStorageLayout` / `WorkerParentStorageLayout` define no log paths and logging.py only implements `append_root_log`.
+   - contracts.md and contracts.md do not yet specify the internal synchronized file layout under `datasets/dataset_<dataset_id>/` or how `worker_data_reference.parquet`'s `source` column resolves inline Parquet shards vs. `.npy`/`.npz` files.
+5. **Phase 1 `TraceContext.stage` and `FailureScope` invariants constrain Phase 5**: result.py and result.py require `stage="reconstruction"` for initial load/reconstruction failures, `fold_id` for post-reconstruction `FIT_PREDICTION` failures, `stage="prediction"` for sample-level prediction failures, and disallow `WORKER_PROCESS` inside `AttemptResult.failures`.
+
+---
+
+## 2. Top 5 Blocking Open Questions (Clarification Needed)
+
+1. **Concrete OS Enforcement Mechanism & Cross-Platform Policy**
+   - What concrete enforcement backend(s) should `ModelExecutionBoundary` implement in Phase 5 (e.g., Linux-native `bubblewrap`/namespaces or Landlock+seccomp-bpf, OCI containers via Docker/Podman, Windows AppContainer/Job Objects, or a pluggable backend protocol with a specific initial implementation)?
+   - When the required OS enforcement mechanism is unavailable on the host (for instance, on Windows if the initial backend targets Linux/containers), should `ModelExecutionBoundary` always **fail closed**, or should `root-local` / development environments use a separate approved policy?
+
+2. **Minimal Runtime Allowlist Inside the Enforced Boundary**
+   - Literally denying all filesystem and device access prevents Python imports, shared libraries (NumPy/SciPy/PyTorch/OpenMP), `/dev/shm` (used by `joblib`/`torch.utils.data.DataLoader`), and GPU device nodes (`/dev/nvidia*`).
+   - Should the enforced boundary allow **only**: (a) read-only access to the Python runtime/venv/system libraries (plus GPU device nodes when `device != "cpu"`), (b) an isolated boundary-private ephemeral scratch / shared-memory area (or none), and (c) zero access to root/worker managed storage, user files, and all network interfaces (including loopback)?
+
+3. **Boundary Process Lifetime, Invocation Granularity & Child-to-Host IPC Security**
+   - What is the lifetime of a `ModelExecutionBoundary` instance: **one boundary per attempt** (holding pristine model state inside the boundary across folds) or **one fresh boundary per fold/invocation**?
+   - To prevent a faulty or hostile model from executing arbitrary code in the unsandboxed host worker when returning results, should Phase 5 mandate a **non-executable IPC codec** (e.g., length-prefixed JSON + raw typed NumPy/Arrow buffers over an inherited anonymous pipe/socketpair—forbidding `pickle`/`dill` on boundary→host responses) and keep fitted model objects strictly inside the boundary (e.g., combined `fit_and_predict` per fold or boundary-local handles)?
+
+4. **Trust Profile Ownership & Public API Scope in Phase 5**
+   - Should trust mode (`trusted` for `root-local`/private vs. `public-declarative` for public workers) be represented as a worker-owned immutable policy (never overridable by root requests) passed into `ModelExecutionBoundary` and `load_model_in_boundary`?
+   - Should Phase 5 remain entirely **internal** (no new public symbols in `cocoonet` / `cocoonet.types` or contracts.md), or should worker/boundary policy configuration already be declared as public API in contracts.md?
+
+5. **Failure Classification & Stop Termination Semantics Inside the Boundary**
+   - How should Phase 5 classify:
+     - a **sandbox policy violation** by model code (e.g., forbidden file/network access raising `EACCES`/`EPERM`/`SIGSYS`), and
+     - an **unexpected boundary subprocess crash/OOM** (`SIGKILL`/`SIGSEGV`) during model code?
+     Should these map to scientific `FailureScope.FIT_PREDICTION` (preserving worker health and yielding `reconstruction_failed` / `validation_failed`), or to operational `ATTEMPT_FAILED` / `WORKER_PROCESS`?
+   - When `WorkerControl` receives a cooperative stop (`PARENT_INTERRUPTED` / `DUPLICATE_ACCEPTED`) while model code is executing inside `ModelExecutionBoundary`, should it wait strictly for the next cooperative boundary between invocations, or terminate the boundary process tree (immediately or after a grace timeout)?
+
+---
+
+## 3. Additional Blocking Open Questions (Deferred Table)
+
+| # | Area | Concise description | Affected Phase 5 component(s) |
+| --- | --- | --- | --- |
+| 6 | Training vs. testing shuffle semantics | Resolve contradiction between contracts.md (shuffling both train and test) vs. evaluation_task.py and prediction.py (shuffle training only; keep testing in saved dataset order). | `prepare_execution_inputs`, `validate_execution_outputs` |
+| 7 | Synchronized worker dataset layout | Specify internal file layout under `<worker_work_dir>/datasets/dataset_<dataset_id>/` and how `worker_data_reference.parquet`'s `source` column resolves inline Parquet shards vs. `.npy`/`.npz` files. | `prepare_execution_inputs` |
+| 8 | Multi-extension & public model paths | Replace/extend legacy `worker_trusted_model_dill_path` for `.pt`/`.joblib`/`.pkl`/`.dill` and settle whether Phase 5 defines an opaque public declarative model envelope before Phase 6/10. | `load_model_in_boundary` |
+| 9 | Worker-level vs. attempt-level logging | Clarify contracts.md where `logs/worker_*.log` is nested under `model_<model_id>/`, vs. worker-wide control events logged by `WorkerControl`, and add `append_worker_log`. | `WorkerControl` |
+| 10 | `WorkerControl` Phase 5 vs. Phases 11/13/16 scope | Confirm exact Phase 5 boundary for `WorkerControl` (async single/multi-boundary supervision, cooperative stop, non-blocking status snapshots) vs. Phase 11 (CPU/memory capacity admission) and Phases 13/16 (local/online transport). | `WorkerControl` |
+| 11 | In-memory feature/target array conventions | Specify exact dtypes and shapes returned by `prepare_execution_inputs` (regression `y` dtype, classification `y` container, and inline feature reshaping when `shape` is `None` vs. set). | `prepare_execution_inputs` |
+| 12 | Per-invocation timeouts & child-process limits | Clarify whether Phase 5 enforces boundary startup/invocation timeouts and process-tree/memory caps, or defers resource limits to Phase 11. | `ModelExecutionBoundary`, `WorkerControl` |
+
+---
+
+## 4. Absent Key Contracts Required to Consolidate Phase 5
+
+Per AGENTS.md, public API declarations and managed persistence layouts belong in contracts.md, while internal component contracts belong in roadmap.md and audited source code. Below are the 6 absent contracts needed before implementing Phase 5 units, each with a concrete example.
+
+### Contract 1: Execution Trust Profile & Enforced Boundary Policy (`ModelExecutionBoundary`)
+- **Ownership**: Internal contract (plus contracts.md if an ephemeral scratch directory is placed inside `<worker_work_dir>`).
+- **Why required**: `ModelExecutionBoundary` needs an explicit, immutable policy separating `trusted` vs. `public-declarative` execution, filesystem/network denial, minimal runtime read-only/device allowlist, and enforcement backend selection (failing closed when unsupported).
+- **Example**:
+```python
+from dataclasses import dataclass
+from enum import StrEnum
+from pathlib import Path
+from typing import Literal
+
+
+class ExecutionTrustMode(StrEnum):
+    TRUSTED = "trusted"                      # root-local and private online workers
+    PUBLIC_DECLARATIVE = "public-declarative"  # public online workers (no pickle/dill/joblib exec)
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class BoundaryPolicy:
+    trust_mode: ExecutionTrustMode
+    device: str = "cpu"
+    allow_network: Literal[False] = False
+    readonly_runtime_paths: tuple[Path, ...] = ()
+    ephemeral_scratch_bytes: int | None = None
+    enforcement_backend: str = "auto"
+
+
+class ModelExecutionBoundary:
+    def __init__(self, policy: BoundaryPolicy) -> None: ...
+    def start(self) -> None: ...
+    def is_alive(self) -> bool: ...
+    def terminate(self, *, grace_timeout_s: float = 5.0) -> None: ...
+    def close(self) -> None: ...
+```
+
+### Contract 2: Worker-Side Model Artifact & Boundary Load Contract (`load_model_in_boundary`)
+- **Ownership**: Persistence path rules in contracts.md and contracts.md; load-input/handle records in internal source.
+- **Why required**: Deserialization itself must execute inside the boundary—the host worker cannot unpickle/dill-load first—and must support `.pt`/`.joblib`/`.pkl`/`.dill` for trusted mode while rejecting them in `public-declarative` mode in favor of a declarative specification + non-executable weights envelope.
+- **Example**:
+```python
+from dataclasses import dataclass
+from typing import Literal
+
+from cocoonet._contracts.execution import ModelReference
+from cocoonet._contracts.failure import FailureRecord
+
+type TrustedModelFormat = Literal["joblib", "pkl", "dill", "pt"]
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class TrustedModelPayload:
+    model_reference: ModelReference
+    serialization_format: TrustedModelFormat
+    payload_bytes: bytes  # read by host worker before crossing boundary; never deserialized on host
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class DeclarativeModelPayload:
+    model_reference: ModelReference
+    specification_json: str
+    weight_blobs: tuple[tuple[str, bytes], ...] = ()  # non-executable tensor/Parquet payloads
+
+
+type BoundaryModelInput = TrustedModelPayload | DeclarativeModelPayload
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class BoundaryModelHandle:
+    handle_id: str
+    model_reference: ModelReference
+    trust_mode: ExecutionTrustMode
+
+
+def load_model_in_boundary(
+    boundary: ModelExecutionBoundary,
+    model_input: BoundaryModelInput,
+    *,
+    context: TraceContext,
+) -> BoundaryModelHandle | FailureRecord: ...
+```
+
+### Contract 3: Framework Data Access & In-Memory Execution Input Contract (`prepare_execution_inputs`)
+- **Ownership**: Worker synchronized dataset layout & shuffle clarification in contracts.md, contracts.md, and contracts.md; in-memory input record in internal source.
+- **Why required**: Model code has zero filesystem permission; framework-owned `prepare_execution_inputs` must read worker-managed dataset artifacts with containment checks, materialize contiguous typed arrays at configured `FloatingPrecision`, apply deterministic training-order shuffling, and preserve exact testing sample order.
+- **Example**:
+```python
+from dataclasses import dataclass
+from pathlib import Path
+import numpy as np
+from numpy.typing import NDArray
+
+from cocoonet._contracts.data import FoldRecord, PartitionSchedule, SampleRecord
+from cocoonet._contracts.execution import TaskKind
+from cocoonet._contracts.identity import FoldId, SampleId, ScalarLabel
+from cocoonet._dataset import DatasetInputKind, FloatingPrecision
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class ExecutionInputs:
+    fold: FoldRecord
+    task_kind: TaskKind
+    floating_precision: FloatingPrecision
+    training_sample_ids: tuple[SampleId, ...]   # deterministic shuffled order when shuffle=True
+    testing_sample_ids: tuple[SampleId, ...]    # exact saved fold order matching FoldRecord
+    x_train: NDArray[np.floating]               # shape (n_train, *feature_shape)
+    y_train: NDArray[np.floating] | tuple[ScalarLabel, ...]
+    x_test: NDArray[np.floating]                # shape (n_test, *feature_shape)
+    class_labels: tuple[ScalarLabel, ...]       # () for regression
+
+
+def prepare_execution_inputs(
+    *,
+    samples: tuple[SampleRecord, ...],
+    schedule: PartitionSchedule,
+    fold_id: FoldId,
+    dataset_root: Path,
+    input_kind: DatasetInputKind,
+    task_kind: TaskKind,
+    floating_precision: FloatingPrecision,
+    shape: tuple[int, ...] | None,
+    class_labels: tuple[ScalarLabel, ...] = (),
+) -> ExecutionInputs: ...
+```
+And corresponding worker dataset directory convention for contracts.md:
+```text
+<worker_work_dir>/datasets/dataset_<dataset_id>/
+  <source_stem>_compressed.parquet | cocoonet_dataset_shard_<nnn>.parquet  # inline datasets
+  <relative_sample_path>.npy | <relative_sample_path>.npz                  # file datasets
+```
+
+### Contract 4: Isolated Invocation & Non-Executable Boundary IPC Contract (`invoke_model_in_boundary`)
+- **Ownership**: Internal boundary-protocol contract.
+- **Why required**: Defines the exact operations executed inside `ModelExecutionBoundary`, the non-executable wire framing for boundary→host responses (preventing host-side code execution via `pickle`/`dill`), and the raw output container handed to `validate_execution_outputs`.
+- **Example**:
+```python
+from dataclasses import dataclass
+from enum import StrEnum
+import numpy as np
+from numpy.typing import NDArray
+
+from cocoonet._contracts.failure import FailureRecord
+from cocoonet._contracts.identity import ScalarLabel
+
+
+class BoundaryOperation(StrEnum):
+    VALIDATE_CANDIDATE = "validate_candidate"
+    FIT_AND_PREDICT = "fit_and_predict"
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class RawRegressionOutput:
+    values: NDArray[np.floating]  # 1D array aligned with ExecutionInputs.testing_sample_ids
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class RawClassificationOutput:
+    class_labels: tuple[ScalarLabel, ...]  # model-reported column order prior to alignment check
+    predicted_labels: tuple[ScalarLabel, ...]
+    probabilities: NDArray[np.floating]    # 2D array (n_test, len(class_labels))
+
+
+type RawModelOutput = RawRegressionOutput | RawClassificationOutput
+
+
+def invoke_model_in_boundary(
+    boundary: ModelExecutionBoundary,
+    handle: BoundaryModelHandle,
+    operation: BoundaryOperation,
+    inputs: ExecutionInputs | None = None,
+    *,
+    context: TraceContext,
+) -> RawModelOutput | FailureRecord: ...
+```
+*(Wire framing invariant: host↔boundary messages over an inherited anonymous pipe/socketpair use length-prefixed UTF-8 JSON headers plus raw typed NumPy/Arrow byte buffers; the host never calls `pickle.loads` or `dill.loads` on bytes received from the boundary.)*
+
+### Contract 5: Output Validation & Scoped Failure-Mapping Contract (`validate_execution_outputs`)
+- **Ownership**: Internal validation contract aligned with Phase 1 prediction.py and failure.py.
+- **Why required**: Mediates raw boundary outputs (or boundary failures) into Phase 1's `RegressionPredictions` / `ClassificationPredictions` or `FailureRecord`s without leaking raw model objects or violating Phase 1 `TraceContext.stage` / `FailureScope` rules.
+- **Example**:
+```python
+from dataclasses import dataclass
+
+from cocoonet._contracts.data import FoldRecord
+from cocoonet._contracts.execution import TaskKind
+from cocoonet._contracts.failure import FailureRecord, TraceContext
+from cocoonet._contracts.identity import ScalarLabel
+from cocoonet._contracts.prediction import PredictionBatch
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class ValidatedExecutionOutput:
+    predictions: PredictionBatch | None
+    failures: tuple[FailureRecord, ...]
+
+
+def validate_execution_outputs(
+    raw_output: RawModelOutput | FailureRecord,
+    *,
+    fold: FoldRecord,
+    task_kind: TaskKind,
+    class_labels: tuple[ScalarLabel, ...],
+    context: TraceContext,
+) -> ValidatedExecutionOutput: ...
+```
+- **Failure-mapping example** (to be confirmed via Question 5):
+  - `load_model_in_boundary` error → `FailureScope.FIT_PREDICTION`, `context.stage="reconstruction"`, `fold_id=None`.
+  - Model exception / invalid shape / NaN / out-of-range probability in `fit_and_predict` → `FailureScope.FIT_PREDICTION`, `context.stage="fit"` or `"prediction"`, `fold_id=fold.fold_id`.
+  - Sandbox policy violation or boundary crash → mapped per confirmed Question 5 rule (`FIT_PREDICTION` vs. `WORKER_PROCESS`), never terminating `WorkerControl`.
+
+### Contract 6: Responsive Worker Control & Worker Logging Contract (`WorkerControl`)
+- **Ownership**: Internal async control contract + worker log layout clarification in contracts.md and paths.py.
+- **Why required**: Guarantees that long-running model loads/fits/predictions execute asynchronously inside supervised `ModelExecutionBoundary` processes while control queries, cooperative stop transitions (`StopDisposition`), and worker structured logging remain non-blocking and resilient to attempt/boundary failures.
+- **Example**:
+```python
+from collections.abc import Awaitable, Callable
+
+from cocoonet._contracts.execution import AttemptInputs
+from cocoonet._contracts.identity import AttemptId, WorkerId
+from cocoonet._contracts.state import AttemptProgress, StopReason, WorkerObservation
+
+
+class WorkerControl:
+    def __init__(
+        self,
+        *,
+        worker_id: WorkerId,
+        policy: BoundaryPolicy,
+    ) -> None: ...
+
+    async def submit_attempt(
+        self,
+        inputs: AttemptInputs,
+        runner: Callable[[ModelExecutionBoundary, Callable[[], bool]], Awaitable[None]],
+    ) -> None: ...
+
+    async def request_stop(
+        self,
+        attempt_id: AttemptId,
+        reason: StopReason,
+    ) -> AttemptProgress: ...
+
+    def inspect_attempt(self, attempt_id: AttemptId) -> AttemptProgress: ...
+    def observe_worker(self) -> WorkerObservation: ...
+    async def shutdown(self) -> None: ...
+```
+And worker-wide vs. attempt-level log path clarification for contracts.md:
+```text
+<worker_work_dir>/
+  logs/
+    worker_running.log          # WorkerControl lifecycle & boundary supervision events
+    worker_error.log            # Worker-level operational/infrastructure errors
+  results/parent_<parent_id>/attempt_results/model_<model_id>/
+    logs/
+      worker_running.log        # Attempt-scoped running events retained in the model bundle
+      worker_error.log          # Attempt-scoped error events retained in the model bundle
+```
+
+---
+
+Once you clarify the 5 blocking questions above (and confirm whether you want any of the deferred table items settled now before Phase 5 implementation), we can align contracts.md (with your explicit approval) and roadmap.md, then proceed unit-by-unit into Phase 5.

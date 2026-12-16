@@ -921,6 +921,70 @@ def worker_trusted_model_dill_path(
 
 
 @validate_args
+def worker_trusted_model_path(
+    layout: WorkerStorageLayout,
+    parent_id: ParentId,
+    model_id: ModelId,
+    extension: str,
+    /,
+) -> Path:
+    """Locate a worker's trusted model artifact in the selected format.
+
+    Parameters
+    ----------
+    layout
+        Worker storage layout containing the model.
+    parent_id
+        Parent identifier represented as 16 lowercase hexadecimal characters.
+    model_id
+        Canonical positive decimal model identifier.
+    extension
+        Selected lowercase extension, including the leading dot. Supported
+        extensions are ``.pt``, ``.joblib``, ``.pkl``, and ``.dill``.
+
+    Returns
+    -------
+    pathlib.Path
+        Path to the selected artifact, even if it has yet to be written.
+
+    Raises
+    ------
+    TypeError
+        If an argument has an incorrect runtime type.
+    ValueError
+        If an identifier or extension is invalid, the models directory is
+        outside the worker directory, or the artifact path redirects elsewhere.
+    StorageError
+        If a path cannot be physically resolved.
+
+    Notes
+    -----
+    The caller selects the family-compatible extension. This function
+    locates only that artifact and creates no filesystem entries.
+
+    Node usage scope: Worker - Locates the selected trusted model artifact.
+    """
+    _validate_parent_id(parent_id)
+    _validate_positive_decimal_identifier(model_id, field="model_id")
+    if extension not in (".pt", ".joblib", ".pkl", ".dill"):
+        raise ValueError(f"Unsupported trusted model extension: {extension!r}.")
+
+    canonical_work_dir = resolve_physical_path(layout.work_dir)
+    canonical_models = resolve_physical_path(layout.models)
+    if not _is_path_within(canonical_models, canonical_work_dir):
+        raise ValueError(
+            f"Worker models directory {str(canonical_models)!r} must be "
+            f"contained within worker node working directory {str(canonical_work_dir)!r}."
+        )
+
+    # Reject redirection that changes the selected parent or artifact path.
+    path = canonical_models / f"parent_{parent_id}" / f"model_{model_id}{extension}"
+    if not _paths_equal(resolve_physical_path(path), path):
+        raise ValueError(f"Trusted worker model path {str(path)!r} must not redirect to another location.")
+    return path
+
+
+@validate_args
 def root_bundle_publication_paths(
     layout: RootStorageLayout,
     model_id: ModelId,

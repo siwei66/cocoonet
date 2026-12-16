@@ -35,6 +35,7 @@ from cocoonet._storage.paths import (
     worker_bundle_publication_paths,
     worker_dataset_directory,
     worker_trusted_model_dill_path,
+    worker_trusted_model_path,
 )
 
 
@@ -757,6 +758,68 @@ def test_worker_trusted_model_dill_path_returns_exact_path_without_io(
 
     assert path == (layout.models / "parent_0123456789abcdef" / "model_2.dill")
     assert not path.exists()
+
+
+@pytest.mark.parametrize("extension", [".pt", ".joblib", ".pkl", ".dill"])
+def test_worker_trusted_model_path_uses_selected_extension(tmp_path: Path, extension: str) -> None:
+    """Build the exact selected artifact path without creating storage."""
+    layout = build_worker_storage_layout(tmp_path / "worker")
+    path = worker_trusted_model_path(layout, ParentId("0123456789abcdef"), ModelId("2"), extension)
+
+    assert path == layout.models / "parent_0123456789abcdef" / f"model_2{extension}"
+    assert not layout.work_dir.exists()
+
+
+@pytest.mark.parametrize(
+    ("parent_id", "model_id", "extension", "message"),
+    [
+        ("../invalid", "2", ".pt", "parent_id must be exactly 16 lowercase hexadecimal"),
+        ("0123456789abcdef", "02", ".pt", "model_id must be canonical positive decimal text"),
+        ("0123456789abcdef", "2", ".PT", "Unsupported trusted model extension"),
+        ("0123456789abcdef", "2", "../model.pt", "Unsupported trusted model extension"),
+    ],
+)
+def test_worker_trusted_model_path_rejects_invalid_components(
+    tmp_path: Path, parent_id: str, model_id: str, extension: str, message: str
+) -> None:
+    """Reject identifiers and extensions outside the managed path contract."""
+    layout = build_worker_storage_layout(tmp_path / "worker")
+
+    with pytest.raises(ValueError, match=message):
+        worker_trusted_model_path(layout, ParentId(parent_id), ModelId(model_id), extension)
+
+
+def test_worker_trusted_model_path_rejects_external_models_directory(tmp_path: Path) -> None:
+    """Reject layouts that place model storage outside the worker directory."""
+    layout = build_worker_storage_layout(tmp_path / "worker")
+    layout = replace(layout, models=tmp_path / "outside_models")
+
+    with pytest.raises(ValueError, match="Worker models directory .* must be contained"):
+        worker_trusted_model_path(layout, ParentId("0123456789abcdef"), ModelId("2"), ".pt")
+
+
+@pytest.mark.parametrize("redirect_parent", [True, False])
+def test_worker_trusted_model_path_rejects_redirects(tmp_path: Path, redirect_parent: bool) -> None:
+    """Reject a redirected parent directory or artifact file."""
+    layout = build_worker_storage_layout(tmp_path / "worker")
+    parent = layout.models / "parent_0123456789abcdef"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+
+    if redirect_parent:
+        parent.parent.mkdir(parents=True)
+        link, target = parent, outside
+    else:
+        parent.mkdir(parents=True)
+        link, target = parent / "model_2.pt", outside / "model_2.pt"
+        target.touch()
+    try:
+        link.symlink_to(target, target_is_directory=redirect_parent)
+    except OSError as error:
+        pytest.skip(f"symlinks are unavailable: {error}")
+
+    with pytest.raises(ValueError, match="Trusted worker model path .* must not redirect"):
+        worker_trusted_model_path(layout, ParentId("0123456789abcdef"), ModelId("2"), ".pt")
 
 
 def test_unit_paths_reject_invalid_identifiers(

@@ -1,0 +1,136 @@
+## A. Blocking Open Questions
+
+
+### A. Concrete OS Enforcement Mechanism & Cross-Platform Policy
+
+- Use a pluggable backend protocol for ModelExecutionBoundary, with OCI containers (Docker/Podman) as the initial cross-platform backend for Linux, Windows, and macOS. Always fail closed when no enforced backend is available.
+
+---
+
+### B. Minimal Runtime Allowlist Inside the Enforced Boundary
+
+- Read-only runtime access: Allow read-only access to the Python runtime, virtual environment/packages, and required system/math libraries, plus GPU device nodes only when device != "cpu".
+- Ephemeral private scratch / shared memory: Allow an isolated, boundary-private ephemeral scratch and shared-memory area (e.g., /dev/shm and temp dir) so multi-process framework features (joblib n_jobs > 1, PyTorch DataLoader num_workers > 0) work without exposing host or other-attempt state, and wipe it when the boundary exits.
+- Zero storage & network access: Deny all access to user files, root/worker managed storage (datasets and results remain handled strictly outside the boundary by the trusted worker host), and all network interfaces including loopback (localhost).
+
+---
+
+### C. Boundary Process Lifetime, Invocation Granularity & Child-to-Host IPC Security
+
+- Lifetime: One boundary per attempt (reused across folds of that model for speed, cloning pristine state per fold—and automatically spawning a fresh boundary only if a fold crashes the child process).
+- IPC codec: Yes, mandate a non-executable codec (length-prefixed JSON + raw NumPy/Arrow buffers over an inherited pipe/socketpair) and forbid pickle/dill on boundary→host replies.
+- Granularity: Keep all model objects inside the boundary via plain string handles, and use a combined `fit_and_predict` call per fold so only plain data ever crosses back to the host.
+
+---
+
+### D. Trust Profile Ownership & Public API Scope in Phase 5
+
+(a) Trust Profile Ownership:
+- Use two explicit trust modes: private (for root-local and private online workers, permitting trusted custom-model deserialization) and declarative (for public online workers, permitting only declarative specifications and non-executable model data).
+- Represent this trust mode as a worker-owned immutable policy (configured by the worker, never overridable by root requests) and pass it into ModelExecutionBoundary and load_model_in_boundary.
+- Keep Phase 5 entirely internal for now—do not add new public API symbols to cocoonet, cocoonet.types, or contracts.md until the worker-startup/service phases are designed.
+
+(b) Public API Scope in Phase 5:
+- Keep Phase 5 entirely internal for now (no new public API symbols in contracts.md yet), and expose user-facing worker configuration only when the worker-startup phases arrive.
+
+---
+
+### E. Failure Classification & Stop Termination Semantics Inside the Boundary
+
+- Sandbox policy violations (e.g., forbidden file/network access raising EACCES/EPERM/SIGSYS from model code): classify as scientific FailureScope.FIT_PREDICTION (stage="reconstruction" during model loading, or fold-scoped validation_failed during fit/predict), keeping WorkerControl healthy and producing an inspectable failure bundle.
+- Unexpected boundary subprocess crashes / OOM (SIGKILL/SIGSEGV during model execution): classify as operational AttemptStatus.ATTEMPT_FAILED (no scientific result bundle, preserving worker health so the root may retry if configured). Reserve FailureScope.WORKER_PROCESS strictly for host WorkerControl or boundary-infrastructure failures.
+- Cooperative stops (PARENT_INTERRUPTED / DUPLICATE_ACCEPTED) while model code is executing: use cooperative checks between boundary invocations + grace-period termination—do not start new invocations once stop is requested, wait a short grace timeout if an invocation is currently active inside ModelExecutionBoundary, and terminate the boundary process tree if it does not exit in time so the slot is released cleanly and StopStatus transitions to OBSERVED.
+
+---
+
+### F. Should shuffling apply only to training samples, or also to testing samples?
+
+Training only.
+
+---
+
+### G. How does prepare_execution_inputs locate sample features inside the worker's dataset directory?
+
+Yes—relative paths inside dataset_<dataset_id>/ with physical containment validation and sample_id lookup for inline Parquet shards.
+
+---
+
+### H. What exact in-memory array shapes and dtypes should prepare_execution_inputs hand to the model boundary?
+
+Yes—contiguous NDArray at configured floating_precision for X, float64 1D array for regression y so target precision is never silently degraded by float16 feature settings, and tuple[ScalarLabel, ...] for classification y matching Phase 1 contracts.
+
+---
+
+### I. How should load_model_in_boundary handle multi-extension trusted models and public declarative models before Phases 6 & 10?
+
+All ambiguities for **Question 9** are now resolved. Here is the finalized contract answer for Question 9:
+
+#### Resolved Answer to Question 9 (`load_model_in_boundary` for Multi-Extension Trusted & Public Declarative Models)
+
+1. **Boundary-Enforced Dispatch by Trust Mode, Model Family, and Format (Option 9A)**
+   - Deserialization and reconstruction happen **exclusively inside `ModelExecutionBoundary`**—the host worker never unpickles or executes model payloads before crossing the boundary.
+   - `load_model_in_boundary` dispatches inside the boundary on `(trust_mode, ModelFamily, serialization_format / payload_kind)`:
+     - **Trusted mode (`root-local` / `private`)**:
+       - Accepts persisted trusted payloads in `.pt`, `.joblib`, `.pkl`, and `.dill` (matching [contracts.md](file:///e:/swectral_new/cocoonet/contracts.md#L605-L607)).
+       - Enforces family-to-extension rules (`.pt` for PyTorch; `.joblib` for standard scikit-learn; `.joblib`, `.pkl`, or `.dill` for scikit-learn-like; no cross-format fallback against the same bytes).
+       - Delegates actual loading/semantic validation to a minimal boundary-internal loader registry keyed by `(ModelFamily, serialization_format)` so Phases 6 and 10 plug in their concrete adapters without changing Phase 5's boundary protocol.
+     - **Public-declarative mode (`public`)**:
+       - **Strictly rejects** all executable payloads (`.joblib`, `.pkl`, `.dill`, executable `.pt`) at the boundary gate *before* any deserializer is invoked.
+       - Accepts only an **opaque declarative payload envelope** (declarative specification + non-executable weight blobs/Parquet bytes) and delegates reconstruction to registered Phase 6/10 declarative reconstructors (returning a scoped reconstruction `FailureRecord` if no reconstructor is registered for the requested family/component).
+
+2. **Worker Model Path Contract Update**
+   - Add a format-aware worker trusted model path helper in [paths.py](file:///e:/swectral_new/cocoonet/src/cocoonet/_storage/paths.py#L866-L920) supporting `models/parent_<parent_id>/model_<model_id>.<ext>` for `.pt`, `.joblib`, `.pkl`, and `.dill` (matching [contracts.md](file:///e:/swectral_new/cocoonet/contracts.md#L538)), replacing the `.dill`-only assumption while keeping any legacy helper isolated until removed.
+
+3. **Resulting Phase Boundaries**
+   - **Phase 5**: Owns the trust-mode gate, family/extension enforcement, minimal boundary-internal loader/reconstructor dispatch interface, and opaque declarative payload envelope.
+   - **Phases 6 & 10**: Register the concrete scikit-learn / scikit-learn-like (Phase 6) and PyTorch (Phase 10) trusted loaders and public declarative reconstructors without altering Phase 5's boundary contract.
+
+---
+
+### J. What exact responsibilities belong to WorkerControl in Phase 5 vs. Phases 11, 13, and 16?
+
+#### Resolved Answer to Question 10 (`WorkerControl` Scope: Phase 5 vs. Phases 11, 13, and 16)
+
+1. **Independent Asynchronous Supervisor (Phase 5)**
+   - `WorkerControl` is an independent `asyncio`-based supervisor that does **not** depend on or control the worker's data/model synchronization workflows or model-evaluation internals.
+   - It supervises isolated execution boundaries/processes asynchronously so worker control, cooperative stop handling (`StopDisposition`: `NONE -> REQUESTED -> OBSERVED` for `PARENT_INTERRUPTED` / `DUPLICATE_ACCEPTED`), and non-blocking status inspection (`AttemptProgress`, `WorkerObservation`) remain responsive during heavy compute.
+   - Faults, limit breaches, or crashes in supervised processes are contained and never crash `WorkerControl`.
+
+2. **Full Worker-Level Resource Detection & Dynamic Limit Enforcement (Moved into Phase 5)**
+   - Resource protection is **worker-scoped and dynamic**, based on reserved total worker resources rather than a static `N - 1` formula (since different models have different resource demands). Any single supervised process hitting a reserved resource limit is terminated/failed so arbitrary model execution cannot crash the worker host.
+   - **Enforcement mechanism (Hybrid — 1C)**: Combines OS-level containment/caps where available (CPU pinning/throttling, Job Objects / cgroups, bounded scratch cap) with an asynchronous watchdog monitoring worker-wide headroom.
+   - **Resource rules**:
+     - **CPU (2A)**: Throttle/pin supervised processes to permitted cores without failing them for 100% CPU utilization; report a CPU limit error only on enforcement failure or insufficient host CPUs.
+     - **RAM (2C)**: Enforce `memory_reserve_pct` as system-wide RAM headroom, with a **strictly positive minimum reserve** (e.g., `>= 1%`; `0%` is disallowed).
+     - **Hard-drive space (2E)**: Guard both the boundary ephemeral scratch cap and the `<worker_work_dir>` volume free-space reserve, also with a **strictly positive minimum reserve** (e.g., `>= 1%`; `0%` is disallowed).
+
+3. **Clear Error-Logging Boundary (4A)**
+   - **Worker-wide system errors** (e.g., worker-wide CPU/RAM/disk exhaustion or supervisor infrastructure errors) are written by `WorkerControl` to:
+     `<worker_work_dir>/sys_logs/worker_system_error.log`.
+   - **Attempt/model-scoped errors** (errors attributable to a specific user model/attempt) remain in the attempt's `attempt_results/model_<model_id>/logs/worker_error.log`.
+   - Because disk reserve is strictly positive (never `0%`), `ENOSPC` during system-error logging should not occur in normal operation; as a defensive fallback, if a log write still fails with `ENOSPC`, `WorkerControl` retains the error in memory and writes to `stderr` without crashing.
+
+4. **Resulting Phase Boundaries**
+   - **Phase 5**: `WorkerControl` owns asynchronous process/boundary supervision, cooperative stop handling, non-blocking status inspection, fault containment, **full worker-level resource detection & dynamic reserve-based enforcement (CPU, RAM, disk)**, and worker-wide system error logging (`sys_logs/worker_system_error.log`).
+   - **Phase 11**: Narrowed strictly to **concurrent attempt admission and scheduling** (multi-attempt concurrency coordination and slot reservations built on top of Phase 5's dynamic worker resource monitor/guardrails).
+   - **Phases 13 & 16**: Own root-local IPC transport (Phase 13) and online TLS/WSS networking and heartbeats (Phase 16), interacting with `WorkerControl` without coupling it to sync or evaluation internals.
+
+#### Follow-Up Items Noted for Question `### 10.`
+When you are ready to apply approved documentation/code updates before Phase 5 implementation:
+- [contracts.md](file:///e:/swectral_new/cocoonet/contracts.md#L532-L563): Add `<worker_work_dir>/sys_logs/worker_system_error.log` to §2.2 (requires your explicit approval).
+- [roadmap.md](file:///e:/swectral_new/cocoonet/roadmap.md#L133-L151) & [roadmap.md](file:///e:/swectral_new/cocoonet/roadmap.md#L250-L269): Move worker resource detection/enforcement into Phase 5, replace static `N - 1` wording with dynamic reserve-based resource management, and narrow Phase 11 to concurrency/scheduling.
+- [configuration.py](file:///e:/swectral_new/cocoonet/src/cocoonet/configuration.py#L228) & [paths.py](file:///e:/swectral_new/cocoonet/src/cocoonet/_storage/paths.py#L565-L579): Update `memory_reserve_pct` validation (currently `0.0 <= memory_reserve_pct <= 100.0`) to enforce the strictly positive minimum reserve, and add `sys_logs` to `WorkerStorageLayout` in their respective approved units.
+
+---
+
+### K. Should <worker_work_dir>/sys_logs/ include a worker-wide running log, or only worker_system_error.log?
+
+Option 11A — Both worker_system_running.log and worker_system_error.log under <worker_work_dir>/sys_logs/
+
+And you should make it clear that only the system-wide events like starting and finishing / stopping an attempt is recorded, the exact attempt level running details like modeling or model evaluation process events are stored in the `attempt_results/model_<model_id>/logs/worker_running.log` only.
+
+---
+
+### L. Should Phase 5 enforce boundary startup/invocation timeouts and process-tree cleanup/fork-bomb caps?
+
+Option 12A — Always enforce boundary startup/IPC-handshake timeout + guaranteed process-tree termination; keep model invocation timeout optional (None by default)

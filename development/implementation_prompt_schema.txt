@@ -5,12 +5,16 @@ According to the current `AGENTS.md`, `contracts.md`, `roadmap.md` and the imple
 
 ---
 
-If there is blocking open questions for the implementation, please ask me with clarification. You can ask me at most 5 open questions in your next reply, please choose the most important blocking ones.
-If there are more blocking open questions, please list in a table with concise description and wait deferred solution.
+Section 1:
+
+If there is blocking open questions for the implementation, please ask me with clarification. You can ask me at most 5 open questions for this section in your reply, please choose the most important blocking ones.
+If there are more blocking open questions, please list them in a table with one-line concise description and wait deferred solution.
 
 ---
 
-Check the absent key contracts that must be specified for consolidating phase 5 implementation.
+Section 2:
+
+Check the absent key contracts that must be specified for consolidating the implementation of the next phase.
 Report the necessary unspecified contracts one by one with the corresponding example respectively in your reply.
 
 ---

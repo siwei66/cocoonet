@@ -12,7 +12,7 @@
 8. Ordinary reports and visualization data
 9. Optional sample influence
 10. PyTorch reconstruction and evaluation integration
-11. Bounded parallel evaluation and worker resource control
+11. Bounded parallel evaluation and attempt scheduling
 12. Complete attempt result bundles and worker persistence
 13. Local coordinator, worker control, and result acceptance
 14. Bounded operations, delivery waits, and result retention
@@ -134,20 +134,22 @@ Source adapters standardize supported tables one source at a time and preserve e
 
 ### Intention
 
-Establish a worker-side boundary that contains executable loading, reconstruction, and model operations while keeping control responsive. Private and root-local execution retain trusted custom-model support, and public execution has a separate declarative input boundary. The coordinator remains outside model execution.
+Establish an internal worker-side boundary that contains executable loading, reconstruction, and model operations while keeping asynchronous worker supervision responsive and preventing arbitrary model execution from exhausting host CPU, RAM, or disk resources. A worker-owned immutable trust policy separates `private` mode (root-local and private online workers with trusted custom-model deserialization) from `declarative` mode (public online workers admitting only declarative specifications and non-executable model data). Phase 5 introduces no public APIs, and the coordinator remains outside model execution.
 
 ### Technical route
 
-A technically enforced filesystem and network boundary surrounds model execution and permitted framework child processes. Framework-owned data access supplies in-memory inputs, and output validation returns aligned values or scoped failures. Responsive control and attempt execution have separate lifetimes. The enforcement mechanism remains an explicit design dependency rather than a claim established by authentication, process separation, or Python conventions alone.
+A pluggable backend protocol—using OCI containers (Docker or Podman) as the initial cross-platform backend and failing closed whenever no enforced backend is available—isolates deserialization, reconstruction, model operations, and framework child processes. Inside the boundary, access is limited to read-only runtime and system libraries (plus GPU devices only for non-CPU workers) and a wiped ephemeral scratch/shared-memory area, with all user files, managed storage, and network interfaces including loopback denied. Each attempt uses one boundary reused across folds (respawned after a crash), enforcing a startup/handshake timeout, guaranteed process-tree cleanup, and optional invocation timeouts. Models stay inside the boundary behind plain handles with combined fold fit-and-predict calls over a non-executable JSON-and-buffer IPC codec forbidding `pickle` or `dill` on boundary-to-host replies; loading enforces worker-owned `private` multi-extension dispatch or `declarative`-only admission. Host-side data access resolves containment-checked paths inside the worker dataset directory, shuffles training samples only, preserves testing order, and supplies contiguous configured-precision features with `float64` regression or label-tuple classification targets. Output validation maps sandbox violations to scientific fit/prediction failures and unexpected boundary crashes to operational attempt failures. Independent asynchronous `WorkerControl` applies dynamic reserve-based CPU, RAM, and disk protection via hybrid OS containment and watchdog monitoring with strictly positive minimum reserves, handles cooperative stops with grace-period termination, and writes worker-wide lifecycle/system-error logs under `sys_logs/` separately from per-model attempt logs.
 
 ### Unit component map
 
 | Unit | Component names (planned) | Intention | Technical tip |
 | --- | --- | --- | --- |
-| Execution boundary | `ModelExecutionBoundary` | Own the selected enforcement mechanism and its execution lifetime. | — |
-| Framework data access | `prepare_execution_inputs`, `validate_execution_outputs` | Mediate data entry and standardized model output. | Data access ownership and model permission remain distinct. |
-| Isolated invocation | `load_model_in_boundary`, `invoke_model_in_boundary` | Cover both executable loading and later model operations. | Deserialization is an execution boundary as well as an input operation. |
-| Responsive control | `WorkerControl` | Keep communication and cooperative lifecycle handling available during evaluation. | — |
+| Worker storage and reserve prerequisites | `worker_trusted_model_path`, `WorkerStorageLayout` (`sys_logs`), `append_worker_log`, `validate_worker_configuration` | Provide format-aware worker model paths, `sys_logs/` routing, and strictly positive reserve validation required by Phase 5. | Keep legacy `.dill` helpers isolated. Route worker-wide system logs to `sys_logs/` (with an `ENOSPC` stderr/in-memory fallback) and enforce a strictly positive minimum `memory_reserve_pct` (`>= 1%`). |
+| Execution boundary | `ExecutionTrustMode`, `BoundaryPolicy`, `ModelExecutionBoundary`, `OCIContainerBackend` | Own the pluggable enforcement backend, worker-owned trust profile, non-executable IPC channel, and attempt-scoped boundary lifetime. | Start with OCI containers (Docker/Podman) and fail closed when unavailable. Allow only read-only runtime/library mounts (plus GPU devices when non-CPU) and a wiped ephemeral scratch/shared-memory area; deny user files, managed storage, and all networking including loopback. Enforce startup/handshake timeouts, process-tree cleanup, and optional invocation timeouts; forbid `pickle`/`dill` on boundary-to-host replies. |
+| Framework data access | `prepare_execution_inputs`, `validate_execution_outputs` | Mediate host-side dataset reading into in-memory inputs and validate raw outputs into standardized predictions or scoped failures. | Resolve relative paths contained within `datasets/dataset_<dataset_id>/` (matching inline Parquet shards by `sample_id` and file-backed `.npy`/`.npz` samples). Shuffle training samples only, preserve saved testing order, and produce contiguous configured-precision `X`, `float64` regression `y`, and `ScalarLabel` tuples for classification `y`. Map sandbox violations to scientific `FIT_PREDICTION` failures and unexpected boundary crashes to operational `ATTEMPT_FAILED`. |
+| Isolated invocation | `load_model_in_boundary`, `invoke_model_in_boundary` | Contain executable deserialization, declarative admission, and handle-based fold execution strictly inside the boundary. | Never deserialize on the host. Enforce `private` family-to-extension dispatch (`.pt`, `.joblib`, `.pkl`, `.dill`, no cross-format fallback) via a minimal internal loader registry, and strictly reject executable payloads in `declarative` mode in favor of an opaque declarative envelope for Phase 6/10 reconstructors. Reuse one boundary per attempt with combined fold fit-and-predict calls behind plain string handles, respawning only after a crash. |
+| Worker resource protection | `WorkerResourceMonitor`, `enforce_worker_resource_limits` | Detect worker CPU, RAM, and disk headroom dynamically and prevent supervised processes from exhausting reserved worker resources. | Absorbs worker-level resource detection and limit enforcement dynamically by reserved totals rather than static `N - 1`. Combine OS containment (CPU pinning/throttling, Job Objects/cgroups, scratch caps) with an async watchdog enforcing strictly positive minimum RAM and disk reserves (`>= 1%`); fail offending processes without crashing the worker, reporting CPU errors only on enforcement failure or insufficient host CPUs. |
+| Responsive control | `WorkerControl` | Supervise boundaries asynchronously without coupling to sync or evaluation internals, keeping lifecycle inspection, cooperative stops, and system logging responsive. | Contain all boundary faults and crashes. Apply cooperative stops between invocations plus grace-period process-tree termination so `StopStatus` transitions cleanly to `OBSERVED`. Write only worker-wide lifecycle and system-error events to `sys_logs/worker_system_running.log` and `worker_system_error.log`, keeping attempt-level details in per-model `logs/`. |
 
 ## 6. Scikit-learn and custom-model preparation and execution
 
@@ -247,25 +249,24 @@ Reconstruction resolves model definition, architecture, data interpretation, tra
 | Public components | `prepare_declarative_pytorch_model`, `reconstruct_declarative_pytorch_model` | Resolve public models through controlled supported components. | Public component restrictions do not redefine private/local reconstruction. |
 | Evaluation and demand | `evaluate_pytorch_attempt`, `resolve_pytorch_cpu_demand` | Integrate scientific evaluation with framework-aware resource accounting. | Outer attempt concurrency and framework-managed parallelism have separate owners. |
 
-## 11. Bounded parallel evaluation and worker resource control
+## 11. Bounded parallel evaluation and attempt scheduling
 
 ### Intention
 
-Allow concurrent complete CPU attempts while preserving responsive worker control and fixed model/framework settings. Requested concurrency, effective capacity, reservations, and actual process availability remain distinct. GPU execution retains a single Cocoonet attempt slot.
+Allow concurrent complete CPU attempts while preserving responsive worker control, fixed model/framework settings, and Phase 5's dynamic worker-wide resource reserves. Requested concurrency, dynamically admitted capacity, and active slot reservations remain distinct. GPU execution retains a single Cocoonet attempt slot.
 
 ### Technical route
 
-Worker control derives available CPU capacity after reserving control resources and accounts for the maximum eligible per-attempt framework demand. The agreed calculation either retains requested concurrency, reduces it once, or rejects incompatibility. Reservations cover whole attempt lifetimes, including pending delivery, and changed CPU availability triggers capacity revalidation. Cocoonet concurrency remains across attempts, with nested framework parallelism accounted for inside each attempt and isolated subprocess supervision outside the scientific calculations.
+Attempt admission consumes live CPU, RAM, and disk headroom from Phase 5's worker resource monitor together with configured concurrency limits and per-model framework demand rather than static `N - 1` arithmetic. Admission either grants a new concurrent attempt slot, defers it until reserved headroom recovers, or rejects incompatible model demand. Slot reservations cover whole attempt lifetimes, including pending delivery, and changing headroom triggers admission revalidation without rewriting active reservations. Cocoonet concurrency remains across attempts, reusing Phase 5's isolated execution boundaries, resource enforcement, and asynchronous supervision rather than reimplementing process or resource ownership.
 
 ### Unit component map
 
 | Unit | Component names (planned) | Intention | Technical tip |
 | --- | --- | --- | --- |
-| Capacity evidence | `detect_available_cpus`, `resolve_model_cpu_demand` | Observe worker capacity and fixed-input CPU demand. | Maximum eligible demand also covers duplicates of the highest-demand model. |
-| Effective concurrency | `derive_effective_attempt_capacity` | Resolve the agreed one-step adaptation or incompatibility decision. | — |
-| Reservations | `reserve_attempt_slot`, `release_attempt_slot` | Associate occupied capacity with complete attempt lifetimes. | Pending delivery continues to occupy its producing reservation. |
-| Process ownership | `start_attempt_process`, `supervise_attempt_process`, `stop_attempt_process` | Own isolated attempt subprocess lifetimes independently of worker control. | Nested framework subprocesses remain part of the attempt's ownership scope. |
-| Capacity inspection | `inspect_worker_capacity`, `revalidate_worker_capacity` | Expose capacity evidence and refresh admission after environmental changes. | A lower prospective limit affects admission rather than rewriting existing reservations. |
+| Model demand | `resolve_model_cpu_demand` | Resolve fixed-input per-model framework CPU demand for admission decisions. | Keep user-configured model/framework parallelism fixed; account for duplicates of high-demand models during concurrent admission. |
+| Dynamic concurrency admission | `evaluate_attempt_admission`, `derive_effective_attempt_capacity` | Combine Phase 5's live worker resource headroom with configured concurrency limits and model demand to admit, defer, or reject new attempts. | Base admission on dynamic remaining headroom above Phase 5's configured reserves rather than static `N - 1` counts; enforce a single slot for GPU workers. |
+| Slot reservations | `reserve_attempt_slot`, `release_attempt_slot` | Associate occupied concurrency slots with complete attempt lifetimes. | Pending result delivery continues to occupy its producing slot until acceptance or terminal settlement. |
+| Capacity inspection and revalidation | `inspect_worker_capacity`, `revalidate_worker_capacity` | Expose current concurrency admission evidence and refresh prospective admission after worker headroom changes. | Reduced headroom narrows prospective admission without rewriting existing reservations; active-process limit enforcement remains in Phase 5. |
 
 ## 12. Complete attempt result bundles and worker persistence
 

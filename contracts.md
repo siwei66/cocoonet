@@ -77,7 +77,7 @@ class WorkerConfiguration:
     cpu_capacity: int | None = None
     n_attempt: int = 1
     n_cpu_per_attempt: int = 1
-    memory_reserve_pct: float = 20.0
+    memory_reserve_pct: float = 20.0  # strictly positive RAM reserve percentage (minimum 1.0; 0.0 is disallowed)
 
 
 type DatasetInputKind = Literal["inline", "file"]
@@ -208,7 +208,7 @@ A `.npz` path may occur in multiple rows. Each row's `sample_label` must match a
 
 `training_sample_mask` and `testing_sample_mask` are positive sample masks with shape (samples, folds) for sample selection in the folds of data splitting.
 All folds share the one set of sample IDs with fixed order. Use exactly the same sample order as in the dataset configuration table i.e. the order of tuple[SampleRecord, ...] of `DatasetConfiguration.records`.
-Shuffle is applied on worker nodes when consuming the training and testing samples identified from the `training_sample_mask` and `testing_sample_mask` sample masks. Use `random_state` to make the shuffling deterministic.
+Shuffle is applied on worker nodes only when consuming the training samples identified from `training_sample_mask`, using `random_state` to make the shuffling deterministic. Testing samples identified from `testing_sample_mask` preserve the saved dataset order.
 
 
 ### 1.2 Root node evaluation task
@@ -533,6 +533,8 @@ Each file is present only while its corresponding configuration is set.
 <worker_work_dir>/
   datasets/
     dataset_<dataset_id>/
+      <source_stem>_compressed.parquet | cocoonet_dataset_shard_<zero-padded-one-based-number>.parquet  # Deleted after decompression
+      <relative_sample_path>.npy | <relative_sample_path>.npz  # Decompressed dataset
   models/
     parent_<parent_id>/
       model_<model_id>.<selected_model_extension>
@@ -560,7 +562,12 @@ Each file is present only while its corresponding configuration is set.
           logs/
             worker_running.log
             worker_error.log
+  sys_logs/
+    worker_system_running.log
+    worker_system_error.log
 ```
+
+`sys_logs/worker_system_running.log` records only worker-wide system lifecycle events (such as starting, finishing, or stopping an attempt), and `sys_logs/worker_system_error.log` records only worker-wide system errors (such as worker-wide resource exhaustion). Attempt-scoped modeling and model-evaluation running and error events are recorded only in `results/parent_<parent_id>/attempt_results/model_<model_id>/logs/worker_running.log` and `worker_error.log`.
 
 Worker default location: `<worker_service_console_work_dir>/cocoonet/`.
 
@@ -684,12 +691,14 @@ for classification and numeric for regression. Masks are integers `0` or `1`.
 
 In the root table, `source` is the resolved configuration-table path for
 inline file input, the resolved sample file path for file-backed input, or
-null for inline Python-table input. In the worker table, `source` is the
-worker-local synchronized artifact path. `modified_time` is UTC ISO 8601
+null for inline Python-table input. In the worker table, source is a relative
+path contained within datasets/dataset_<dataset_id>/, naming the synchronized
+Parquet file for inline datasets (matched by sample_id) or the synchronized
+.npy or .npz file for file-backed datasets. modified_time is UTC ISO 8601
 text of datetime preserving the available filesystem precision. `sha256` is
 the digest of the file `size_bytes` and `modified_time`. The `inline_features`
-struct stores feature values as round-trip decimal text at the
-configured precision.
+struct stores feature values as round-trip decimal text at the configured
+precision.
 
 Parquet file metadata stores UTF-8 field names and values. Dataset metadata
 fields are `dataset_id`, `storage_schema_version`, `cocoonet_version`,
