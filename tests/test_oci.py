@@ -1,0 +1,1003 @@
+"""Tests for worker OCI executable discovery."""
+
+import asyncio
+import json
+import os
+import re
+import sys
+from collections.abc import Callable
+from contextlib import suppress
+from hashlib import sha256
+from pathlib import Path
+from subprocess import CalledProcessError
+from tempfile import TemporaryDirectory
+from typing import Literal
+from uuid import uuid4
+
+import pytest
+
+from cocoonet import _oci
+from cocoonet._contracts.execution import BoundaryPolicy, ExecutionTrustMode, ModelExecutionBoundary
+
+
+@pytest.mark.parametrize("runtime", ["docker", "podman"])
+def test_resolve_oci_runtime_finds_selected_executable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, runtime: Literal["docker", "podman"]
+) -> None:
+    """Resolve the selected name using the host's filename and access rules."""
+    filename = f"{runtime}.exe" if os.name == "nt" else runtime
+    executable = tmp_path / filename
+    executable.touch(mode=0o700)
+    monkeypatch.setenv("PATH", str(tmp_path))
+
+    assert _oci.resolve_oci_runtime(runtime) == executable
+
+
+def test_resolve_oci_runtime_ignores_relative_entries_and_other_engines(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reject the selected engine when it is available only through a relative entry."""
+    suffix = ".exe" if os.name == "nt" else ""
+    (tmp_path / f"docker{suffix}").touch(mode=0o700)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / f"podman{suffix}").touch(mode=0o700)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", os.pathsep.join((".", str(bin_dir))))
+
+    with pytest.raises(FileNotFoundError, match="docker"):
+        _oci.resolve_oci_runtime("docker")
+
+
+def test_read_oci_frame_reads_one_payload_at_a_time() -> None:
+    """Read consecutive frames and accept the configured size limit."""
+
+    async def exercise() -> None:
+        """Feed two complete frames to one real stream reader."""
+        reader = asyncio.StreamReader()
+        reader.feed_data(b"\x00\x00\x00\x03abc\x00\x00\x00\x01d")
+        reader.feed_eof()
+
+        assert await _oci.read_oci_frame(reader, 3) == b"abc"
+        assert await _oci.read_oci_frame(reader, 3) == b"d"
+        assert reader.at_eof()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    ("size", "limit", "message"),
+    [(0, 3, "OCI frame length 0"), (4, 3, "OCI frame length 4"), (1, 0, "max_frame_bytes must be positive")],
+)
+def test_read_oci_frame_rejects_invalid_size(size: int, limit: int, message: str) -> None:
+    """Reject invalid length information before trying to read the payload."""
+
+    async def exercise() -> None:
+        """Feed only the header to distinguish size errors from EOF."""
+        reader = asyncio.StreamReader()
+        reader.feed_data(size.to_bytes(4, "big"))
+        reader.feed_eof()
+
+        with pytest.raises(ValueError, match=message):
+            await _oci.read_oci_frame(reader, limit)
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("data", [b"\x00\x00", b"\x00\x00\x00\x03ab"])
+def test_read_oci_frame_propagates_truncated_stream(data: bytes) -> None:
+    """Report partial headers and payloads as incomplete reads."""
+
+    async def exercise() -> None:
+        """Close the stream with an incomplete frame buffered."""
+        reader = asyncio.StreamReader()
+        reader.feed_data(data)
+        reader.feed_eof()
+
+        with pytest.raises(asyncio.IncompleteReadError):
+            await _oci.read_oci_frame(reader, 3)
+
+    asyncio.run(exercise())
+
+
+def test_write_oci_frame_validates_size_before_writing() -> None:
+    """Reject invalid frames and write valid frames through a real pipe."""
+
+    async def exercise() -> None:
+        """Capture exactly the bytes sent to a child process."""
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+        )
+        try:
+            assert process.stdin is not None
+            with pytest.raises(ValueError, match="OCI frame length 0"):
+                await _oci.write_oci_frame(process.stdin, b"", 3)
+            with pytest.raises(ValueError, match="OCI frame length 4"):
+                await _oci.write_oci_frame(process.stdin, b"abcd", 3)
+            with pytest.raises(ValueError, match="max_frame_bytes must be positive"):
+                await _oci.write_oci_frame(process.stdin, b"a", 0)
+
+            await _oci.write_oci_frame(process.stdin, b"abc", 3)
+            await _oci.write_oci_frame(process.stdin, b"d", 3)
+        finally:
+            output, _ = await process.communicate()
+
+        assert process.returncode == 0
+        assert output == b"\x00\x00\x00\x03abc\x00\x00\x00\x01d"
+
+    asyncio.run(exercise())
+
+
+def test_await_oci_ready_consumes_only_the_readiness_frame() -> None:
+    """Accept the expected marker and leave the next frame unread."""
+
+    async def exercise() -> None:
+        """Feed a readiness frame followed by one operation frame."""
+        reader = asyncio.StreamReader()
+        ready = b'{"status":"ready"}'
+        reader.feed_data(len(ready).to_bytes(4, "big") + ready + b"\x00\x00\x00\x01x")
+
+        await _oci.await_oci_ready(reader, asyncio.get_running_loop().time() + 1.0)
+
+        assert await _oci.read_oci_frame(reader, 1) == b"x"
+
+    asyncio.run(exercise())
+
+
+def test_await_oci_ready_rejects_an_unexpected_marker() -> None:
+    """Reject a complete frame with the wrong readiness value."""
+
+    async def exercise() -> None:
+        """Send a same-length marker so only the payload check can reject it."""
+        reader = asyncio.StreamReader()
+        payload = b'{"status":"error"}'
+        reader.feed_data(len(payload).to_bytes(4, "big") + payload)
+
+        with pytest.raises(ValueError, match="Unexpected OCI readiness frame"):
+            await _oci.await_oci_ready(reader, asyncio.get_running_loop().time() + 1.0)
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("expired", [False, True])
+def test_await_oci_ready_respects_the_startup_deadline(expired: bool) -> None:
+    """Reject readiness after an expired or exhausted startup budget."""
+
+    async def exercise() -> None:
+        """Use a stalled stream or an already buffered marker after expiry."""
+        reader = asyncio.StreamReader()
+        if expired:
+            ready = b'{"status":"ready"}'
+            reader.feed_data(len(ready).to_bytes(4, "big") + ready)
+
+        deadline = asyncio.get_running_loop().time() + (-1.0 if expired else 0.01)
+        with pytest.raises(TimeoutError):
+            await _oci.await_oci_ready(reader, deadline)
+
+    asyncio.run(exercise())
+
+
+def test_await_oci_ready_rejects_a_nonfinite_deadline() -> None:
+    """Reject a deadline that cannot bound the startup handshake."""
+
+    async def exercise() -> None:
+        """Pass an infinite deadline to the real stream reader."""
+        with pytest.raises(ValueError, match="deadline must be finite"):
+            await _oci.await_oci_ready(asyncio.StreamReader(), float("inf"))
+
+    asyncio.run(exercise())
+
+
+def test_build_docker_run_command_declares_cpu_isolation_options() -> None:
+    """Build separate arguments for the executable and isolation options."""
+    runtime = Path.cwd() / "tool directory" / "docker"
+    profile = Path.cwd() / "worker settings" / "seccomp.json"
+
+    assert _oci.build_docker_run_command(
+        runtime,
+        image="cocoonet-worker:local",
+        container_name="cocoonet-test",
+        seccomp_profile=profile,
+        scratch_bytes=8192,
+        shm_bytes=4096,
+    ) == (
+        str(runtime),
+        "run",
+        "--interactive",
+        "--pull=never",
+        "--name=cocoonet-test",
+        "--network=none",
+        "--read-only",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        f"--security-opt=seccomp={profile}",
+        "--user=65534:65534",
+        "--ipc=private",
+        "--tmpfs=/tmp:rw,noexec,nosuid,nodev,mode=1777,size=8192",
+        "--shm-size=4096b",
+        "cocoonet-worker:local",
+    )
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("runtime", Path("docker")),
+        ("runtime", Path.cwd() / "podman"),
+        ("image", ""),
+        ("image", "--privileged"),
+        ("container_name", ""),
+        ("container_name", "--invalid"),
+        ("seccomp_profile", Path("seccomp.json")),
+        ("scratch_bytes", 0),
+        ("shm_bytes", 0),
+    ],
+)
+def test_build_docker_run_command_rejects_invalid_settings(field: str, value: object) -> None:
+    """Reject invalid worker settings before producing a launch command."""
+    settings: dict[str, object] = {
+        "runtime": Path.cwd() / "docker.exe",
+        "image": "cocoonet-worker:local",
+        "container_name": "cocoonet-test",
+        "seccomp_profile": Path.cwd() / "seccomp.json",
+        "scratch_bytes": 8192,
+        "shm_bytes": 4096,
+    }
+    settings[field] = value
+    build_command: Callable[..., tuple[str, ...]] = _oci.build_docker_run_command
+
+    with pytest.raises(ValueError, match=field):
+        build_command(**settings)
+
+
+@pytest.mark.parametrize("config", [{}, {"Volumes": None}, {"Volumes": {}}])
+def test_validate_docker_image_inspection_returns_full_id(config: dict[str, object]) -> None:
+    """Use the full ID of the inspected Linux image without volumes."""
+    image_id = "sha256:" + "a" * 64
+    output = json.dumps([{"Id": image_id, "Os": "linux", "Config": config}]).encode("utf-8")
+
+    assert _oci.validate_docker_image_inspection(output) == image_id
+
+
+@pytest.mark.parametrize(
+    ("changes", "message"),
+    [
+        ({"Os": "windows"}, "Os must be linux"),
+        ({"Config": None}, "Config must be an object"),
+        ({"Config": {"Volumes": {"/data": {}}}}, "Config.Volumes"),
+        ({"Config": {"Volumes": []}}, "Config.Volumes"),
+        ({"Id": "cocoonet-worker:local"}, "full lowercase SHA-256"),
+    ],
+)
+def test_validate_docker_image_inspection_rejects_invalid_metadata(changes: dict[str, object], message: str) -> None:
+    """Reject metadata that cannot identify a Linux image without volumes."""
+    image: dict[str, object] = {"Id": "sha256:" + "a" * 64, "Os": "linux", "Config": {}}
+    image.update(changes)
+    output = json.dumps([image]).encode("utf-8")
+
+    with pytest.raises(ValueError, match=message):
+        _oci.validate_docker_image_inspection(output)
+
+
+@pytest.mark.parametrize("output", [b"{", b"[]", b"[null]", b"[{},{}]"])
+def test_validate_docker_image_inspection_requires_one_image_object(output: bytes) -> None:
+    """Reject malformed JSON and results without one image object."""
+    with pytest.raises(ValueError, match="Docker image inspection"):
+        _oci.validate_docker_image_inspection(output)
+
+
+def test_run_oci_control_command_returns_stdout() -> None:
+    """Capture successful output from a real child process."""
+
+    async def exercise() -> None:
+        """Run the child with a finite execution budget."""
+        command = (sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'output')")
+        deadline = asyncio.get_running_loop().time() + 10.0
+
+        assert await _oci.run_oci_control_command(command, deadline) == b"output"
+
+    asyncio.run(exercise())
+
+
+def test_run_oci_control_command_preserves_failed_process_output() -> None:
+    """Expose the exit status and both output streams from a failed command."""
+
+    async def exercise() -> None:
+        """Run a child that emits diagnostics before exiting unsuccessfully."""
+        command = (
+            sys.executable,
+            "-c",
+            "import sys; sys.stdout.buffer.write(b'output'); sys.stderr.buffer.write(b'error'); sys.exit(7)",
+        )
+        deadline = asyncio.get_running_loop().time() + 10.0
+
+        with pytest.raises(CalledProcessError) as captured:
+            await _oci.run_oci_control_command(command, deadline)
+
+        assert captured.value.returncode == 7
+        assert captured.value.output == b"output"
+        assert captured.value.stderr == b"error"
+
+    asyncio.run(exercise())
+
+
+def test_run_oci_control_command_rejects_an_expired_deadline() -> None:
+    """Reject an expired budget before attempting to open a subprocess."""
+
+    async def exercise() -> None:
+        """Supply a missing executable to distinguish expiry from launch failure."""
+        command = (str(Path(sys.executable) / "missing"),)
+        deadline = asyncio.get_running_loop().time() - 1.0
+
+        with pytest.raises(TimeoutError, match="deadline has expired"):
+            await _oci.run_oci_control_command(command, deadline)
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    ("runtime", "image", "message"),
+    [
+        (Path("docker"), "cocoonet-worker:local", "absolute Docker executable"),
+        (Path.cwd() / "podman", "cocoonet-worker:local", "absolute Docker executable"),
+        (Path.cwd() / "docker", "", "image must be nonempty"),
+        (Path.cwd() / "docker", "--format=json", "image must be nonempty"),
+    ],
+)
+def test_inspect_docker_image_rejects_invalid_arguments(runtime: Path, image: str, message: str) -> None:
+    """Reject invalid inputs before attempting to open a subprocess."""
+
+    async def exercise() -> None:
+        """Validate inputs under a startup budget that permits inspection."""
+        deadline = asyncio.get_running_loop().time() + 10.0
+        with pytest.raises(ValueError, match=message):
+            await _oci.inspect_docker_image(runtime, image, deadline)
+
+    asyncio.run(exercise())
+
+
+def test_inspect_docker_image_returns_the_id_of_a_local_worker_image() -> None:
+    """Inspect a real worker image provisioned in the test Docker engine."""
+    image_id = os.environ.get("COCOONET_TEST_DOCKER_IMAGE_ID")
+    if not image_id:
+        pytest.skip("Set COCOONET_TEST_DOCKER_IMAGE_ID to a local Linux image ID with no declared volumes.")
+    runtime = _oci.resolve_oci_runtime("docker")
+
+    async def exercise(expected_id: str) -> None:
+        """Check the inspected ID against the provisioned image ID."""
+        deadline = asyncio.get_running_loop().time() + 10.0
+        assert await _oci.inspect_docker_image(runtime, expected_id, deadline) == expected_id
+
+    asyncio.run(exercise(image_id))
+
+
+def test_read_approved_docker_seccomp_profile_checks_exact_bytes(tmp_path: Path) -> None:
+    """Return the approved bytes and reject the same file after modification."""
+    profile = tmp_path / "seccomp.json"
+    approved = b'{"defaultAction":"SCMP_ACT_ERRNO","syscalls":[]}\n'
+    expected_sha256 = sha256(approved).hexdigest()
+    profile.write_bytes(approved)
+
+    assert _oci.read_approved_docker_seccomp_profile(profile, expected_sha256) == approved
+
+    profile.write_bytes(approved.rstrip(b"\n"))
+    with pytest.raises(ValueError, match="does not match the worker-approved digest"):
+        _oci.read_approved_docker_seccomp_profile(profile, expected_sha256)
+
+
+def test_read_approved_docker_seccomp_profile_rejects_bad_inputs() -> None:
+    """Reject relative paths and malformed digests before reading a file."""
+    with pytest.raises(ValueError, match="path must be absolute"):
+        _oci.read_approved_docker_seccomp_profile(Path("seccomp.json"), "a" * 64)
+
+    with pytest.raises(ValueError, match="expected_sha256"):
+        _oci.read_approved_docker_seccomp_profile(Path.cwd() / "seccomp.json", "A" * 64)
+
+
+def test_read_approved_docker_seccomp_profile_rejects_a_directory() -> None:
+    """Reject an absolute path that points to a directory."""
+    with pytest.raises(ValueError, match="regular file"):
+        _oci.read_approved_docker_seccomp_profile(Path.cwd(), "a" * 64)
+
+
+def test_stage_docker_seccomp_profile_preserves_bytes_and_removes_file(tmp_path: Path) -> None:
+    """Expose the exact bytes during launch and remove the staged file on exit."""
+    profile_bytes = b'{"defaultAction":"SCMP_ACT_ERRNO","syscalls":[]}\n'
+
+    with _oci.stage_docker_seccomp_profile(profile_bytes, tmp_path) as staged:
+        assert staged.parent == tmp_path
+        assert staged.read_bytes() == profile_bytes
+
+    assert not staged.exists()
+
+
+def test_stage_docker_seccomp_profile_removes_file_after_launch_error(tmp_path: Path) -> None:
+    """Remove the staged file when the caller fails inside the launch scope."""
+    with pytest.raises(RuntimeError, match="launch failed"):
+        with _oci.stage_docker_seccomp_profile(b"{}", tmp_path) as staged:
+            assert staged.is_file()
+            raise RuntimeError("launch failed")
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_stage_docker_seccomp_profile_rejects_relative_directory() -> None:
+    """Refuse a location that depends on the current working directory."""
+    with pytest.raises(ValueError, match="staging_dir must be an absolute path"):
+        with _oci.stage_docker_seccomp_profile(b"{}", Path(".")):
+            pytest.fail("A relative staging directory was accepted.")
+
+
+@pytest.mark.parametrize(
+    ("runtime", "container_id", "message"),
+    [
+        (Path("docker"), "a" * 64, "absolute Docker executable"),
+        (Path.cwd() / "podman", "a" * 64, "absolute Docker executable"),
+        (Path.cwd() / "docker", "cocoonet-test", "full lowercase Docker container ID"),
+        (Path.cwd() / "docker", "a" * 12, "full lowercase Docker container ID"),
+        (Path.cwd() / "docker", "--force", "full lowercase Docker container ID"),
+    ],
+)
+def test_remove_docker_container_rejects_invalid_identifiers(runtime: Path, container_id: str, message: str) -> None:
+    """Reject ambiguous targets before opening a subprocess."""
+
+    async def exercise() -> None:
+        """Check identifiers with a cleanup deadline in the future."""
+        deadline = asyncio.get_running_loop().time() + 10.0
+        with pytest.raises(ValueError, match=message):
+            await _oci.remove_docker_container(runtime, container_id, deadline)
+
+    asyncio.run(exercise())
+
+
+def test_remove_docker_container_is_repeatable_for_an_owned_container() -> None:
+    """Remove only a disposable container created by this opt-in integration test."""
+    image_id = os.environ.get("COCOONET_TEST_DOCKER_IMAGE_ID")
+    if not image_id:
+        pytest.skip("Set COCOONET_TEST_DOCKER_IMAGE_ID to a local Linux image ID with no declared volumes.")
+    runtime = _oci.resolve_oci_runtime("docker")
+
+    async def exercise(worker_image_id: str) -> None:
+        """Create a stopped container, remove it twice, and verify absence."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 10.0
+        verified_image_id = await _oci.inspect_docker_image(runtime, worker_image_id, deadline)
+        prefix = (str(runtime), "container")
+        output = await _oci.run_oci_control_command((*prefix, "create", "--pull=never", verified_image_id), deadline)
+        container_id = output.decode("ascii").strip()
+        assert re.fullmatch(r"[0-9a-f]{64}", container_id) is not None
+
+        try:
+            await _oci.remove_docker_container(runtime, container_id, loop.time() + 10.0)
+            await _oci.remove_docker_container(runtime, container_id, loop.time() + 10.0)
+        finally:
+            remaining = await _oci.run_oci_control_command(
+                (*prefix, "ls", "--all", "--quiet", "--no-trunc", f"--filter=id={container_id}"),
+                loop.time() + 10.0,
+            )
+            if remaining.split() == [container_id.encode("ascii")]:
+                await _oci.run_oci_control_command((*prefix, "rm", "--force", container_id), loop.time() + 10.0)
+
+        assert not remaining.strip()
+
+    asyncio.run(exercise(image_id))
+
+
+@pytest.mark.parametrize(
+    ("runtime", "owner_token", "message"),
+    [
+        (Path("docker"), "a" * 32, "absolute Docker executable"),
+        (Path.cwd() / "podman", "a" * 32, "absolute Docker executable"),
+        (Path.cwd() / "docker", "a" * 31, "owner_token"),
+        (Path.cwd() / "docker", "A" * 32, "owner_token"),
+    ],
+)
+def test_find_docker_container_by_owner_rejects_invalid_inputs(runtime: Path, owner_token: str, message: str) -> None:
+    """Reject an invalid runtime or ownership token before running Docker."""
+
+    async def exercise() -> None:
+        """Use a deadline that allows a valid lookup to run."""
+        deadline = asyncio.get_running_loop().time() + 10.0
+        with pytest.raises(ValueError, match=message):
+            await _oci.find_docker_container_by_owner(runtime, owner_token, deadline)
+
+    asyncio.run(exercise())
+
+
+def test_find_docker_container_by_owner_finds_only_the_labeled_container() -> None:
+    """Resolve the label of one stopped, disposable container."""
+    image_id = os.environ.get("COCOONET_TEST_DOCKER_IMAGE_ID")
+    if not image_id:
+        pytest.skip("Set COCOONET_TEST_DOCKER_IMAGE_ID to a local Linux image ID with no declared volumes.")
+    runtime = _oci.resolve_oci_runtime("docker")
+
+    async def exercise(worker_image_id: str) -> None:
+        """Check lookup before and after creating the labeled container."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 10.0
+        verified_image = await _oci.inspect_docker_image(runtime, worker_image_id, deadline)
+        owner_token = uuid4().hex
+        assert await _oci.find_docker_container_by_owner(runtime, owner_token, deadline) is None
+
+        output = await _oci.run_oci_control_command(
+            (
+                str(runtime),
+                "container",
+                "create",
+                "--pull=never",
+                f"--label=org.cocoonet.session={owner_token}",
+                verified_image,
+            ),
+            deadline,
+        )
+        container_id = output.decode("ascii").strip()
+        assert re.fullmatch(r"[0-9a-f]{64}", container_id) is not None
+        try:
+            assert await _oci.find_docker_container_by_owner(runtime, owner_token, loop.time() + 10.0) == container_id
+        finally:
+            await _oci.remove_docker_container(runtime, container_id, loop.time() + 10.0)
+
+    asyncio.run(exercise(image_id))
+
+
+@pytest.mark.parametrize(
+    ("image_id", "owner_token", "message"),
+    [
+        ("cocoonet-worker:local", "a" * 32, "image_id"),
+        ("sha256:" + "a" * 64, "a" * 31, "owner_token"),
+    ],
+)
+def test_create_docker_container_rejects_unpinned_identity(image_id: str, owner_token: str, message: str) -> None:
+    """Reject an image tag or invalid owner token before contacting Docker."""
+
+    async def exercise() -> None:
+        """Validate identity while sufficient startup time remains."""
+        deadline = asyncio.get_running_loop().time() + 10.0
+        with pytest.raises(ValueError, match=message):
+            await _oci.create_docker_container(
+                Path.cwd() / "docker",
+                image_id=image_id,
+                container_name="cocoonet-test",
+                owner_token=owner_token,
+                seccomp_profile=Path.cwd() / "seccomp.json",
+                scratch_bytes=8192,
+                shm_bytes=4096,
+                deadline=deadline,
+            )
+
+    asyncio.run(exercise())
+
+
+def test_create_docker_container_records_ownership_before_start() -> None:
+    """Create and remove one stopped, disposable container on an opt-in Docker engine."""
+    image_id = os.environ.get("COCOONET_TEST_DOCKER_IMAGE_ID")
+    if not image_id:
+        pytest.skip("Set COCOONET_TEST_DOCKER_IMAGE_ID to a local Linux image ID with no declared volumes.")
+    runtime = _oci.resolve_oci_runtime("docker")
+
+    async def exercise(worker_image_id: str) -> None:
+        """Verify the created state and recover by label if the create reply fails."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 10.0
+        verified_image = await _oci.inspect_docker_image(runtime, worker_image_id, deadline)
+        owner_token = uuid4().hex
+        profile_bytes = b'{"defaultAction":"SCMP_ACT_ERRNO","syscalls":[]}'
+        container_id = None
+        try:
+            with (
+                TemporaryDirectory() as work_dir,
+                _oci.stage_docker_seccomp_profile(profile_bytes, Path(work_dir)) as profile,
+            ):
+                container_id = await _oci.create_docker_container(
+                    runtime,
+                    image_id=verified_image,
+                    container_name=f"cocoonet-test-{owner_token}",
+                    owner_token=owner_token,
+                    seccomp_profile=profile,
+                    scratch_bytes=8192,
+                    shm_bytes=4096,
+                    deadline=deadline,
+                )
+
+            assert await _oci.find_docker_container_by_owner(runtime, owner_token, loop.time() + 10.0) == container_id
+            state = await _oci.run_oci_control_command(
+                (str(runtime), "container", "inspect", "--format={{.State.Status}}", container_id),
+                loop.time() + 10.0,
+            )
+            assert state.strip() == b"created"
+        finally:
+            if container_id is None:
+                container_id = await _oci.find_docker_container_by_owner(runtime, owner_token, loop.time() + 10.0)
+            if container_id is not None:
+                await _oci.remove_docker_container(runtime, container_id, loop.time() + 10.0)
+
+    asyncio.run(exercise(image_id))
+
+
+@pytest.mark.parametrize(
+    ("container_id", "owner_token", "message"),
+    [
+        ("cocoonet-test", "a" * 32, "container_id"),
+        ("a" * 64, "a" * 31, "owner_token"),
+    ],
+)
+def test_start_docker_container_rejects_invalid_identity(container_id: str, owner_token: str, message: str) -> None:
+    """Reject invalid identity before opening a Docker attachment."""
+
+    async def exercise() -> None:
+        """Check startup inputs while budget remains."""
+        deadline = asyncio.get_running_loop().time() + 10.0
+        with pytest.raises(ValueError, match=message):
+            await _oci.start_docker_container(Path.cwd() / "docker", container_id, owner_token, deadline)
+
+    asyncio.run(exercise())
+
+
+def test_start_docker_container_waits_for_ready_worker() -> None:
+    """Attach to an opt-in worker image that implements the readiness handshake."""
+    image_id = os.environ.get("COCOONET_TEST_DOCKER_READY_IMAGE_ID")
+    profile_path = os.environ.get("COCOONET_TEST_DOCKER_SECCOMP_PROFILE")
+    expected_sha256 = os.environ.get("COCOONET_TEST_DOCKER_SECCOMP_SHA256")
+    if not image_id or not profile_path or not expected_sha256:
+        pytest.skip("Set the Docker ready image ID, seccomp profile path, and approved SHA-256.")
+    runtime = _oci.resolve_oci_runtime("docker")
+    profile_bytes = _oci.read_approved_docker_seccomp_profile(Path(profile_path), expected_sha256)
+
+    async def exercise(worker_image_id: str) -> None:
+        """Create, start, and remove only this test's labeled container."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 10.0
+        verified_image = await _oci.inspect_docker_image(runtime, worker_image_id, deadline)
+        owner_token = uuid4().hex
+        container_id = None
+        process = None
+        try:
+            with (
+                TemporaryDirectory() as work_dir,
+                _oci.stage_docker_seccomp_profile(profile_bytes, Path(work_dir)) as profile,
+            ):
+                container_id = await _oci.create_docker_container(
+                    runtime,
+                    image_id=verified_image,
+                    container_name=f"cocoonet-test-{owner_token}",
+                    owner_token=owner_token,
+                    seccomp_profile=profile,
+                    scratch_bytes=8192,
+                    shm_bytes=4096,
+                    deadline=deadline,
+                )
+                process = await _oci.start_docker_container(runtime, container_id, owner_token, deadline)
+
+            assert process.stdin is not None
+            assert process.stdout is not None
+            assert process.returncode is None
+        finally:
+            try:
+                if container_id is None:
+                    container_id = await _oci.find_docker_container_by_owner(runtime, owner_token, loop.time() + 10.0)
+                if container_id is not None:
+                    await _oci.remove_docker_container(runtime, container_id, loop.time() + 10.0)
+            finally:
+                if process is not None:
+                    if process.returncode is None:
+                        with suppress(ProcessLookupError):
+                            process.kill()
+                    await process.communicate()
+
+    asyncio.run(exercise(image_id))
+
+
+@pytest.mark.parametrize("invocation_timeout_s", [None, 10.0])
+def test_invoke_docker_container_exchanges_consecutive_frames(invocation_timeout_s: float | None) -> None:
+    """Exchange two frames over real pipes with or without a policy timeout."""
+
+    async def exercise() -> None:
+        """Use a child process as the peer for two binary exchanges."""
+        peer = (
+            "import sys\n"
+            "for _ in range(2):\n"
+            "    header = sys.stdin.buffer.read(4)\n"
+            "    payload = sys.stdin.buffer.read(int.from_bytes(header, 'big'))\n"
+            "    sys.stdout.buffer.write(header + payload)\n"
+            "    sys.stdout.buffer.flush()\n"
+        )
+        policy = BoundaryPolicy(
+            trust_mode=ExecutionTrustMode.DECLARATIVE,
+            startup_timeout_s=10.0,
+            invocation_timeout_s=invocation_timeout_s,
+        )
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", peer, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE
+        )
+        try:
+            assert await _oci.invoke_docker_container(process, b"abc", 3, policy) == b"abc"
+            assert await _oci.invoke_docker_container(process, b"d", 3, policy) == b"d"
+        finally:
+            if process.returncode is None:
+                with suppress(ProcessLookupError):
+                    process.kill()
+            await process.communicate()
+
+    asyncio.run(exercise())
+
+
+def test_invoke_docker_container_times_out_waiting_for_reply() -> None:
+    """Apply the invocation deadline while the reply stream is stalled."""
+
+    async def exercise() -> None:
+        """Use a child that waits for EOF without sending a reply."""
+        policy = BoundaryPolicy(
+            trust_mode=ExecutionTrustMode.DECLARATIVE,
+            startup_timeout_s=10.0,
+            invocation_timeout_s=0.05,
+        )
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            "import sys; sys.stdin.buffer.read()",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+        )
+        try:
+            with pytest.raises(TimeoutError):
+                await _oci.invoke_docker_container(process, b"a", 1, policy)
+        finally:
+            if process.returncode is None:
+                with suppress(ProcessLookupError):
+                    process.kill()
+            await process.communicate()
+
+    asyncio.run(exercise())
+
+
+def test_close_docker_attachment_accepts_a_missing_process() -> None:
+    """Allow cleanup when startup never opened a CLI attachment."""
+    asyncio.run(_oci.close_docker_attachment(None))
+
+
+def test_close_docker_attachment_reaps_the_child_and_allows_repeated_close() -> None:
+    """Terminate a real child with open pipes and allow another cleanup call."""
+
+    async def exercise() -> None:
+        """Keep the child alive until the attachment is closed."""
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            "import sys; sys.stdin.buffer.read()",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+        )
+        try:
+            assert process.returncode is None
+            await _oci.close_docker_attachment(process)
+            assert process.returncode is not None
+            await _oci.close_docker_attachment(process)
+        finally:
+            if process.returncode is None:
+                with suppress(ProcessLookupError):
+                    process.kill()
+            await process.communicate()
+
+    asyncio.run(exercise())
+
+
+def test_close_docker_session_reaps_attachment_when_removal_times_out() -> None:
+    """Close the real local child even when Docker removal cannot begin."""
+
+    async def exercise() -> None:
+        """Expire the removal deadline before it can launch Docker."""
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            "import sys; sys.stdin.buffer.read()",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+        )
+        try:
+            with pytest.raises(TimeoutError, match="deadline has expired"):
+                await _oci.close_docker_session(
+                    Path.cwd() / "docker",
+                    owner_token="a" * 32,
+                    container_id="b" * 64,
+                    attachment=process,
+                    deadline=asyncio.get_running_loop().time() - 1.0,
+                )
+
+            assert process.returncode is not None
+        finally:
+            if process.returncode is None:
+                with suppress(ProcessLookupError):
+                    process.kill()
+            await process.communicate()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("recorded_id", [False, True])
+def test_close_docker_session_removes_owned_container(recorded_id: bool) -> None:
+    """Remove a disposable stopped container by known ID or ownership lookup."""
+    image_id = os.environ.get("COCOONET_TEST_DOCKER_IMAGE_ID")
+    if not image_id:
+        pytest.skip("Set COCOONET_TEST_DOCKER_IMAGE_ID to a local Linux image ID with no declared volumes.")
+    runtime = _oci.resolve_oci_runtime("docker")
+
+    async def exercise(worker_image_id: str) -> None:
+        """Create only this test's labeled container and verify its removal."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 10.0
+        verified_image = await _oci.inspect_docker_image(runtime, worker_image_id, deadline)
+        owner_token = uuid4().hex
+        output = await _oci.run_oci_control_command(
+            (
+                str(runtime),
+                "container",
+                "create",
+                "--pull=never",
+                f"--label=org.cocoonet.session={owner_token}",
+                verified_image,
+            ),
+            deadline,
+        )
+        container_id = output.decode("ascii").strip()
+        assert re.fullmatch(r"[0-9a-f]{64}", container_id) is not None
+        try:
+            await _oci.close_docker_session(
+                runtime,
+                owner_token=owner_token,
+                container_id=container_id if recorded_id else None,
+                attachment=None,
+                deadline=loop.time() + 10.0,
+            )
+            assert await _oci.find_docker_container_by_owner(runtime, owner_token, loop.time() + 10.0) is None
+        finally:
+            await _oci.remove_docker_container(runtime, container_id, loop.time() + 10.0)
+
+    asyncio.run(exercise(image_id))
+
+
+@pytest.mark.parametrize(
+    ("startup_offset", "cleanup_timeout", "error", "message"),
+    [
+        (-1.0, 10.0, TimeoutError, "startup deadline has expired"),
+        (10.0, 0.0, ValueError, "cleanup_timeout_s"),
+        (10.0, float("inf"), ValueError, "cleanup_timeout_s"),
+    ],
+)
+def test_open_docker_session_rejects_invalid_budgets(
+    startup_offset: float, cleanup_timeout: float, error: type[Exception], message: str
+) -> None:
+    """Reject invalid budgets before the worker contacts Docker."""
+
+    async def exercise() -> None:
+        """Check startup with an executable path that need not exist."""
+        with pytest.raises(error, match=message):
+            await _oci.open_docker_session(
+                Path.cwd() / "docker",
+                image_id="sha256:" + "a" * 64,
+                owner_token="b" * 32,
+                seccomp_profile=Path.cwd() / "seccomp.json",
+                scratch_bytes=8192,
+                shm_bytes=4096,
+                startup_deadline=asyncio.get_running_loop().time() + startup_offset,
+                cleanup_timeout_s=cleanup_timeout,
+            )
+
+    asyncio.run(exercise())
+
+
+def test_open_docker_session_returns_ready_attachment() -> None:
+    """Open and close one session on an opt-in Docker engine."""
+    image_id = os.environ.get("COCOONET_TEST_DOCKER_READY_IMAGE_ID")
+    profile_path = os.environ.get("COCOONET_TEST_DOCKER_SECCOMP_PROFILE")
+    expected_sha256 = os.environ.get("COCOONET_TEST_DOCKER_SECCOMP_SHA256")
+    if not image_id or not profile_path or not expected_sha256:
+        pytest.skip("Set the Docker ready image ID, seccomp profile path, and approved SHA-256.")
+    runtime = _oci.resolve_oci_runtime("docker")
+    profile_bytes = _oci.read_approved_docker_seccomp_profile(Path(profile_path), expected_sha256)
+
+    async def exercise(worker_image_id: str) -> None:
+        """Verify that the ready attachment belongs to the created container."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 10.0
+        verified_image = await _oci.inspect_docker_image(runtime, worker_image_id, deadline)
+        owner_token = uuid4().hex
+        container_id = None
+        attachment = None
+        try:
+            with (
+                TemporaryDirectory() as work_dir,
+                _oci.stage_docker_seccomp_profile(profile_bytes, Path(work_dir)) as profile,
+            ):
+                container_id, attachment = await _oci.open_docker_session(
+                    runtime,
+                    image_id=verified_image,
+                    owner_token=owner_token,
+                    seccomp_profile=profile,
+                    scratch_bytes=8192,
+                    shm_bytes=4096,
+                    startup_deadline=deadline,
+                    cleanup_timeout_s=10.0,
+                )
+
+            assert attachment.returncode is None
+            assert await _oci.find_docker_container_by_owner(runtime, owner_token, loop.time() + 10.0) == container_id
+        finally:
+            await _oci.close_docker_session(
+                runtime,
+                owner_token=owner_token,
+                container_id=container_id,
+                attachment=attachment,
+                deadline=loop.time() + 10.0,
+            )
+
+    asyncio.run(exercise(image_id))
+
+
+def test_oci_container_backend_rejects_invocation_before_start() -> None:
+    """Use the boundary protocol and close an unused backend repeatedly."""
+    backend: ModelExecutionBoundary = _oci.OCIContainerBackend(
+        runtime=Path.cwd() / "docker",
+        image="cocoonet-worker:local",
+        seccomp_profile=Path.cwd() / "seccomp.json",
+        seccomp_sha256="a" * 64,
+        staging_dir=Path.cwd(),
+        scratch_bytes=8192,
+        shm_bytes=4096,
+        max_frame_bytes=4096,
+        cleanup_timeout_s=10.0,
+    )
+
+    async def exercise() -> None:
+        """Check that the backend requires a ready session for invocations."""
+        with pytest.raises(RuntimeError, match="unavailable for invocation"):
+            await backend.invoke(b"request")
+        await backend.close()
+        await backend.close()
+
+    asyncio.run(exercise())
+
+
+def test_oci_container_backend_starts_and_closes_owned_session() -> None:
+    """Start and close a single disposable session on an opt-in Docker engine."""
+    image_id = os.environ.get("COCOONET_TEST_DOCKER_READY_IMAGE_ID")
+    profile_path = os.environ.get("COCOONET_TEST_DOCKER_SECCOMP_PROFILE")
+    expected_sha256 = os.environ.get("COCOONET_TEST_DOCKER_SECCOMP_SHA256")
+    if not image_id or not profile_path or not expected_sha256:
+        pytest.skip("Set the Docker ready image ID, seccomp profile path, and approved SHA-256.")
+    runtime = _oci.resolve_oci_runtime("docker")
+
+    async def exercise(worker_image_id: str, approved_profile: Path, approved_sha256: str) -> None:
+        """Verify ownership during startup and absence after repeated close."""
+        with TemporaryDirectory() as staging_dir:
+            backend = _oci.OCIContainerBackend(
+                runtime=runtime,
+                image=worker_image_id,
+                seccomp_profile=approved_profile,
+                seccomp_sha256=approved_sha256,
+                staging_dir=Path(staging_dir),
+                scratch_bytes=8192,
+                shm_bytes=4096,
+                max_frame_bytes=4096,
+                cleanup_timeout_s=10.0,
+            )
+            policy = BoundaryPolicy(trust_mode=ExecutionTrustMode.DECLARATIVE, startup_timeout_s=10.0)
+            try:
+                await backend.start(policy)
+                owner_token = backend._owner_token
+                container_id = backend._container_id
+                assert owner_token is not None
+                assert container_id is not None
+                deadline = asyncio.get_running_loop().time() + 10.0
+                assert await _oci.find_docker_container_by_owner(runtime, owner_token, deadline) == container_id
+            finally:
+                await backend.close()
+
+            await backend.close()
+            deadline = asyncio.get_running_loop().time() + 10.0
+            assert await _oci.find_docker_container_by_owner(runtime, owner_token, deadline) is None
+
+    asyncio.run(exercise(image_id, Path(profile_path), expected_sha256))

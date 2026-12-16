@@ -3,7 +3,9 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
+from math import isfinite
 from types import MappingProxyType
+from typing import Protocol
 
 from cocoonet._contracts.data import PartitionReference
 from cocoonet._contracts.identity import (
@@ -87,6 +89,121 @@ class ExecutionTrustMode(StrEnum):
 
     PRIVATE = "private"
     DECLARATIVE = "declarative"
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class BoundaryPolicy:
+    """Hold worker-owned settings for a model execution boundary.
+
+    Parameters
+    ----------
+    trust_mode : ExecutionTrustMode
+        Admission mode selected in worker configuration.
+    startup_timeout_s : float
+        Positive finite timeout in seconds for startup and handshake together.
+    invocation_timeout_s : float or None, default=None
+        Positive finite timeout in seconds for one invocation. None leaves
+        the invocation without a policy-level timeout.
+
+    Raises
+    ------
+    TypeError
+        If a field has an incorrect runtime type.
+    ValueError
+        If a supplied timeout is nonpositive or nonfinite.
+
+    Notes
+    -----
+    Node usage scope: Worker - Supplies immutable settings to boundary supervision.
+    """
+
+    trust_mode: ExecutionTrustMode
+    startup_timeout_s: float
+    invocation_timeout_s: float | None = None
+
+    def __post_init__(self) -> None:
+        """Validate the trust mode and supplied timeouts at construction."""
+        validate_declared_types(self.trust_mode, expected_type=ExecutionTrustMode, field="trust_mode")
+        validate_declared_types(self.startup_timeout_s, expected_type=float, field="startup_timeout_s")
+        validate_declared_types(self.invocation_timeout_s, expected_type=float | None, field="invocation_timeout_s")
+
+        if not isfinite(self.startup_timeout_s) or self.startup_timeout_s <= 0.0:
+            raise ValueError("startup_timeout_s must be positive and finite.")
+        if self.invocation_timeout_s is not None and (
+            not isfinite(self.invocation_timeout_s) or self.invocation_timeout_s <= 0.0
+        ):
+            raise ValueError("invocation_timeout_s must be positive and finite.")
+
+
+class ModelExecutionBoundary(Protocol):
+    """Define the worker-facing interface to one isolated execution session.
+
+    Notes
+    -----
+    A worker uses one session per attempt and calls invoke sequentially
+    after startup. Requests and replies are frames from the non-executable
+    JSON-and-buffer codec. Implementations own process and scratch cleanup.
+
+    Node usage scope: Worker - Supervises an isolated model execution session.
+    """
+
+    async def start(self, policy: BoundaryPolicy, /) -> None:
+        """Start the session and await its readiness handshake.
+
+        Parameters
+        ----------
+        policy : BoundaryPolicy
+            Immutable settings supplied by the worker.
+
+        Raises
+        ------
+        TimeoutError
+            If startup and handshake exceed the policy's startup timeout.
+
+        Notes
+        -----
+        Return only after isolation and the readiness handshake are established.
+
+        Node usage scope: Worker - Starts the attempt's isolated session.
+        """
+        ...
+
+    async def invoke(self, request: bytes, /) -> bytes:
+        """Exchange one encoded request and reply in the started session.
+
+        Parameters
+        ----------
+        request : bytes
+            One request frame encoded by the non-executable codec.
+
+        Returns
+        -------
+        bytes
+            One encoded reply frame for validation and decoding by the caller.
+
+        Raises
+        ------
+        TimeoutError
+            If the exchange exceeds a configured invocation timeout.
+
+        Notes
+        -----
+        Node usage scope: Worker - Invokes one operation inside the boundary.
+        """
+        ...
+
+    async def close(self) -> None:
+        """Shut down the session and release its resources.
+
+        Notes
+        -----
+        Cleanup covers the complete process tree and ephemeral scratch.
+        Implementations must allow repeated close calls and close after
+        failed or cancelled startup.
+
+        Node usage scope: Worker - Cleans up the attempt's execution session.
+        """
+        ...
 
 
 class ConsolidationState(StrEnum):

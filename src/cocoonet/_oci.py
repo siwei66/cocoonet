@@ -1,0 +1,1309 @@
+"""Host-side discovery for the worker's OCI backend."""
+
+import json
+import os
+import re
+from asyncio import (
+    StreamReader,
+    StreamWriter,
+    create_subprocess_exec,
+    create_task,
+    get_running_loop,
+    shield,
+    timeout,
+    timeout_at,
+    to_thread,
+)
+from asyncio.subprocess import DEVNULL, PIPE, Process
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
+from hashlib import sha256
+from math import isfinite
+from pathlib import Path
+from subprocess import CalledProcessError
+from tempfile import NamedTemporaryFile
+from typing import Literal
+from uuid import uuid4
+
+from cocoonet._contracts.execution import BoundaryPolicy
+from cocoonet._type_validation import validate_args, validate_declared_types
+
+_FRAME_HEADER_BYTES = 4
+_READY_PAYLOAD = b'{"status":"ready"}'
+_DOCKER_SESSION_LABEL = "org.cocoonet.session"
+
+
+@validate_args
+def resolve_oci_runtime(runtime: Literal["docker", "podman"], /) -> Path:
+    """Locate the worker-selected OCI executable on the host.
+
+    Parameters
+    ----------
+    runtime : {"docker", "podman"}
+        Runtime selected by the worker configuration.
+
+    Returns
+    -------
+    pathlib.Path
+        First executable for the selected runtime in an absolute directory
+        on the worker's search path.
+
+    Raises
+    ------
+    TypeError
+        If runtime is outside the supported literal values.
+    FileNotFoundError
+        If the selected executable cannot be found.
+
+    Notes
+    -----
+    Discovery assumes a worker-controlled search path. The backend must
+    establish isolation and complete the handshake before accepting work.
+
+    Node usage scope: Worker - Locates the configured OCI executable.
+    """
+    filename = f"{runtime}.exe" if os.name == "nt" else runtime
+
+    # Ignore working-directory-relative entries when resolving a worker tool.
+    for entry in os.get_exec_path():
+        directory = Path(entry)
+        if not directory.is_absolute():
+            continue
+        candidate = directory / filename
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+
+    raise FileNotFoundError(f"OCI runtime {runtime!r} was not found on the worker's absolute search path.")
+
+
+async def read_oci_frame(reader: StreamReader, max_frame_bytes: int, /) -> bytes:
+    """Read one bounded frame from the OCI backend's output stream.
+
+    Parameters
+    ----------
+    reader : StreamReader
+        Stream positioned at the start of a frame header.
+    max_frame_bytes : int
+        Positive worker-controlled limit on payload bytes per frame.
+
+    Returns
+    -------
+    bytes
+        The complete frame payload with its length header removed.
+
+    Raises
+    ------
+    TypeError
+        If either argument has an incorrect runtime type.
+    ValueError
+        If the configured limit is nonpositive or the frame length is
+        zero or above the limit.
+    asyncio.IncompleteReadError
+        If the stream ends before the complete header or payload arrives.
+
+    Notes
+    -----
+    The header is a four-byte unsigned big-endian payload length. The
+    caller handles exchange deadlines and decodes the returned payload.
+
+    Node usage scope: Worker - Reads a bounded frame from the isolated session.
+    """
+    validate_declared_types(reader, expected_type=StreamReader, field="reader")
+    validate_declared_types(max_frame_bytes, expected_type=int, field="max_frame_bytes")
+    if max_frame_bytes < 1:
+        raise ValueError("max_frame_bytes must be positive.")
+
+    # Check the announced size before requesting any payload bytes.
+    header = await reader.readexactly(_FRAME_HEADER_BYTES)
+    size = int.from_bytes(header, "big")
+    if not 1 <= size <= max_frame_bytes:
+        raise ValueError(f"OCI frame length {size} is outside 1 through {max_frame_bytes} bytes.")
+
+    return await reader.readexactly(size)
+
+
+async def write_oci_frame(writer: StreamWriter, payload: bytes, max_frame_bytes: int, /) -> None:
+    """Write one bounded frame to the OCI backend's input stream.
+
+    Parameters
+    ----------
+    writer : StreamWriter
+        Stream positioned at the start of the next frame.
+    payload : bytes
+        Nonempty payload already encoded by the caller.
+    max_frame_bytes : int
+        Positive worker-controlled limit on payload bytes per frame.
+
+    Raises
+    ------
+    TypeError
+        If an argument has an incorrect runtime type.
+    ValueError
+        If the configured limit is nonpositive or the payload is empty,
+        above the limit, or too large for the length header.
+    OSError
+        If the stream reports an I/O failure during the write.
+
+    Notes
+    -----
+    The caller serializes exchanges and handles deadlines. The header and
+    payload are written separately, followed by a drain for backpressure.
+
+    Node usage scope: Worker - Sends one bounded frame to the isolated session.
+    """
+    validate_declared_types(writer, expected_type=StreamWriter, field="writer")
+    validate_declared_types(payload, expected_type=bytes, field="payload")
+    validate_declared_types(max_frame_bytes, expected_type=int, field="max_frame_bytes")
+    if max_frame_bytes < 1:
+        raise ValueError("max_frame_bytes must be positive.")
+
+    # Reject sizes that exceed the worker limit or the wire header before writing.
+    size = len(payload)
+    limit = min(max_frame_bytes, (1 << (8 * _FRAME_HEADER_BYTES)) - 1)
+    if not 1 <= size <= limit:
+        raise ValueError(f"OCI frame length {size} is outside 1 through {limit} bytes.")
+
+    writer.write(size.to_bytes(_FRAME_HEADER_BYTES, "big"))
+    writer.write(payload)
+    await writer.drain()
+
+
+async def await_oci_ready(reader: StreamReader, deadline: float, /) -> None:
+    """Wait for the OCI entry point's readiness frame.
+
+    Parameters
+    ----------
+    reader : StreamReader
+        Output stream positioned at the first frame from the entry point.
+    deadline : float
+        Finite absolute deadline on the running event loop's clock,
+        established by the caller before launching the container.
+
+    Raises
+    ------
+    TypeError
+        If an argument has an incorrect runtime type.
+    ValueError
+        If the deadline is nonfinite or the readiness frame is invalid.
+    TimeoutError
+        If the startup deadline has expired before readiness is received.
+    asyncio.IncompleteReadError
+        If the entry point closes the stream before the frame is complete.
+
+    Notes
+    -----
+    The trusted entry point sends the fixed JSON marker after its startup
+    checks. The caller owns isolation enforcement and cleanup on failure.
+
+    Node usage scope: Worker - Waits for the isolated session to report readiness.
+    """
+    validate_declared_types(deadline, expected_type=float, field="deadline")
+    if not isfinite(deadline):
+        raise ValueError("OCI startup deadline must be finite.")
+    if deadline <= get_running_loop().time():
+        raise TimeoutError("OCI startup deadline has expired.")
+
+    async with timeout_at(deadline):
+        payload = await read_oci_frame(reader, len(_READY_PAYLOAD))
+
+    if payload != _READY_PAYLOAD:
+        raise ValueError("Unexpected OCI readiness frame.")
+
+
+@validate_args
+def build_docker_run_command(
+    runtime: Path,
+    *,
+    image: str,
+    container_name: str,
+    seccomp_profile: Path,
+    scratch_bytes: int,
+    shm_bytes: int,
+) -> tuple[str, ...]:
+    """Build the argument vector for a Linux CPU execution container.
+
+    Parameters
+    ----------
+    runtime : Path
+        Absolute path to the worker-selected Docker executable.
+    image : str
+        Locally provisioned worker image reference. The image must provide
+        the trusted entry point and declare no volumes.
+    container_name : str
+        Worker-assigned name for this attempt's container.
+    seccomp_profile : Path
+        Absolute path to the worker-approved seccomp profile, which must
+        deny network sockets including loopback access.
+    scratch_bytes : int
+        Positive byte limit for the ephemeral scratch mount at /tmp.
+    shm_bytes : int
+        Positive byte limit for private shared memory at /dev/shm.
+
+    Returns
+    -------
+    tuple of str
+        Argument vector for an attached Docker process using binary pipes.
+
+    Raises
+    ------
+    TypeError
+        If an argument has an incorrect runtime type.
+    ValueError
+        If an executable or profile path is invalid, an image or container
+        name is empty or option-like, or a size limit is nonpositive.
+
+    Notes
+    -----
+    The caller verifies the configured image and seccomp profile before
+    launch and owns container cleanup.
+
+    Node usage scope: Worker - Prepares a CPU boundary launch command.
+    """
+    if not runtime.is_absolute() or runtime.name not in ("docker", "docker.exe"):
+        raise ValueError("runtime must be an absolute Docker executable path.")
+    if not seccomp_profile.is_absolute():
+        raise ValueError("seccomp_profile must be an absolute path.")
+    if not image.strip() or image.startswith("-"):
+        raise ValueError("image must be nonempty and must not start with a hyphen.")
+    if not container_name.strip() or container_name.startswith("-"):
+        raise ValueError("container_name must be nonempty and must not start with a hyphen.")
+    if scratch_bytes < 1:
+        raise ValueError("scratch_bytes must be positive.")
+    if shm_bytes < 1:
+        raise ValueError("shm_bytes must be positive.")
+
+    return (
+        str(runtime),
+        "run",
+        "--interactive",
+        "--pull=never",
+        f"--name={container_name}",
+        "--network=none",
+        "--read-only",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        f"--security-opt=seccomp={seccomp_profile}",
+        "--user=65534:65534",
+        "--ipc=private",
+        f"--tmpfs=/tmp:rw,noexec,nosuid,nodev,mode=1777,size={scratch_bytes}",
+        f"--shm-size={shm_bytes}b",
+        image,
+    )
+
+
+@validate_args
+def validate_docker_image_inspection(output: bytes, /) -> str:
+    """Validate metadata for one locally inspected Docker worker image.
+
+    Parameters
+    ----------
+    output : bytes
+        Default JSON output from a successful docker image inspect of the
+        worker-configured image.
+
+    Returns
+    -------
+    str
+        Full content-addressed image ID to pass to the launch command.
+
+    Raises
+    ------
+    TypeError
+        If output has an incorrect runtime type.
+    ValueError
+        If the output is malformed, the image is not Linux, the image
+        declares volumes, or its full image ID is unavailable.
+
+    Notes
+    -----
+    The worker supplies the trusted image. Launch uses the returned ID
+    so an image tag changing after inspection cannot select another image.
+
+    Node usage scope: Worker - Checks image metadata before Docker launch.
+    """
+    try:
+        images: object = json.loads(output)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError("Docker image inspection output must be valid JSON.") from error
+
+    if not isinstance(images, list) or len(images) != 1 or not isinstance(images[0], dict):
+        raise ValueError("Docker image inspection must contain exactly one image object.")
+
+    image = images[0]
+    if image.get("Os") != "linux":
+        raise ValueError("Docker image Os must be linux.")
+    config = image.get("Config")
+    if not isinstance(config, dict):
+        raise ValueError("Docker image Config must be an object.")
+
+    # Reject image-declared volumes that Docker could mount on a read-only root.
+    volumes = config.get("Volumes")
+    if volumes is not None and (not isinstance(volumes, dict) or volumes):
+        raise ValueError("Docker image Config.Volumes must be absent, null, or empty.")
+
+    image_id = image.get("Id")
+    if not isinstance(image_id, str) or re.fullmatch(r"sha256:[0-9a-f]{64}", image_id) is None:
+        raise ValueError("Docker image Id must be a full lowercase SHA-256 image ID.")
+    return image_id
+
+
+async def run_oci_control_command(command: tuple[str, ...], deadline: float, /) -> bytes:
+    """Run a short-lived worker-owned OCI control command.
+
+    Parameters
+    ----------
+    command : tuple of str
+        Trusted argument vector with an absolute executable path.
+    deadline : float
+        Finite absolute deadline on the running event loop's clock.
+
+    Returns
+    -------
+    bytes
+        Captured standard output from a successful command.
+
+    Raises
+    ------
+    TypeError
+        If an argument has an incorrect runtime type.
+    ValueError
+        If the executable path is missing or relative, or the deadline
+        is nonfinite.
+    TimeoutError
+        If the command has no remaining execution budget or exceeds it.
+    subprocess.CalledProcessError
+        If the command exits unsuccessfully, with stdout and stderr attached.
+    OSError
+        If the process or its pipes cannot be opened.
+
+    Notes
+    -----
+    The worker supplies control commands such as image inspection.
+    Interrupted communication kills and drains the direct CLI process.
+    The caller owns container cleanup.
+
+    Node usage scope: Worker - Executes a short-lived OCI management command.
+    """
+    validate_declared_types(command, expected_type=tuple[str, ...], field="command")
+    validate_declared_types(deadline, expected_type=float, field="deadline")
+    if not command or not Path(command[0]).is_absolute():
+        raise ValueError("OCI control command must start with an absolute executable path.")
+    if not isfinite(deadline):
+        raise ValueError("OCI control command deadline must be finite.")
+    if deadline <= get_running_loop().time():
+        raise TimeoutError("OCI control command deadline has expired.")
+
+    async with timeout_at(deadline):
+        process = await create_subprocess_exec(*command, stdin=DEVNULL, stdout=PIPE, stderr=PIPE)
+        communication = create_task(process.communicate())
+        # Keep draining the pipes if the first await is interrupted.
+        try:
+            stdout, stderr = await shield(communication)
+        except BaseException:
+            if process.returncode is None:
+                with suppress(ProcessLookupError):
+                    process.kill()
+            with suppress(OSError):
+                await communication
+            raise
+
+    if process.returncode:
+        raise CalledProcessError(process.returncode, command, output=stdout, stderr=stderr)
+    return stdout
+
+
+async def inspect_docker_image(runtime: Path, image: str, deadline: float, /) -> str:
+    """Inspect a worker-configured local Docker image before launch.
+
+    Parameters
+    ----------
+    runtime : Path
+        Absolute path to the worker-selected Docker executable.
+    image : str
+        Locally provisioned image reference selected by the worker.
+    deadline : float
+        Absolute startup deadline on the running event loop's clock.
+
+    Returns
+    -------
+    str
+        Full ID of the inspected Linux image without declared volumes.
+
+    Raises
+    ------
+    TypeError
+        If an argument has an incorrect runtime type.
+    ValueError
+        If the executable path, image reference, deadline, or inspection
+        metadata is invalid.
+    TimeoutError
+        If the inspection command exhausts the startup budget.
+    subprocess.CalledProcessError
+        If Docker exits unsuccessfully, including when the image is missing.
+    OSError
+        If the process or its pipes cannot be opened.
+
+    Notes
+    -----
+    For launch, use the returned image ID in place of the configured tag.
+
+    Node usage scope: Worker - Inspects local Docker images before boundary startup.
+    """
+    validate_declared_types(runtime, expected_type=Path, field="runtime")
+    validate_declared_types(image, expected_type=str, field="image")
+    if not runtime.is_absolute() or runtime.name not in ("docker", "docker.exe"):
+        raise ValueError("runtime must be an absolute Docker executable path.")
+    if not image.strip() or image.startswith("-"):
+        raise ValueError("image must be nonempty and must not start with a hyphen.")
+
+    output = await run_oci_control_command((str(runtime), "image", "inspect", image), deadline)
+    return validate_docker_image_inspection(output)
+
+
+@validate_args
+def read_approved_docker_seccomp_profile(profile: Path, expected_sha256: str, /) -> bytes:
+    """Read the exact bytes of a worker-approved Docker seccomp profile.
+
+    Parameters
+    ----------
+    profile : Path
+        Absolute path to a profile file in worker-controlled storage.
+    expected_sha256 : str
+        Lowercase SHA-256 digest recorded when the worker approved the
+        profile's syscall policy.
+
+    Returns
+    -------
+    bytes
+        Profile bytes that match the approved digest.
+
+    Raises
+    ------
+    TypeError
+        If either argument has an incorrect runtime type.
+    ValueError
+        If the path is relative or is not a regular file, the digest
+        is malformed, or the file differs from the approved bytes.
+    OSError
+        If the profile cannot be read.
+
+    Notes
+    -----
+    The worker supplies the expected digest independently of the profile
+    file and approves the syscall policy before use. Launch must use the
+    returned bytes when staging the profile for Docker.
+
+    Node usage scope: Worker - Checks profile integrity before boundary startup.
+    """
+    if not profile.is_absolute():
+        raise ValueError("seccomp profile path must be absolute.")
+    if re.fullmatch(r"[0-9a-f]{64}", expected_sha256) is None:
+        raise ValueError("expected_sha256 must be a lowercase SHA-256 digest.")
+    if not profile.is_file():
+        raise ValueError("seccomp profile path must refer to a regular file.")
+
+    content = profile.read_bytes()
+    if sha256(content).hexdigest() != expected_sha256:
+        raise ValueError("seccomp profile SHA-256 does not match the worker-approved digest.")
+    return content
+
+
+@contextmanager
+@validate_args
+def stage_docker_seccomp_profile(profile_bytes: bytes, staging_dir: Path, /) -> Iterator[Path]:
+    """Stage verified profile bytes for Docker to read during launch.
+
+    Parameters
+    ----------
+    profile_bytes : bytes
+        Exact bytes returned by the worker's profile integrity check.
+    staging_dir : Path
+        Absolute path to an existing worker-controlled directory
+        inaccessible to model workloads.
+
+    Yields
+    ------
+    pathlib.Path
+        Temporary profile path available until the context exits.
+
+    Raises
+    ------
+    TypeError
+        If either argument has an incorrect runtime type.
+    ValueError
+        If the staging directory path is relative.
+    OSError
+        If the temporary file cannot be created, written, closed, or removed.
+
+    Notes
+    -----
+    The file handle is closed before Docker opens the path. Keep the
+    context active until the runtime has consumed the profile.
+
+    Node usage scope: Worker - Stages the approved profile for boundary launch.
+    """
+    if not staging_dir.is_absolute():
+        raise ValueError("seccomp staging_dir must be an absolute path.")
+
+    with NamedTemporaryFile(
+        mode="wb",
+        prefix="cocoonet-seccomp-",
+        suffix=".json",
+        dir=staging_dir,
+        delete_on_close=False,
+    ) as handle:
+        handle.write(profile_bytes)
+        handle.close()
+        yield Path(handle.name)
+
+
+async def remove_docker_container(runtime: Path, container_id: str, deadline: float, /) -> None:
+    """Remove one Docker container owned by the worker's execution session.
+
+    Parameters
+    ----------
+    runtime : Path
+        Absolute path to the worker-selected Docker executable.
+    container_id : str
+        Full lowercase hexadecimal ID recorded for this worker's container.
+    deadline : float
+        Absolute cleanup deadline on the running event loop's clock.
+
+    Raises
+    ------
+    TypeError
+        If an argument has an incorrect runtime type.
+    ValueError
+        If a path, ID, deadline, or Docker listing is invalid.
+    TimeoutError
+        If the cleanup deadline expires.
+    subprocess.CalledProcessError
+        If Docker cannot list or remove the container.
+    OSError
+        If the Docker process or its pipes cannot be opened.
+
+    Notes
+    -----
+    The caller owns the recorded ID and serializes cleanup for it.
+    If the exact ID is already absent, cleanup completes without removal.
+
+    Node usage scope: Worker - Removes the Docker container owned by one attempt.
+    """
+    validate_declared_types(runtime, expected_type=Path, field="runtime")
+    validate_declared_types(container_id, expected_type=str, field="container_id")
+    if not runtime.is_absolute() or runtime.name not in ("docker", "docker.exe"):
+        raise ValueError("runtime must be an absolute Docker executable path.")
+    if re.fullmatch(r"[0-9a-f]{64}", container_id) is None:
+        raise ValueError("container_id must be a full lowercase Docker container ID.")
+
+    # Confirm the exact ID before using Docker's removal command, which also accepts names.
+    prefix = (str(runtime), "container")
+    output = await run_oci_control_command(
+        (*prefix, "ls", "--all", "--quiet", "--no-trunc", f"--filter=id={container_id}"), deadline
+    )
+    listed = output.split()
+    if not listed:
+        return
+    if listed != [container_id.encode("ascii")]:
+        raise ValueError("Docker returned an unexpected container listing.")
+
+    await run_oci_control_command((*prefix, "rm", "--force", container_id), deadline)
+
+
+async def find_docker_container_by_owner(runtime: Path, owner_token: str, deadline: float, /) -> str | None:
+    """Find a container by the ownership label assigned before Docker creation.
+
+    Parameters
+    ----------
+    runtime : Path
+        Absolute path to the worker-selected Docker executable.
+    owner_token : str
+        Unique lowercase 32-character hexadecimal token assigned by the
+        worker to this launch and recorded before issuing the create command.
+    deadline : float
+        Absolute lookup deadline on the running event loop's clock.
+
+    Returns
+    -------
+    str or None
+        Full Docker container ID, or None if no container has the label.
+
+    Raises
+    ------
+    TypeError
+        If an argument has an incorrect runtime type.
+    ValueError
+        If a path, token, or deadline is invalid, or the listing contains
+        multiple matches or an invalid ID.
+    TimeoutError
+        If the lookup deadline expires.
+    subprocess.CalledProcessError
+        If Docker cannot list containers.
+    OSError
+        If the Docker process or its pipes cannot be opened.
+
+    Notes
+    -----
+    Use the same Docker engine used for creation. A missing result is
+    an observation at the time of lookup, including during startup recovery.
+
+    Node usage scope: Worker - Recovers the container ID for an owned launch.
+    """
+    validate_declared_types(runtime, expected_type=Path, field="runtime")
+    validate_declared_types(owner_token, expected_type=str, field="owner_token")
+    if not runtime.is_absolute() or runtime.name not in ("docker", "docker.exe"):
+        raise ValueError("runtime must be an absolute Docker executable path.")
+    if re.fullmatch(r"[0-9a-f]{32}", owner_token) is None:
+        raise ValueError("owner_token must contain exactly 32 lowercase hexadecimal characters.")
+
+    output = await run_oci_control_command(
+        (
+            str(runtime),
+            "container",
+            "ls",
+            "--all",
+            "--quiet",
+            "--no-trunc",
+            f"--filter=label={_DOCKER_SESSION_LABEL}={owner_token}",
+        ),
+        deadline,
+    )
+    listed = output.split()
+    if not listed:
+        return None
+    if len(listed) != 1 or re.fullmatch(rb"[0-9a-f]{64}", listed[0]) is None:
+        raise ValueError("Docker ownership lookup must return at most one full container ID.")
+    return listed[0].decode("ascii")
+
+
+async def create_docker_container(
+    runtime: Path,
+    *,
+    image_id: str,
+    container_name: str,
+    owner_token: str,
+    seccomp_profile: Path,
+    scratch_bytes: int,
+    shm_bytes: int,
+    deadline: float,
+) -> str:
+    """Create an owned Linux CPU execution container without starting it.
+
+    Parameters
+    ----------
+    runtime : Path
+        Absolute path to the worker-selected Docker executable.
+    image_id : str
+        Full image ID already validated by Docker image inspection.
+    container_name : str
+        Worker-assigned name for this attempt's container.
+    owner_token : str
+        Unique lowercase 32-character hexadecimal token already recorded
+        by the worker for recovering this launch.
+    seccomp_profile : Path
+        Absolute path to the staged worker-approved profile.
+    scratch_bytes : int
+        Positive byte limit for scratch space.
+    shm_bytes : int
+        Positive byte limit for private shared memory.
+    deadline : float
+        Absolute startup deadline on the running event loop's clock.
+
+    Returns
+    -------
+    str
+        Full ID of the created container.
+
+    Raises
+    ------
+    TypeError
+        If an argument has an incorrect runtime type.
+    ValueError
+        If a launch setting, deadline, or returned container ID is invalid.
+    TimeoutError
+        If the create command exhausts the startup budget.
+    subprocess.CalledProcessError
+        If Docker exits unsuccessfully.
+    OSError
+        If the Docker process or its pipes cannot be opened.
+
+    Notes
+    -----
+    On interruption or an invalid reply, the caller retains the ownership
+    token for recovery because Docker may already have created a container.
+
+    Node usage scope: Worker - Creates the owned container before attached startup.
+    """
+    validate_declared_types(image_id, expected_type=str, field="image_id")
+    validate_declared_types(owner_token, expected_type=str, field="owner_token")
+    if re.fullmatch(r"sha256:[0-9a-f]{64}", image_id) is None:
+        raise ValueError("image_id must be a full lowercase SHA-256 image ID.")
+    if re.fullmatch(r"[0-9a-f]{32}", owner_token) is None:
+        raise ValueError("owner_token must contain exactly 32 lowercase hexadecimal characters.")
+
+    executable, _, *options, pinned_image = build_docker_run_command(
+        runtime,
+        image=image_id,
+        container_name=container_name,
+        seccomp_profile=seccomp_profile,
+        scratch_bytes=scratch_bytes,
+        shm_bytes=shm_bytes,
+    )
+    # Apply the launch options at creation so the owner label exists before startup.
+    command = (
+        executable,
+        "container",
+        "create",
+        *options,
+        f"--label={_DOCKER_SESSION_LABEL}={owner_token}",
+        pinned_image,
+    )
+    output = await run_oci_control_command(command, deadline)
+    container_id = output.strip()
+    if re.fullmatch(rb"[0-9a-f]{64}", container_id) is None:
+        raise ValueError("Docker create did not return a full lowercase container ID.")
+    return container_id.decode("ascii")
+
+
+async def close_docker_attachment(process: Process | None, /) -> None:
+    """Reap a local Docker CLI attachment if one was opened.
+
+    Parameters
+    ----------
+    process : asyncio.subprocess.Process or None
+        Attachment owned by the worker, or None if startup did not open one.
+
+    Raises
+    ------
+    TypeError
+        If process has an incorrect runtime type.
+    OSError
+        If the operating system cannot terminate or drain the attachment.
+
+    Notes
+    -----
+    Finish or cancel frame exchanges before closing the attachment. Sequential
+    calls may close the same attachment more than once. The caller separately
+    removes the Docker container by its recorded identity.
+
+    Node usage scope: Worker - Releases the local CLI process and its pipes.
+    """
+    validate_declared_types(process, expected_type=Process | None, field="process")
+    if process is None:
+        return
+
+    if process.returncode is None:
+        with suppress(ProcessLookupError):
+            process.kill()
+    await process.communicate()
+
+
+async def start_docker_container(runtime: Path, container_id: str, owner_token: str, deadline: float, /) -> Process:
+    """Start an owned Docker container and wait for its readiness frame.
+
+    Parameters
+    ----------
+    runtime : Path
+        Absolute path to the worker-selected Docker executable.
+    container_id : str
+        Full ID of the created container.
+    owner_token : str
+        Worker-recorded ownership token for the same container.
+    deadline : float
+        Absolute startup deadline on the running event loop's clock.
+
+    Returns
+    -------
+    asyncio.subprocess.Process
+        Live Docker CLI attachment with stdin and stdout pipes.
+
+    Raises
+    ------
+    TypeError
+        If an argument has an incorrect runtime type.
+    ValueError
+        If the container ID, ownership, deadline, or readiness frame is invalid.
+    TimeoutError
+        If startup or its handshake exhausts the startup budget.
+    RuntimeError
+        If the attachment lacks the required streams or has already exited.
+    asyncio.IncompleteReadError
+        If the attachment ends before the complete readiness frame.
+    subprocess.CalledProcessError
+        If Docker exits unsuccessfully during ownership lookup.
+    OSError
+        If the Docker process or its pipes cannot be opened.
+
+    Notes
+    -----
+    Standard error is discarded to keep startup independent of a diagnostic
+    pipe. On failure this function reaps the local CLI attachment. The caller
+    owns Docker container removal and retains the ID for cleanup.
+
+    Node usage scope: Worker - Starts the owned session and waits for readiness.
+    """
+    validate_declared_types(container_id, expected_type=str, field="container_id")
+    if re.fullmatch(r"[0-9a-f]{64}", container_id) is None:
+        raise ValueError("container_id must be a full lowercase Docker container ID.")
+    if await find_docker_container_by_owner(runtime, owner_token, deadline) != container_id:
+        raise ValueError("Docker ownership label does not resolve to the requested container_id.")
+    if deadline <= get_running_loop().time():
+        raise TimeoutError("OCI startup deadline has expired.")
+
+    async with timeout_at(deadline):
+        process = await create_subprocess_exec(
+            str(runtime),
+            "container",
+            "start",
+            "--attach",
+            "--interactive",
+            container_id,
+            stdin=PIPE,
+            stdout=PIPE,
+            stderr=DEVNULL,
+        )
+
+    # Reap the CLI attachment if the handshake fails before ownership transfers.
+    try:
+        if process.stdin is None or process.stdout is None:
+            raise RuntimeError("Docker attachment did not open its input and output pipes.")
+        await await_oci_ready(process.stdout, deadline)
+        if process.returncode is not None:
+            raise RuntimeError("Docker attachment exited during startup.")
+    except BaseException:
+        await close_docker_attachment(process)
+        raise
+
+    return process
+
+
+async def invoke_docker_container(
+    process: Process,
+    request: bytes,
+    max_frame_bytes: int,
+    policy: BoundaryPolicy,
+    /,
+) -> bytes:
+    """Exchange one bounded request and reply over an attached Docker process.
+
+    Parameters
+    ----------
+    process : asyncio.subprocess.Process
+        Live attachment returned after a successful readiness handshake.
+    request : bytes
+        Request payload encoded by the non-executable codec.
+    max_frame_bytes : int
+        Positive worker-controlled payload limit for both frames.
+    policy : BoundaryPolicy
+        Worker policy supplying the optional invocation timeout.
+
+    Returns
+    -------
+    bytes
+        Complete reply payload for codec validation by the caller.
+
+    Raises
+    ------
+    TypeError
+        If an argument has an incorrect runtime type.
+    ValueError
+        If the frame limit or either frame length is invalid.
+    RuntimeError
+        If the attachment has exited or lacks either stream.
+    TimeoutError
+        If the exchange exceeds the configured invocation timeout.
+    asyncio.IncompleteReadError
+        If the attachment ends before a complete reply is read.
+    OSError
+        If the stream reports an I/O failure.
+
+    Notes
+    -----
+    The caller serializes exchanges and closes the session after a failed
+    or cancelled exchange because the stream may contain a partial frame.
+
+    Node usage scope: Worker - Exchanges one request and reply inside the boundary.
+    """
+    validate_declared_types(process, expected_type=Process, field="process")
+    validate_declared_types(policy, expected_type=BoundaryPolicy, field="policy")
+    reader = process.stdout
+    writer = process.stdin
+    if process.returncode is not None or reader is None or writer is None:
+        raise RuntimeError("Docker attachment is unavailable for invocation.")
+
+    async with timeout(policy.invocation_timeout_s):
+        await write_oci_frame(writer, request, max_frame_bytes)
+        return await read_oci_frame(reader, max_frame_bytes)
+
+
+async def close_docker_session(
+    runtime: Path,
+    *,
+    owner_token: str,
+    container_id: str | None,
+    attachment: Process | None,
+    deadline: float,
+) -> None:
+    """Release an owned Docker container and its local CLI attachment.
+
+    Parameters
+    ----------
+    runtime : Path
+        Absolute path to the worker-selected Docker executable.
+    owner_token : str
+        Recorded ownership token for lookup if creation returned no ID.
+    container_id : str or None
+        Full ID of the owned container, or None if startup did not record it.
+    attachment : asyncio.subprocess.Process or None
+        Local CLI attachment owned by the same session, if opened.
+    deadline : float
+        Absolute deadline for Docker control commands on the running loop.
+
+    Raises
+    ------
+    TypeError
+        If resource handles or control command arguments have incorrect types.
+    ValueError
+        If a required lookup or removal setting is invalid.
+    TimeoutError
+        If Docker cleanup exceeds its deadline.
+    subprocess.CalledProcessError
+        If a Docker lookup or removal fails.
+    OSError
+        If a local process or pipe operation fails.
+
+    Notes
+    -----
+    The caller finishes or cancels exchanges before closing and retains
+    the owner token if interrupted creation needs later reconciliation.
+    Local attachment cleanup runs even when Docker control fails.
+
+    Node usage scope: Worker - Releases resources from one Docker execution session.
+    """
+    validate_declared_types(owner_token, expected_type=str, field="owner_token")
+    validate_declared_types(container_id, expected_type=str | None, field="container_id")
+    validate_declared_types(attachment, expected_type=Process | None, field="attachment")
+
+    try:
+        if container_id is None:
+            container_id = await find_docker_container_by_owner(runtime, owner_token, deadline)
+        if container_id is not None:
+            await remove_docker_container(runtime, container_id, deadline)
+    finally:
+        await close_docker_attachment(attachment)
+
+
+async def open_docker_session(
+    runtime: Path,
+    *,
+    image_id: str,
+    owner_token: str,
+    seccomp_profile: Path,
+    scratch_bytes: int,
+    shm_bytes: int,
+    startup_deadline: float,
+    cleanup_timeout_s: float,
+) -> tuple[str, Process]:
+    """Create and start a worker-owned Docker session.
+
+    Parameters
+    ----------
+    runtime : Path
+        Absolute path to the worker-selected Docker executable.
+    image_id : str
+        Full image ID already validated by Docker image inspection.
+    owner_token : str
+        Fresh lowercase 32-character hexadecimal token already recorded
+        by the worker for recovering this launch.
+    seccomp_profile : Path
+        Absolute path to the staged worker-approved profile. The caller
+        keeps the staged file available until startup completes.
+    scratch_bytes : int
+        Positive byte limit for scratch space.
+    shm_bytes : int
+        Positive byte limit for private shared memory.
+    startup_deadline : float
+        Finite absolute deadline shared by creation, attachment, and readiness.
+    cleanup_timeout_s : float
+        Positive finite budget in seconds for Docker control commands
+        during failed-startup cleanup.
+
+    Returns
+    -------
+    tuple of str and asyncio.subprocess.Process
+        Full Docker container ID and the live attachment after readiness.
+
+    Raises
+    ------
+    TypeError
+        If an argument has an incorrect runtime type.
+    ValueError
+        If launch settings, deadlines, ownership, or a startup reply is invalid.
+    TimeoutError
+        If startup exhausts its deadline.
+    RuntimeError
+        If the attachment lacks the required streams or has already exited.
+    asyncio.IncompleteReadError
+        If the attachment ends before readiness is received.
+    subprocess.CalledProcessError
+        If a Docker control command fails.
+    OSError
+        If a Docker process or pipe cannot be opened.
+
+    Notes
+    -----
+    A cleanup failure is attached to the original startup exception.
+    The caller keeps the owner token for later reconciliation if creation
+    was interrupted. After success, the caller owns session shutdown.
+
+    Node usage scope: Worker - Transfers a ready Docker session to its supervisor.
+    """
+    validate_declared_types(owner_token, expected_type=str, field="owner_token")
+    validate_declared_types(startup_deadline, expected_type=float, field="startup_deadline")
+    validate_declared_types(cleanup_timeout_s, expected_type=float, field="cleanup_timeout_s")
+    if re.fullmatch(r"[0-9a-f]{32}", owner_token) is None:
+        raise ValueError("owner_token must contain exactly 32 lowercase hexadecimal characters.")
+    if not isfinite(cleanup_timeout_s) or cleanup_timeout_s <= 0.0:
+        raise ValueError("cleanup_timeout_s must be positive and finite.")
+    if not isfinite(startup_deadline):
+        raise ValueError("OCI startup deadline must be finite.")
+    loop = get_running_loop()
+    if startup_deadline <= loop.time():
+        raise TimeoutError("OCI startup deadline has expired.")
+
+    # Retain the ID if creation succeeds so a later startup failure can remove it directly.
+    container_id = None
+    try:
+        container_id = await create_docker_container(
+            runtime,
+            image_id=image_id,
+            container_name=f"cocoonet-{owner_token}",
+            owner_token=owner_token,
+            seccomp_profile=seccomp_profile,
+            scratch_bytes=scratch_bytes,
+            shm_bytes=shm_bytes,
+            deadline=startup_deadline,
+        )
+        attachment = await start_docker_container(runtime, container_id, owner_token, startup_deadline)
+    except BaseException as startup_error:
+        try:
+            await close_docker_session(
+                runtime,
+                owner_token=owner_token,
+                container_id=container_id,
+                attachment=None,
+                deadline=loop.time() + cleanup_timeout_s,
+            )
+        except Exception as cleanup_error:
+            startup_error.add_note(f"Docker startup cleanup failed: {cleanup_error!r}")
+        raise
+    return container_id, attachment
+
+
+class OCIContainerBackend:
+    """Own the Docker CPU lifecycle for one worker execution boundary.
+
+    Parameters
+    ----------
+    runtime : Path
+        Absolute path to the worker-selected Docker executable.
+    image : str
+        Locally provisioned worker image reference.
+    seccomp_profile : Path
+        Worker-approved seccomp profile path.
+    seccomp_sha256 : str
+        Independently recorded SHA-256 digest of the approved profile.
+    staging_dir : Path
+        Existing absolute worker-controlled profile staging directory.
+    scratch_bytes : int
+        Positive byte limit for scratch space.
+    shm_bytes : int
+        Positive byte limit for shared memory.
+    max_frame_bytes : int
+        Positive payload limit for request and reply frames.
+    cleanup_timeout_s : float
+        Positive finite budget for Docker control commands during cleanup.
+
+    Raises
+    ------
+    TypeError
+        If a configuration argument has an incorrect runtime type.
+    ValueError
+        If the frame limit or cleanup budget is invalid.
+
+    Notes
+    -----
+    The worker serializes lifecycle calls and closes after an invocation
+    failure or an interrupted start. It uses a fresh backend for a replacement
+    session. A started backend retains its ownership token for cleanup.
+
+    Node usage scope: Worker - Owns the lifecycle and transport of one Docker CPU session.
+    """
+
+    @validate_args
+    def __init__(
+        self,
+        *,
+        runtime: Path,
+        image: str,
+        seccomp_profile: Path,
+        seccomp_sha256: str,
+        staging_dir: Path,
+        scratch_bytes: int,
+        shm_bytes: int,
+        max_frame_bytes: int,
+        cleanup_timeout_s: float,
+    ) -> None:
+        """Store worker configuration and initialize empty session state."""
+        if max_frame_bytes < 1:
+            raise ValueError("max_frame_bytes must be positive.")
+        if not isfinite(cleanup_timeout_s) or cleanup_timeout_s <= 0.0:
+            raise ValueError("cleanup_timeout_s must be positive and finite.")
+
+        self._runtime = runtime
+        self._image = image
+        self._seccomp_profile = seccomp_profile
+        self._seccomp_sha256 = seccomp_sha256
+        self._staging_dir = staging_dir
+        self._scratch_bytes = scratch_bytes
+        self._shm_bytes = shm_bytes
+        self._max_frame_bytes = max_frame_bytes
+        self._cleanup_timeout_s = cleanup_timeout_s
+        self._owner_token: str | None = None
+        self._container_id: str | None = None
+        self._attachment: Process | None = None
+        self._policy: BoundaryPolicy | None = None
+
+    async def start(self, policy: BoundaryPolicy, /) -> None:
+        """Start the worker session and await readiness.
+
+        Parameters
+        ----------
+        policy : BoundaryPolicy
+            Immutable worker policy for startup and invocation.
+
+        Raises
+        ------
+        TypeError
+            If the policy has an incorrect runtime type.
+        ValueError
+            If preflight validation or the readiness frame fails.
+        RuntimeError
+            If this backend already owns a launch or its attachment is unusable.
+        TimeoutError
+            If the startup deadline expires.
+        subprocess.CalledProcessError
+            If a Docker control command fails.
+        OSError
+            If a file, process, or pipe operation fails.
+        asyncio.IncompleteReadError
+            If the startup reply ends prematurely.
+
+        Notes
+        -----
+        Close the backend after a failed or cancelled launch so recorded
+        ownership remains available for reconciliation.
+
+        Node usage scope: Worker - Starts the Docker session for this attempt.
+        """
+        validate_declared_types(policy, expected_type=BoundaryPolicy, field="policy")
+        if self._owner_token is not None:
+            raise RuntimeError("This OCI backend already owns a Docker launch.")
+
+        deadline = get_running_loop().time() + policy.startup_timeout_s
+        async with timeout_at(deadline):
+            profile_bytes = await to_thread(
+                read_approved_docker_seccomp_profile, self._seccomp_profile, self._seccomp_sha256
+            )
+        image_id = await inspect_docker_image(self._runtime, self._image, deadline)
+
+        # Record ownership before creating the container so cleanup can recover it.
+        with stage_docker_seccomp_profile(profile_bytes, self._staging_dir) as profile:
+            owner_token = uuid4().hex
+            self._owner_token = owner_token
+            self._container_id, self._attachment = await open_docker_session(
+                self._runtime,
+                image_id=image_id,
+                owner_token=owner_token,
+                seccomp_profile=profile,
+                scratch_bytes=self._scratch_bytes,
+                shm_bytes=self._shm_bytes,
+                startup_deadline=deadline,
+                cleanup_timeout_s=self._cleanup_timeout_s,
+            )
+        self._policy = policy
+
+    async def invoke(self, request: bytes, /) -> bytes:
+        """Exchange one encoded frame in the ready session.
+
+        Parameters
+        ----------
+        request : bytes
+            Request payload encoded by the non-executable codec.
+
+        Returns
+        -------
+        bytes
+            Complete reply payload for codec validation by the caller.
+
+        Raises
+        ------
+        RuntimeError
+            If the session is unavailable for invocation.
+        TypeError, ValueError
+            If the request type or a frame length is invalid.
+        TimeoutError
+            If the exchange exceeds the invocation deadline.
+        asyncio.IncompleteReadError, OSError
+            If the reply is incomplete or a stream operation fails.
+
+        Notes
+        -----
+        A failed or cancelled exchange disables further invocations.
+        The caller then closes the session.
+
+        Node usage scope: Worker - Exchanges one request and reply with the boundary.
+        """
+        attachment = self._attachment
+        policy = self._policy
+        if attachment is None or policy is None:
+            raise RuntimeError("Docker session is unavailable for invocation.")
+
+        try:
+            return await invoke_docker_container(attachment, request, self._max_frame_bytes, policy)
+        except BaseException:
+            self._policy = None
+            raise
+
+    async def close(self) -> None:
+        """Close the CLI attachment and remove the owned container.
+
+        Raises
+        ------
+        ValueError
+            If ownership lookup returns an invalid listing.
+        TimeoutError
+            If Docker control commands exhaust the cleanup budget.
+        subprocess.CalledProcessError, OSError
+            If cleanup cannot complete.
+
+        Notes
+        -----
+        Repeated calls can reconcile an interrupted creation because the
+        backend retains the ownership token and any recorded container ID.
+
+        Node usage scope: Worker - Releases this attempt's Docker session.
+        """
+        self._policy = None
+        owner_token = self._owner_token
+        if owner_token is None:
+            return
+
+        await close_docker_session(
+            self._runtime,
+            owner_token=owner_token,
+            container_id=self._container_id,
+            attachment=self._attachment,
+            deadline=get_running_loop().time() + self._cleanup_timeout_s,
+        )
+        self._attachment = None

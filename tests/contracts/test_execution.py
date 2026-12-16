@@ -2,8 +2,9 @@
 
 from collections.abc import Callable
 from dataclasses import FrozenInstanceError, replace
+from inspect import iscoroutinefunction
 from types import MappingProxyType
-from typing import cast
+from typing import cast, get_type_hints
 
 import numpy as np
 import pytest
@@ -11,9 +12,11 @@ import pytest
 from cocoonet._contracts.data import PartitionReference
 from cocoonet._contracts.execution import (
     AttemptInputs,
+    BoundaryPolicy,
     ConsolidationState,
     EvaluationReference,
     ExecutionTrustMode,
+    ModelExecutionBoundary,
     ModelFamily,
     ModelingSnapshot,
     ModelReference,
@@ -69,6 +72,60 @@ def test_execution_trust_mode_has_exact_string_vocabulary() -> None:
 
     with pytest.raises(ValueError):
         ExecutionTrustMode("public")
+
+
+def test_boundary_policy_preserves_worker_settings() -> None:
+    """Store the selected settings and default to no invocation timeout."""
+    policy = BoundaryPolicy(trust_mode=ExecutionTrustMode.PRIVATE, startup_timeout_s=8.0)
+    timed = replace(policy, trust_mode=ExecutionTrustMode.DECLARATIVE, invocation_timeout_s=2.0)
+
+    assert policy.trust_mode is ExecutionTrustMode.PRIVATE
+    assert policy.startup_timeout_s == 8.0
+    assert policy.invocation_timeout_s is None
+    assert timed.trust_mode is ExecutionTrustMode.DECLARATIVE
+    assert timed.startup_timeout_s == 8.0
+    assert timed.invocation_timeout_s == 2.0
+
+    with pytest.raises(FrozenInstanceError):
+        policy.__setattr__("trust_mode", ExecutionTrustMode.DECLARATIVE)
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "error"),
+    [
+        ("trust_mode", "private", TypeError),
+        ("startup_timeout_s", None, TypeError),
+        ("invocation_timeout_s", "2.0", TypeError),
+        ("startup_timeout_s", 0.0, ValueError),
+        ("startup_timeout_s", float("inf"), ValueError),
+        ("startup_timeout_s", float("nan"), ValueError),
+        ("invocation_timeout_s", -1.0, ValueError),
+        ("invocation_timeout_s", float("inf"), ValueError),
+        ("invocation_timeout_s", float("nan"), ValueError),
+    ],
+)
+def test_boundary_policy_rejects_invalid_settings(field: str, value: object, error: type[Exception]) -> None:
+    """Reject invalid inputs when constructing a boundary policy."""
+    settings: dict[str, object] = {
+        "trust_mode": ExecutionTrustMode.PRIVATE,
+        "startup_timeout_s": 8.0,
+    }
+    settings[field] = value
+    constructor: Callable[..., BoundaryPolicy] = BoundaryPolicy
+
+    with pytest.raises(error, match=field):
+        constructor(**settings)
+
+
+def test_model_execution_boundary_declares_async_session_interface() -> None:
+    """Keep the backend contract asynchronous and byte-framed."""
+    assert iscoroutinefunction(ModelExecutionBoundary.start)
+    assert iscoroutinefunction(ModelExecutionBoundary.invoke)
+    assert iscoroutinefunction(ModelExecutionBoundary.close)
+
+    assert get_type_hints(ModelExecutionBoundary.start) == {"policy": BoundaryPolicy, "return": type(None)}
+    assert get_type_hints(ModelExecutionBoundary.invoke) == {"request": bytes, "return": bytes}
+    assert get_type_hints(ModelExecutionBoundary.close) == {"return": type(None)}
 
 
 def test_consolidation_state_has_exact_string_vocabulary() -> None:
