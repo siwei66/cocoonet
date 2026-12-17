@@ -4,7 +4,10 @@ import pickle
 import subprocess
 import sys
 from io import BytesIO
+from statistics import linear_regression
+from struct import pack, unpack
 
+import dill
 import pytest
 
 from cocoonet import _execution_codec, _execution_worker
@@ -184,7 +187,11 @@ def test_load_executable_model_in_boundary_uses_exact_loader() -> None:
 
     assert (
         _execution_worker.load_executable_model_in_boundary(
-            ExecutionTrustMode.PRIVATE, ModelFamily.SKLEARN_LIKE, ".pkl", payload, {".pkl": pickle.loads}
+            ExecutionTrustMode.PRIVATE,
+            ModelFamily.SKLEARN_LIKE,
+            ".pkl",
+            payload,
+            _execution_worker._PRIVATE_MODEL_LOADERS,
         )
         == artifact
     )
@@ -218,3 +225,215 @@ def test_load_executable_model_in_boundary_propagates_loader_failure() -> None:
             memoryview(b"invalid pickle"),
             {".pkl": pickle.loads},
         )
+
+
+def test_load_private_pytorch_artifact_round_trips_module() -> None:
+    """Recover a full PyTorch module and its parameters through the private loader."""
+    import torch
+
+    original = torch.nn.Linear(2, 1)
+    with BytesIO() as stream:
+        torch.save(original, stream)
+        payload = memoryview(stream.getvalue())
+
+    loaded = _execution_worker.load_executable_model_in_boundary(
+        ExecutionTrustMode.PRIVATE,
+        ModelFamily.PYTORCH,
+        ".pt",
+        payload,
+        _execution_worker._PRIVATE_MODEL_LOADERS,
+    )
+
+    assert isinstance(loaded, torch.nn.Linear)
+    assert loaded.weight.device.type == "cpu"
+    torch.testing.assert_close(loaded.weight, original.weight)
+    torch.testing.assert_close(loaded.bias, original.bias)
+
+
+def test_private_model_loaders_loads_dill_closure() -> None:
+    """Load a custom callable and its captured state through the registered dill loader."""
+    offset = 3
+
+    def add_offset(value: int) -> int:
+        """Add the captured offset."""
+        return value + offset
+
+    payload = memoryview(dill.dumps(add_offset))
+    loaded = _execution_worker.load_executable_model_in_boundary(
+        ExecutionTrustMode.PRIVATE,
+        ModelFamily.SKLEARN_LIKE,
+        ".dill",
+        payload,
+        _execution_worker._PRIVATE_MODEL_LOADERS,
+    )
+
+    assert callable(loaded)
+    assert loaded(2) == 5
+
+
+@pytest.mark.parametrize("compress", [0, 3])
+def test_private_model_loaders_loads_joblib_artifact(compress: int) -> None:
+    """Round-trip an uncompressed or compressed artifact through the registered Joblib loader."""
+    import joblib
+
+    artifact = {"offset": 3}
+    with BytesIO() as stream:
+        joblib.dump(artifact, stream, compress=compress)
+        payload = memoryview(stream.getvalue())
+
+    loaded = _execution_worker.load_executable_model_in_boundary(
+        ExecutionTrustMode.PRIVATE,
+        ModelFamily.SKLEARN,
+        ".joblib",
+        payload,
+        _execution_worker._PRIVATE_MODEL_LOADERS,
+    )
+
+    assert loaded == artifact
+
+
+def test_admit_declarative_model_envelope_preserves_specification_and_buffers() -> None:
+    """Admit decoded JSON and its ordered data buffers without interpreting them."""
+    specification: dict[str, _execution_codec._JsonValue] = {
+        "component": "linear_regression",
+        "parameters": {"fit_intercept": True},
+    }
+    payload = _execution_codec.encode_execution_message(
+        {"family": "sklearn", "specification": specification}, (b"data",), 256, 512
+    )
+    metadata, buffers = _execution_codec.decode_execution_message(payload, 256)
+
+    family, admitted_specification, admitted_buffers = _execution_worker.admit_declarative_model_envelope(
+        metadata, buffers
+    )
+
+    assert family is ModelFamily.SKLEARN
+    assert admitted_specification == specification
+    assert admitted_buffers is buffers
+    assert tuple(bytes(buffer) for buffer in admitted_buffers) == (b"data",)
+
+
+@pytest.mark.parametrize(
+    ("metadata", "message"),
+    [
+        ({"family": "sklearn"}, "only family and specification"),
+        ({"family": "sklearn", "specification": {}, "extension": ".pkl"}, "only family and specification"),
+        ({"family": 1, "specification": {}}, "family string and a specification object"),
+        ({"family": "sklearn", "specification": []}, "family string and a specification object"),
+        ({"family": "unknown", "specification": {}}, "not a valid ModelFamily"),
+    ],
+)
+def test_admit_declarative_model_envelope_rejects_invalid_metadata(metadata: dict[str, object], message: str) -> None:
+    """Reject invalid envelope fields and types before reconstruction."""
+    with pytest.raises(ValueError, match=message):
+        _execution_worker.admit_declarative_model_envelope(metadata, ())
+
+
+def test_load_model_in_boundary_retains_private_artifact() -> None:
+    """Load an actual artifact and return a handle to the retained value."""
+    artifact = {"offset": 3}
+    metadata: dict[str, object] = {"family": "sklearn-like", "extension": ".pkl"}
+    buffers = (memoryview(pickle.dumps(artifact)),)
+    models: dict[str, object] = {}
+
+    handle = _execution_worker.load_model_in_boundary(ExecutionTrustMode.PRIVATE, metadata, buffers, models)
+
+    assert handle
+    assert models == {handle: artifact}
+
+
+@pytest.mark.parametrize("trust_mode", [ExecutionTrustMode.PRIVATE, ExecutionTrustMode.DECLARATIVE])
+def test_load_model_in_boundary_retains_declarative_envelope(trust_mode: ExecutionTrustMode) -> None:
+    """Keep the unresolved specification and data available under the returned handle."""
+    specification = {"component": "linear_regression"}
+    metadata: dict[str, object] = {"family": "sklearn", "specification": specification}
+    buffers = (memoryview(b"data"),)
+    models: dict[str, object] = {}
+
+    handle = _execution_worker.load_model_in_boundary(trust_mode, metadata, buffers, models)
+
+    assert handle
+    assert models == {handle: (ModelFamily.SKLEARN, specification, buffers)}
+
+
+@pytest.mark.parametrize(
+    ("trust_mode", "metadata", "buffers", "message"),
+    [
+        (
+            ExecutionTrustMode.DECLARATIVE,
+            {"family": "sklearn-like", "extension": ".pkl"},
+            (memoryview(b"invalid pickle"),),
+            "require private",
+        ),
+        (
+            ExecutionTrustMode.PRIVATE,
+            {"family": "sklearn-like", "extension": ".pkl", "specification": {}},
+            (memoryview(b"invalid pickle"),),
+            "one artifact buffer",
+        ),
+        (ExecutionTrustMode.PRIVATE, {"family": "sklearn-like", "extension": ".pkl"}, (), "one artifact buffer"),
+        (
+            ExecutionTrustMode.PRIVATE,
+            {"family": "sklearn-like", "extension": 1},
+            (memoryview(b"invalid pickle"),),
+            "extension string",
+        ),
+    ],
+)
+def test_load_model_in_boundary_leaves_table_empty_on_rejection(
+    trust_mode: ExecutionTrustMode,
+    metadata: dict[str, object],
+    buffers: tuple[memoryview, ...],
+    message: str,
+) -> None:
+    """Reject invalid or disallowed requests before retaining a session entry."""
+    models: dict[str, object] = {}
+    with pytest.raises(ValueError, match=message):
+        _execution_worker.load_model_in_boundary(trust_mode, metadata, buffers, models)
+    assert models == {}
+
+
+def _fit_predict_linear_fold(
+    model: object,
+    fold: dict[str, object],
+    buffers: tuple[memoryview, ...],
+) -> tuple[dict[str, _execution_codec._JsonValue], tuple[bytes, ...]]:
+    """Fit a linear regression and predict on the supplied test inputs in order."""
+    fold_id = fold.get("fold_id")
+    if model != {"regression": "linear"} or not isinstance(fold_id, str):
+        raise ValueError("Expected a linear model and a fold identifier.")
+    train_x, train_y, test_x = buffers
+    fit = linear_regression(unpack("<3d", train_x), unpack("<3d", train_y))
+    predictions = tuple(fit.slope * value + fit.intercept for value in unpack("<2d", test_x))
+    return {"fold_id": fold_id}, (pack("<2d", *predictions),)
+
+
+def test_invoke_model_in_boundary_fits_and_predicts_using_retained_model() -> None:
+    """Load a model, resolve its handle, and return predictions in test input order."""
+    models: dict[str, object] = {}
+    handle = _execution_worker.load_model_in_boundary(
+        ExecutionTrustMode.PRIVATE,
+        {"family": "sklearn-like", "extension": ".pkl"},
+        (memoryview(pickle.dumps({"regression": "linear"})),),
+        models,
+    )
+    buffers = (
+        memoryview(pack("<3d", 0.0, 1.0, 2.0)),
+        memoryview(pack("<3d", 1.0, 3.0, 5.0)),
+        memoryview(pack("<2d", 4.0, 1.0)),
+    )
+
+    metadata, predictions = _execution_worker.invoke_model_in_boundary(
+        handle, {"fold_id": "1"}, buffers, models, _fit_predict_linear_fold
+    )
+
+    assert metadata == {"fold_id": "1"}
+    assert len(predictions) == 1
+    assert unpack("<2d", predictions[0]) == pytest.approx((9.0, 3.0))
+
+
+def test_invoke_model_in_boundary_rejects_unknown_handle() -> None:
+    """Reject an unresolved handle before the fold adapter can run."""
+    models: dict[str, object] = {"existing": {"regression": "linear"}}
+    with pytest.raises(ValueError, match="Unknown execution model handle"):
+        _execution_worker.invoke_model_in_boundary("missing", {}, (), models, _fit_predict_linear_fold)

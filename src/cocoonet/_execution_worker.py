@@ -1,8 +1,13 @@
 """Worker-side processing for framed execution messages."""
 
+import pickle
 from collections.abc import Callable, Mapping
-from io import BufferedIOBase
+from io import BufferedIOBase, BytesIO
 from os import dup, dup2
+from types import MappingProxyType
+from uuid import uuid4
+
+import dill
 
 from cocoonet._contracts.execution import ExecutionTrustMode, ModelFamily
 from cocoonet._execution_codec import _JsonValue, decode_execution_message, encode_execution_message
@@ -11,6 +16,10 @@ from cocoonet._type_validation import validate_args
 
 type _ExecutionMessageHandler = Callable[
     [ExecutionTrustMode, dict[str, object], tuple[memoryview, ...]],
+    tuple[dict[str, _JsonValue], tuple[bytes | memoryview, ...]],
+]
+type _FoldInvocation = Callable[
+    [object, dict[str, object], tuple[memoryview, ...]],
     tuple[dict[str, _JsonValue], tuple[bytes | memoryview, ...]],
 ]
 
@@ -282,3 +291,240 @@ def load_executable_model_in_boundary(
     if loader is None:
         raise ValueError(f"No executable model loader is configured for {extension!r}.")
     return loader(payload)
+
+
+@validate_args
+def load_private_pytorch_artifact(payload: memoryview) -> object:
+    """Load an admitted private PyTorch artifact from the boundary buffer.
+
+    Parameters
+    ----------
+    payload : memoryview
+        Complete checkpoint bytes from a private worker request.
+
+    Returns
+    -------
+    object
+        The deserialized checkpoint, with tensor storage mapped to CPU.
+
+    Raises
+    ------
+    TypeError
+        If payload has an incorrect runtime type.
+
+    Notes
+    -----
+    Register this adapter for .pt inside the enforced boundary. The
+    executable loader must check private trust and artifact format before
+    calling it. Full checkpoint loading supports trusted Python objects.
+    PyTorch loading errors propagate to the caller.
+
+    Node usage scope: Worker - Reads a private PyTorch checkpoint inside the boundary.
+    """
+    import torch
+
+    with BytesIO(payload) as stream:
+        return torch.load(stream, map_location="cpu", weights_only=False)
+
+
+@validate_args
+def load_private_joblib_artifact(payload: memoryview) -> object:
+    """Load an admitted private Joblib artifact from the boundary buffer.
+
+    Parameters
+    ----------
+    payload : memoryview
+        Complete artifact bytes from a private worker request.
+
+    Returns
+    -------
+    object
+        The deserialized artifact for the isolated process to retain.
+
+    Raises
+    ------
+    TypeError
+        If payload has an incorrect runtime type.
+
+    Notes
+    -----
+    The executable loader must check private trust and artifact format
+    before calling this adapter inside the enforced boundary. Joblib
+    loading errors propagate to the caller.
+
+    Node usage scope: Worker - Reads a private Joblib artifact inside the boundary.
+    """
+    import joblib
+
+    with BytesIO(payload) as stream:
+        return joblib.load(stream)
+
+
+# Keep the provisioned deserializers fixed and route access through private format admission.
+_PRIVATE_MODEL_LOADERS: Mapping[str, Callable[[memoryview], object]] = MappingProxyType(
+    {
+        ".pt": load_private_pytorch_artifact,
+        ".joblib": load_private_joblib_artifact,
+        ".pkl": pickle.loads,
+        ".dill": dill.loads,
+    }
+)
+
+
+@validate_args
+def admit_declarative_model_envelope(
+    metadata: dict[str, object],
+    buffers: tuple[memoryview, ...],
+) -> tuple[ModelFamily, dict[str, object], tuple[memoryview, ...]]:
+    """Admit a data-only model envelope for a later reconstructor.
+
+    Parameters
+    ----------
+    metadata : dict of str to object
+        Operation-specific JSON metadata from the execution codec. It must
+        contain a family name and a specification object.
+    buffers : tuple of memoryview
+        Ordered data buffers from the same decoded message.
+
+    Returns
+    -------
+    tuple
+        The resolved model family, opaque specification, and ordered
+        buffers for the reconstructor.
+
+    Raises
+    ------
+    TypeError
+        If an argument has an incorrect runtime type.
+    ValueError
+        If the envelope has unexpected fields, an unknown family, or an
+        invalid family or specification shape.
+
+    Notes
+    -----
+    The execution codec supplies JSON-only metadata. This function checks
+    the envelope shape and passes its data through unchanged. The
+    reconstructor validates family-specific contents and interprets buffers.
+
+    Node usage scope: Worker - Admits declarative model data inside the boundary.
+    """
+    if metadata.keys() != {"family", "specification"}:
+        raise ValueError("Declarative model envelope requires only family and specification fields.")
+    family_name = metadata["family"]
+    specification = metadata["specification"]
+    if not isinstance(family_name, str) or not isinstance(specification, dict):
+        raise ValueError("Declarative model envelope requires a family string and a specification object.")
+    return ModelFamily(family_name), specification, buffers
+
+
+@validate_args
+def load_model_in_boundary(
+    trust_mode: ExecutionTrustMode,
+    metadata: dict[str, object],
+    buffers: tuple[memoryview, ...],
+    models: dict[str, object],
+) -> str:
+    """Load or admit one model and retain it under a session handle.
+
+    Parameters
+    ----------
+    trust_mode : ExecutionTrustMode
+        Admission mode from the isolated worker's configuration.
+    metadata : dict of str to object
+        Operation-specific JSON metadata from the execution codec. An
+        executable request provides family and extension. A declarative
+        request provides family and specification.
+    buffers : tuple of memoryview
+        Ordered buffers from the decoded message. Executable requests
+        must contain exactly one artifact buffer.
+    models : dict of str to object
+        Model table owned by the isolated session. A successful load adds
+        one entry to this table.
+
+    Returns
+    -------
+    str
+        Opaque handle for the admitted model or declarative envelope.
+
+    Raises
+    ------
+    TypeError
+        If an argument has an incorrect runtime type.
+    ValueError
+        If the request shape or admission policy rejects the artifact.
+
+    Notes
+    -----
+    Call inside the enforced execution boundary. Executable loading
+    requires private trust. Both trust modes can retain declarative data
+    for later reconstruction. Loader errors propagate to the caller.
+
+    Node usage scope: Worker - Retains admitted models inside the isolated session.
+    """
+    # Keep executable artifacts on the path that enforces private admission.
+    if "extension" in metadata:
+        if metadata.keys() != {"family", "extension"} or len(buffers) != 1:
+            raise ValueError("Executable model load requires only family, extension, and one artifact buffer.")
+        family_name = metadata["family"]
+        extension = metadata["extension"]
+        if not isinstance(family_name, str) or not isinstance(extension, str):
+            raise ValueError("Executable model load requires a family string and an extension string.")
+        model = load_executable_model_in_boundary(
+            trust_mode, ModelFamily(family_name), extension, buffers[0], _PRIVATE_MODEL_LOADERS
+        )
+    else:
+        model = admit_declarative_model_envelope(metadata, buffers)
+
+    handle = uuid4().hex
+    models[handle] = model
+    return handle
+
+
+@validate_args
+def invoke_model_in_boundary(
+    handle: str,
+    fold: dict[str, object],
+    buffers: tuple[memoryview, ...],
+    models: dict[str, object],
+    fit_predict: _FoldInvocation,
+) -> tuple[dict[str, _JsonValue], tuple[bytes | memoryview, ...]]:
+    """Run one combined fold fit and prediction on a retained model.
+
+    Parameters
+    ----------
+    handle : str
+        Opaque model handle returned by a successful session load.
+    fold : dict of str to object
+        Operation-specific fold metadata from the execution codec.
+    buffers : tuple of memoryview
+        Ordered training and testing input buffers for the fold.
+    models : dict of str to object
+        Model table owned by the isolated session.
+    fit_predict : callable
+        Worker-supplied adapter that receives the retained model, fold
+        metadata, and buffers and returns data-only prediction metadata
+        and buffers.
+
+    Returns
+    -------
+    tuple
+        Prediction metadata and buffers for the execution codec.
+
+    Raises
+    ------
+    TypeError
+        If an argument has an incorrect runtime type.
+    ValueError
+        If the handle is unknown to the session.
+
+    Notes
+    -----
+    The adapter owns reconstruction and fitting for the current fold,
+    interpretation of the supplied buffers, and preservation of testing
+    order. Adapter errors propagate to the caller.
+
+    Node usage scope: Worker - Invokes one fold inside the isolated session.
+    """
+    if handle not in models:
+        raise ValueError(f"Unknown execution model handle {handle!r}.")
+    return fit_predict(models[handle], fold, buffers)
