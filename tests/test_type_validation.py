@@ -701,6 +701,7 @@ def test_structural_type_mismatch_adds_detail() -> None:
         pd.DataFrame(np.arange(1_000).reshape(100, 10)),
         torch.arange(1_000),
     ],
+    ids=["long_str", "long_list", "ndarray", "dataframe", "tensor"],
 )
 def test_validate_declared_types_bounds_previews(value: object) -> None:
     """Keep diagnostics bounded for large supported values."""

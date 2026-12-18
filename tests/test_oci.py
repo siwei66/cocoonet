@@ -441,6 +441,13 @@ def test_stage_docker_seccomp_profile_rejects_relative_directory() -> None:
         (Path.cwd() / "docker", "a" * 12, "full lowercase Docker container ID"),
         (Path.cwd() / "docker", "--force", "full lowercase Docker container ID"),
     ],
+    ids=[
+        "relative_runtime",
+        "non_docker_runtime",
+        "container_name",
+        "short_container_id",
+        "flag_container_id",
+    ],
 )
 def test_remove_docker_container_rejects_invalid_identifiers(runtime: Path, container_id: str, message: str) -> None:
     """Reject ambiguous targets before opening a subprocess."""
@@ -494,6 +501,12 @@ def test_remove_docker_container_is_repeatable_for_an_owned_container() -> None:
         (Path.cwd() / "podman", "a" * 32, "absolute Docker executable"),
         (Path.cwd() / "docker", "a" * 31, "owner_token"),
         (Path.cwd() / "docker", "A" * 32, "owner_token"),
+    ],
+    ids=[
+        "relative_runtime",
+        "non_docker_runtime",
+        "short_owner_token",
+        "uppercase_owner_token",
     ],
 )
 def test_find_docker_container_by_owner_rejects_invalid_inputs(runtime: Path, owner_token: str, message: str) -> None:
@@ -550,6 +563,7 @@ def test_find_docker_container_by_owner_finds_only_the_labeled_container() -> No
         ("cocoonet-worker:local", "a" * 32, "image_id"),
         ("sha256:" + "a" * 64, "a" * 31, "owner_token"),
     ],
+    ids=["unpinned_image_tag", "short_owner_token"],
 )
 def test_create_docker_container_rejects_unpinned_identity(image_id: str, owner_token: str, message: str) -> None:
     """Reject an image tag or invalid owner token before contacting Docker."""
@@ -624,6 +638,7 @@ def test_create_docker_container_records_ownership_before_start() -> None:
         ("cocoonet-test", "a" * 32, "container_id"),
         ("a" * 64, "a" * 31, "owner_token"),
     ],
+    ids=["container_name", "short_owner_token"],
 )
 def test_start_docker_container_rejects_invalid_identity(container_id: str, owner_token: str, message: str) -> None:
     """Reject invalid identity before opening a Docker attachment."""
