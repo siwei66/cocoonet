@@ -3,6 +3,7 @@
 import pickle
 import subprocess
 import sys
+from functools import partial
 from io import BytesIO
 from statistics import linear_regression
 from struct import pack, unpack
@@ -437,3 +438,97 @@ def test_invoke_model_in_boundary_rejects_unknown_handle() -> None:
     models: dict[str, object] = {"existing": {"regression": "linear"}}
     with pytest.raises(ValueError, match="Unknown execution model handle"):
         _execution_worker.invoke_model_in_boundary("missing", {}, (), models, _fit_predict_linear_fold)
+
+
+def test_dispatch_execution_operation_loads_and_invokes_through_messages() -> None:
+    """Load a model and fit a fold through the same session and message codec."""
+    models: dict[str, object] = {}
+    handler = partial(
+        _execution_worker.dispatch_execution_operation, models=models, fit_predict=_fit_predict_linear_fold
+    )
+    load_request = _execution_codec.encode_execution_message(
+        {"operation": "load_model", "family": "sklearn-like", "extension": ".pkl"},
+        (pickle.dumps({"regression": "linear"}),),
+        256,
+        512,
+    )
+    load_reply = _execution_worker.handle_execution_message(
+        load_request, ExecutionTrustMode.PRIVATE, handler, max_header_bytes=256, max_payload_bytes=512
+    )
+    load_metadata, load_buffers = _execution_codec.decode_execution_message(load_reply, 256)
+    handle = load_metadata["handle"]
+    assert isinstance(handle, str)
+    assert load_buffers == ()
+
+    fold_request = _execution_codec.encode_execution_message(
+        {"operation": "fit_predict", "handle": handle, "fold_id": "1"},
+        (pack("<3d", 0.0, 1.0, 2.0), pack("<3d", 1.0, 3.0, 5.0), pack("<2d", 4.0, 1.0)),
+        256,
+        512,
+    )
+    fold_reply = _execution_worker.handle_execution_message(
+        fold_request, ExecutionTrustMode.PRIVATE, handler, max_header_bytes=256, max_payload_bytes=512
+    )
+    fold_metadata, predictions = _execution_codec.decode_execution_message(fold_reply, 256)
+
+    assert fold_metadata == {"fold_id": "1"}
+    assert len(predictions) == 1
+    assert unpack("<2d", predictions[0]) == pytest.approx((9.0, 3.0))
+
+
+@pytest.mark.parametrize(
+    ("metadata", "message"),
+    [
+        ({}, "Unsupported execution operation"),
+        ({"operation": "unknown"}, "Unsupported execution operation"),
+        ({"operation": "fit_predict"}, "requires a model handle string"),
+        ({"operation": "fit_predict", "handle": 1}, "requires a model handle string"),
+    ],
+)
+def test_dispatch_execution_operation_rejects_invalid_routing_metadata(
+    metadata: dict[str, object], message: str
+) -> None:
+    """Reject invalid routing fields before loading or invoking a model."""
+    models: dict[str, object] = {}
+    with pytest.raises(ValueError, match=message):
+        _execution_worker.dispatch_execution_operation(
+            ExecutionTrustMode.PRIVATE, metadata, (), models=models, fit_predict=_fit_predict_linear_fold
+        )
+    assert models == {}
+
+
+def test_run_execution_worker_serves_model_load_in_child_process() -> None:
+    """Bind the real dispatcher and return a model handle through the stdio protocol."""
+    script = """
+import runpy
+import sys
+
+from cocoonet._contracts.execution import ExecutionTrustMode
+from cocoonet._execution_worker import run_execution_worker
+
+fit_predict = runpy.run_path(sys.argv[1])["_fit_predict_linear_fold"]
+run_execution_worker(ExecutionTrustMode.PRIVATE, fit_predict, max_header_bytes=256, max_payload_bytes=512)
+"""
+    request = _execution_codec.encode_execution_message(
+        {"operation": "load_model", "family": "sklearn-like", "extension": ".pkl"},
+        (pickle.dumps({"regression": "linear"}),),
+        256,
+        512,
+    )
+    process = subprocess.run(
+        [sys.executable, "-B", "-c", script, __file__],
+        input=len(request).to_bytes(4, "big") + request,
+        capture_output=True,
+        check=True,
+        timeout=10,
+    )
+
+    output = BytesIO(process.stdout)
+    assert output.read(22) == b'\x00\x00\x00\x12{"status":"ready"}'
+    size = int.from_bytes(output.read(4), "big")
+    metadata, buffers = _execution_codec.decode_execution_message(output.read(size), 256)
+    assert metadata.keys() == {"handle"}
+    handle = metadata["handle"]
+    assert isinstance(handle, str) and handle
+    assert buffers == ()
+    assert output.read() == b""

@@ -2,6 +2,7 @@
 
 import pickle
 from collections.abc import Callable, Mapping
+from functools import partial
 from io import BufferedIOBase, BytesIO
 from os import dup, dup2
 from types import MappingProxyType
@@ -528,3 +529,109 @@ def invoke_model_in_boundary(
     if handle not in models:
         raise ValueError(f"Unknown execution model handle {handle!r}.")
     return fit_predict(models[handle], fold, buffers)
+
+
+@validate_args
+def dispatch_execution_operation(
+    trust_mode: ExecutionTrustMode,
+    metadata: dict[str, object],
+    buffers: tuple[memoryview, ...],
+    *,
+    models: dict[str, object],
+    fit_predict: _FoldInvocation,
+) -> tuple[dict[str, _JsonValue], tuple[bytes | memoryview, ...]]:
+    """Route one decoded request to a worker session operation.
+
+    Parameters
+    ----------
+    trust_mode : ExecutionTrustMode
+        Admission mode from the isolated worker's configuration.
+    metadata : dict of str to object
+        Decoded request metadata containing an operation name. A model
+        load includes admission fields. A fit-and-predict request includes
+        a model handle and fold metadata.
+    buffers : tuple of memoryview
+        Ordered buffers from the decoded request.
+    models : dict of str to object
+        Model table owned by the isolated session.
+    fit_predict : callable
+        Worker-supplied adapter that performs one combined fold invocation.
+
+    Returns
+    -------
+    tuple
+        Reply metadata and buffers for the execution codec. A model load
+        returns its handle in metadata and has no reply buffers.
+
+    Raises
+    ------
+    TypeError
+        If an argument has an incorrect runtime type.
+    ValueError
+        If the operation is unsupported or required request data is invalid.
+
+    Notes
+    -----
+    Bind the session's model table and fold adapter before passing this
+    function to the message handler. Operation errors propagate to the
+    session driver.
+
+    Node usage scope: Worker - Dispatches load and fold requests inside the isolated session.
+    """
+    arguments = metadata.copy()
+    operation = arguments.pop("operation", None)
+    if operation == "load_model":
+        handle = load_model_in_boundary(trust_mode, arguments, buffers, models)
+        return {"handle": handle}, ()
+    if operation == "fit_predict":
+        requested_handle = arguments.pop("handle", None)
+        if not isinstance(requested_handle, str):
+            raise ValueError("Fit-and-predict requires a model handle string.")
+        return invoke_model_in_boundary(requested_handle, arguments, buffers, models, fit_predict)
+    raise ValueError(f"Unsupported execution operation {operation!r}.")
+
+
+@validate_args
+def run_execution_worker(
+    trust_mode: ExecutionTrustMode,
+    fit_predict: _FoldInvocation,
+    *,
+    max_header_bytes: int,
+    max_payload_bytes: int,
+) -> None:
+    """Run one isolated worker session with its own model table.
+
+    Parameters
+    ----------
+    trust_mode : ExecutionTrustMode
+        Admission mode from trusted worker configuration.
+    fit_predict : callable
+        Worker-supplied adapter that performs one combined fold invocation.
+    max_header_bytes : int
+        Positive limit on each request or reply JSON header.
+    max_payload_bytes : int
+        Positive frame payload limit representable in the OCI frame header.
+
+    Raises
+    ------
+    TypeError
+        If an argument has an incorrect runtime type.
+    ValueError
+        If a configured limit or request is invalid.
+    EOFError
+        If input ends partway through a frame.
+    OSError
+        If a standard descriptor or stream operation fails.
+
+    Notes
+    -----
+    Call once from the dedicated process, after startup checks and before
+    anything writes to standard output. The model table belongs to this
+    session and remains local to the isolated process. Session errors
+    propagate to the process entry point.
+
+    Node usage scope: Worker - Owns the model table and serves the isolated stdio session.
+    """
+    models: dict[str, object] = {}
+    handler = partial(dispatch_execution_operation, models=models, fit_predict=fit_predict)
+    serve_execution_stdio(trust_mode, handler, max_header_bytes=max_header_bytes, max_payload_bytes=max_payload_bytes)
