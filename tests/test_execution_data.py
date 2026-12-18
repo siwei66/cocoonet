@@ -151,9 +151,116 @@ def test_read_execution_feature_matrix_stacks_numpy_samples(tmp_path: Path) -> N
     assert features.flags.c_contiguous
 
 
+@pytest.mark.parametrize("max_chunk_bytes", [4, 8, 1024])
+def test_iter_execution_feature_chunks_streams_inline_samples_with_exact_bytes(
+    tmp_path: Path, max_chunk_bytes: int
+) -> None:
+    """Pack small inline samples or split larger spans while matching full matrix bytes."""
+    layout = build_worker_storage_layout(tmp_path / "worker")
+    dataset_id = DatasetId("0123456789ab")
+    dataset = worker_dataset_directory(layout, dataset_id)
+    dataset.mkdir(parents=True)
+    pq.write_table(
+        pa.table({"sample_id": ["1", "2", "3"], "x1": [10.0, 20.0, 30.0], "x2": [11.0, 21.0, 31.0]}),
+        dataset / "shard.parquet",
+    )
+    samples = (
+        _worker_sample("3", "shard.parquet"),
+        _worker_sample("1", "shard.parquet"),
+        _worker_sample("2", "shard.parquet"),
+    )
+    expected = _execution_data.read_execution_feature_matrix(
+        layout, dataset_id, samples, floating_precision="float32", feature_columns=("x1", "x2")
+    )
+
+    chunks = list(
+        _execution_data.iter_execution_feature_chunks(
+            layout,
+            dataset_id,
+            samples,
+            floating_precision="float32",
+            max_chunk_bytes=max_chunk_bytes,
+            feature_columns=("x1", "x2"),
+        )
+    )
+
+    assert all(isinstance(chunk, memoryview) and chunk.c_contiguous for chunk in chunks)
+    assert all(1 <= len(chunk) <= max_chunk_bytes for chunk in chunks)
+    if max_chunk_bytes == 1024:
+        assert len(chunks) == 1
+    assert b"".join(chunks) == expected.tobytes(order="C")
+
+
+@pytest.mark.parametrize("max_chunk_bytes", [10, 16, 1024])
+def test_iter_execution_feature_chunks_streams_file_backed_and_oversized_samples(
+    tmp_path: Path, max_chunk_bytes: int
+) -> None:
+    """Pack small NumPy samples and slice oversized samples without exceeding the chunk budget."""
+    layout = build_worker_storage_layout(tmp_path / "worker")
+    dataset_id = DatasetId("0123456789ab")
+    dataset = worker_dataset_directory(layout, dataset_id)
+    dataset.mkdir(parents=True)
+    np.save(dataset / "a.npy", np.array([[1, 2], [3, 4]], dtype=np.int16))
+    np.save(dataset / "b.npy", np.array([[5, 6], [7, 8]], dtype=np.int16))
+    np.savez(dataset / "c.npz", sample_3=np.array([[9, 10], [11, 12]], dtype=np.int16))
+    samples = (
+        _worker_sample("3", "c.npz"),
+        _worker_sample("1", "a.npy"),
+        _worker_sample("2", "b.npy"),
+    )
+    expected = _execution_data.read_execution_feature_matrix(layout, dataset_id, samples, floating_precision="float32")
+
+    chunks = list(
+        _execution_data.iter_execution_feature_chunks(
+            layout, dataset_id, samples, floating_precision="float32", max_chunk_bytes=max_chunk_bytes
+        )
+    )
+
+    assert all(isinstance(chunk, memoryview) and chunk.c_contiguous for chunk in chunks)
+    assert all(1 <= len(chunk) <= max_chunk_bytes for chunk in chunks)
+    if max_chunk_bytes == 1024:
+        assert len(chunks) == 1
+    assert b"".join(chunks) == expected.tobytes(order="C")
+
+
+def test_iter_execution_feature_chunks_validates_inputs_eagerly_and_checks_shapes(tmp_path: Path) -> None:
+    """Reject invalid inputs before iteration and shape mismatches across file-backed batches."""
+    layout = build_worker_storage_layout(tmp_path / "worker")
+    dataset_id = DatasetId("0123456789ab")
+    dataset = worker_dataset_directory(layout, dataset_id)
+    dataset.mkdir(parents=True)
+    np.save(dataset / "a.npy", np.array([[1, 2]], dtype=np.float32))
+    np.save(dataset / "b.npy", np.array([[1, 2, 3]], dtype=np.float32))
+    sample_a = _worker_sample("1", "a.npy")
+    sample_b = _worker_sample("2", "b.npy")
+
+    with pytest.raises(ValueError, match="must contain samples"):
+        _execution_data.iter_execution_feature_chunks(
+            layout, dataset_id, (), floating_precision="float32", max_chunk_bytes=16
+        )
+    with pytest.raises(ValueError, match="max_chunk_bytes must be positive"):
+        _execution_data.iter_execution_feature_chunks(
+            layout, dataset_id, (sample_a,), floating_precision="float32", max_chunk_bytes=0
+        )
+    with pytest.raises(ValueError, match="synchronized file reference"):
+        _execution_data.iter_execution_feature_chunks(
+            layout,
+            dataset_id,
+            (replace(sample_a, sources=(np.float32(1.0),)),),
+            floating_precision="float32",
+            max_chunk_bytes=16,
+        )
+
+    stream = _execution_data.iter_execution_feature_chunks(
+        layout, dataset_id, (sample_a, sample_b), floating_precision="float32", max_chunk_bytes=8
+    )
+    with pytest.raises(ValueError, match="shapes must match"):
+        list(stream)
+
+
 @pytest.mark.parametrize("task_kind", [TaskKind.REGRESSION, TaskKind.CLASSIFICATION])
 def test_prepare_execution_inputs_shuffles_only_training(tmp_path: Path, task_kind: TaskKind) -> None:
-    """Keep features and targets aligned while preserving the saved test order."""
+    """Keep streamed features and targets aligned while preserving the saved test order."""
     layout = build_worker_storage_layout(tmp_path / "worker")
     dataset_id = DatasetId("0123456789ab")
     dataset = worker_dataset_directory(layout, dataset_id)
@@ -171,20 +278,25 @@ def test_prepare_execution_inputs_shuffles_only_training(tmp_path: Path, task_ki
         testing_sample_ids=(SampleId("5"), SampleId("4")),
     )
 
-    (train_x, train_y), (test_x, test_y) = _execution_data.prepare_execution_inputs(
+    (train_chunks, train_y), (test_chunks, test_y) = _execution_data.prepare_execution_inputs(
         layout,
         dataset_id,
         fold,
         records,
         task_kind=task_kind,
         floating_precision="float32",
+        max_chunk_bytes=8,
         rng=np.random.default_rng(42),
     )
 
+    train_parts = list(train_chunks)
+    test_parts = list(test_chunks)
+    assert all(1 <= len(chunk) <= 8 for chunk in (*train_parts, *test_parts))
+    train_x = np.frombuffer(b"".join(train_parts), dtype=np.float32)
+    test_x = np.frombuffer(b"".join(test_parts), dtype=np.float32)
     train_values = np.arange(1, 4)[np.random.default_rng(42).permutation(3)]
-    np.testing.assert_array_equal(train_x[:, 0], train_values)
-    np.testing.assert_array_equal(test_x[:, 0], [5, 4])
-    assert train_x.dtype == test_x.dtype == np.dtype("float32")
+    np.testing.assert_array_equal(train_x, train_values)
+    np.testing.assert_array_equal(test_x, [5, 4])
     if task_kind is TaskKind.CLASSIFICATION:
         assert train_y == tuple(f"label_{value}" for value in train_values)
         assert test_y == ("label_5", "label_4")
@@ -193,6 +305,39 @@ def test_prepare_execution_inputs_shuffles_only_training(tmp_path: Path, task_ki
         assert train_y.dtype == test_y.dtype == np.dtype("float64")
         np.testing.assert_array_equal(train_y, train_values * 10)
         np.testing.assert_array_equal(test_y, [50.0, 40.0])
+
+
+def test_prepare_execution_inputs_defers_feature_reads_until_consumed(tmp_path: Path) -> None:
+    """Keep training and testing reads independent so testing files stay unread during training."""
+    layout = build_worker_storage_layout(tmp_path / "worker")
+    dataset_id = DatasetId("0123456789ab")
+    dataset = worker_dataset_directory(layout, dataset_id)
+    dataset.mkdir(parents=True)
+    np.save(dataset / "train.npy", np.array([1.0], dtype=np.float32))
+    records = {
+        SampleId("1"): _worker_sample("1", "train.npy"),
+        SampleId("2"): _worker_sample("2", "missing_test.npy"),
+    }
+    fold = FoldRecord(
+        fold_id=FoldId("1"),
+        training_sample_ids=(SampleId("1"),),
+        testing_sample_ids=(SampleId("2"),),
+    )
+
+    (train_chunks, _), (test_chunks, _) = _execution_data.prepare_execution_inputs(
+        layout,
+        dataset_id,
+        fold,
+        records,
+        task_kind=TaskKind.REGRESSION,
+        floating_precision="float32",
+        max_chunk_bytes=16,
+        rng=np.random.default_rng(0),
+    )
+
+    np.testing.assert_array_equal(np.frombuffer(b"".join(train_chunks), dtype=np.float32), [1.0])
+    with pytest.raises(FileNotFoundError):
+        list(test_chunks)
 
 
 def test_validate_regression_execution_outputs_preserves_order_and_precision() -> None:

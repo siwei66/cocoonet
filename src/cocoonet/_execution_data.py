@@ -1,6 +1,6 @@
 """Host-side reads of synchronized data for model execution."""
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 
 import numpy as np
@@ -16,7 +16,7 @@ from cocoonet._dataset import FloatingPrecision
 from cocoonet._storage.paths import WorkerStorageLayout, resolve_worker_dataset_source
 from cocoonet._type_validation import validate_args
 
-type _ExecutionPopulation = tuple[NDArray[np.floating], NDArray[np.float64] | tuple[ScalarLabel, ...]]
+type _ExecutionPopulation = tuple[Iterator[memoryview], NDArray[np.float64] | tuple[ScalarLabel, ...]]
 
 
 @validate_args
@@ -232,6 +232,128 @@ def read_execution_feature_matrix(
 
 
 @validate_args
+def iter_execution_feature_chunks(  # noqa: C901
+    layout: WorkerStorageLayout,
+    dataset_id: DatasetId,
+    samples: tuple[SampleRecord, ...],
+    *,
+    floating_precision: FloatingPrecision,
+    max_chunk_bytes: int,
+    feature_columns: tuple[str, ...] = (),
+) -> Iterator[memoryview]:
+    """Lazily yield byte-bounded contiguous feature chunks for one population.
+
+    Parameters
+    ----------
+    layout : WorkerStorageLayout
+        Worker storage layout containing the synchronized dataset.
+    dataset_id : DatasetId
+        Identifier of the dataset containing the samples.
+    samples : tuple of SampleRecord
+        Nonempty ordered worker sample records with synchronized file references.
+    floating_precision : FloatingPrecision
+        Floating-point dtype for the streamed feature bytes.
+    max_chunk_bytes : int
+        Positive byte upper bound for each yielded chunk.
+    feature_columns : tuple of str, default=()
+        Ordered feature columns for inline Parquet samples. An empty tuple
+        selects file-backed NumPy samples.
+
+    Returns
+    -------
+    Iterator of memoryview
+        One-dimensional C-contiguous byte views whose concatenation matches
+        the population's contiguous feature matrix in input order.
+
+    Raises
+    ------
+    TypeError
+        If an argument has an incorrect runtime type.
+    ValueError
+        If samples are empty, ``max_chunk_bytes`` is nonpositive, a source is
+        not a synchronized file reference, or sample shapes disagree.
+
+    Notes
+    -----
+    Argument and source-reference checks run eagerly before returning the
+    iterator; sample files are read lazily as chunks are consumed. Small
+    samples are packed into chunks up to ``max_chunk_bytes``, and any single
+    sample larger than ``max_chunk_bytes`` is sliced into bounded byte chunks.
+
+    Node usage scope: Worker - Streams a population's features in bounded chunks on the host.
+    """
+    if not samples:
+        raise ValueError("An execution feature population must contain samples.")
+    if max_chunk_bytes < 1:
+        raise ValueError("max_chunk_bytes must be positive.")
+
+    sources: list[str] = []
+    for sample in samples:
+        source = sample.sources
+        if not isinstance(source, str):
+            raise ValueError(f"Execution sample {sample.sample_id!r} requires a synchronized file reference.")
+        sources.append(source)
+
+    # Size each batch by byte budget so small samples pack together and oversized samples slice cleanly.
+    def _stream() -> Iterator[memoryview]:
+        """Read and yield bounded C-contiguous byte slices for each batch."""
+        dtype = np.dtype(floating_precision)
+        if feature_columns:
+            sample_bytes = len(feature_columns) * dtype.itemsize
+            samples_per_chunk = max(1, max_chunk_bytes // max(1, sample_bytes))
+            batches: Iterator[NDArray[np.floating]] = (
+                read_execution_feature_matrix(
+                    layout,
+                    dataset_id,
+                    samples[start : start + samples_per_chunk],
+                    floating_precision=floating_precision,
+                    feature_columns=feature_columns,
+                )
+                for start in range(0, len(samples), samples_per_chunk)
+            )
+        else:
+            first = np.asarray(
+                read_file_backed_execution_sample(layout, dataset_id, sources[0], str(samples[0].sample_label)),
+                dtype=dtype,
+                order="C",
+            )
+            samples_per_chunk = max(1, max_chunk_bytes // max(1, first.nbytes))
+
+            def _file_batches() -> Iterator[NDArray[np.floating]]:
+                """Yield file-backed sample batches without re-reading the first sample."""
+                tail_samples = samples[1:samples_per_chunk]
+                if tail_samples:
+                    tail = read_execution_feature_matrix(
+                        layout, dataset_id, tail_samples, floating_precision=floating_precision
+                    )
+                    if tail.shape[1:] != first.shape:
+                        raise ValueError("Execution sample shapes must match across the population.")
+                    yield np.concatenate((first[np.newaxis], tail), axis=0)
+                else:
+                    yield first[np.newaxis]
+
+                for start in range(samples_per_chunk, len(samples), samples_per_chunk):
+                    batch = read_execution_feature_matrix(
+                        layout,
+                        dataset_id,
+                        samples[start : start + samples_per_chunk],
+                        floating_precision=floating_precision,
+                    )
+                    if batch.shape[1:] != first.shape:
+                        raise ValueError("Execution sample shapes must match across the population.")
+                    yield batch
+
+            batches = _file_batches()
+
+        for batch in batches:
+            raw = memoryview(batch).cast("B")
+            for offset in range(0, len(raw), max_chunk_bytes):
+                yield raw[offset : offset + max_chunk_bytes]
+
+    return _stream()
+
+
+@validate_args
 def prepare_execution_inputs(
     layout: WorkerStorageLayout,
     dataset_id: DatasetId,
@@ -240,10 +362,11 @@ def prepare_execution_inputs(
     *,
     task_kind: TaskKind,
     floating_precision: FloatingPrecision,
+    max_chunk_bytes: int,
     rng: np.random.Generator,
     feature_columns: tuple[str, ...] = (),
 ) -> tuple[_ExecutionPopulation, _ExecutionPopulation]:
-    """Prepare aligned training and testing inputs for one fold.
+    """Prepare aligned training and testing streams for one fold.
 
     Parameters
     ----------
@@ -258,7 +381,9 @@ def prepare_execution_inputs(
     task_kind : TaskKind
         Regression or classification target representation.
     floating_precision : FloatingPrecision
-        Floating-point dtype for both feature arrays.
+        Floating-point dtype for both streamed feature populations.
+    max_chunk_bytes : int
+        Positive byte upper bound for each yielded feature chunk.
     rng : numpy.random.Generator
         Caller-owned generator advanced by the training shuffle.
     feature_columns : tuple of str, default=()
@@ -267,9 +392,9 @@ def prepare_execution_inputs(
     Returns
     -------
     tuple
-        Training and testing populations, each as a pair of contiguous
-        features and targets. Regression targets are float64 arrays.
-        Classification targets are tuples of labels.
+        Training and testing populations, each as a pair of a lazy byte-chunk
+        feature iterator and aligned targets. Regression targets are float64
+        arrays. Classification targets are tuples of labels.
 
     Raises
     ------
@@ -278,15 +403,17 @@ def prepare_execution_inputs(
     KeyError
         If a saved sample identity has no worker record.
     ValueError
-        If a population is empty, a target type disagrees with the task,
-        or its features cannot be loaded and stacked.
+        If a population is empty, ``max_chunk_bytes`` is nonpositive, a
+        target type disagrees with the task, or a source reference is invalid.
 
     Notes
     -----
     Use the same ordered records for features and targets. Only training
-    membership is shuffled. Source-read errors propagate to the caller.
+    membership is shuffled. Feature files are read lazily as each population's
+    iterator is consumed so training and testing arrays are not materialized
+    simultaneously on the host.
 
-    Node usage scope: Worker - Prepares fold inputs on the worker host.
+    Node usage scope: Worker - Prepares lazy fold input streams on the worker host.
     """
     training = tuple(samples[sample_id] for sample_id in fold.training_sample_ids)
     testing = tuple(samples[sample_id] for sample_id in fold.testing_sample_ids)
@@ -311,11 +438,21 @@ def prepare_execution_inputs(
         train_y = np.asarray(train_targets, dtype=np.float64)
         test_y = np.asarray(test_targets, dtype=np.float64)
 
-    train_x = read_execution_feature_matrix(
-        layout, dataset_id, training, floating_precision=floating_precision, feature_columns=feature_columns
+    train_x = iter_execution_feature_chunks(
+        layout,
+        dataset_id,
+        training,
+        floating_precision=floating_precision,
+        max_chunk_bytes=max_chunk_bytes,
+        feature_columns=feature_columns,
     )
-    test_x = read_execution_feature_matrix(
-        layout, dataset_id, testing, floating_precision=floating_precision, feature_columns=feature_columns
+    test_x = iter_execution_feature_chunks(
+        layout,
+        dataset_id,
+        testing,
+        floating_precision=floating_precision,
+        max_chunk_bytes=max_chunk_bytes,
+        feature_columns=feature_columns,
     )
     return (train_x, train_y), (test_x, test_y)
 

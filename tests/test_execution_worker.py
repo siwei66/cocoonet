@@ -394,86 +394,240 @@ def test_load_model_in_boundary_leaves_table_empty_on_rejection(
     assert models == {}
 
 
-def _fit_predict_linear_fold(
+def test_staged_buffer_allocates_and_appends_chunks_in_place() -> None:
+    """Assemble sequential chunks into one pre-allocated writable buffer without reallocation."""
+    staged: dict[str, _execution_worker._StagedBuffer] = {}
+
+    handle, received = _execution_worker.begin_staged_buffer({"total_bytes": 6}, (memoryview(b"ab"),), staged)
+    assert handle in staged
+    assert received == 2
+    storage_id = id(staged[handle][0])
+
+    assert (
+        _execution_worker.append_staged_buffer_chunk(
+            {"buffer_handle": handle, "offset": 2}, (memoryview(b"cd"),), staged
+        )
+        == 4
+    )
+    assert (
+        _execution_worker.append_staged_buffer_chunk(
+            {"buffer_handle": handle, "offset": 4}, (memoryview(b"ef"),), staged
+        )
+        == 6
+    )
+
+    buffer, total = staged[handle]
+    assert id(buffer) == storage_id
+    assert total == 6
+    assert bytes(buffer) == b"abcdef"
+
+
+@pytest.mark.parametrize(
+    ("metadata", "buffers", "message"),
+    [
+        ({}, (), "only the total_bytes"),
+        ({"total_bytes": 0}, (), "positive integer"),
+        ({"total_bytes": True}, (), "positive integer"),
+        ({"total_bytes": 4}, (memoryview(b"a"), memoryview(b"b")), "at most one initial chunk"),
+        ({"total_bytes": 2}, (memoryview(b"abc"),), "exceeds total_bytes"),
+    ],
+)
+def test_begin_staged_buffer_rejects_invalid_requests(
+    metadata: dict[str, object], buffers: tuple[memoryview, ...], message: str
+) -> None:
+    """Reject malformed allocation requests without mutating the staged buffer table."""
+    staged: dict[str, _execution_worker._StagedBuffer] = {}
+    with pytest.raises(ValueError, match=message):
+        _execution_worker.begin_staged_buffer(metadata, buffers, staged)
+    assert staged == {}
+
+
+@pytest.mark.parametrize(
+    ("metadata", "buffers", "message"),
+    [
+        ({"buffer_handle": "h"}, (memoryview(b"a"),), "buffer_handle, offset, and one chunk"),
+        ({"buffer_handle": "h", "offset": 0}, (), "buffer_handle, offset, and one chunk"),
+        ({"buffer_handle": "h", "offset": True}, (memoryview(b"a"),), "integer offset"),
+        ({"buffer_handle": "missing", "offset": 0}, (memoryview(b"a"),), "Unknown staged buffer handle"),
+        ({"buffer_handle": "h", "offset": 1}, (memoryview(b"a"),), "does not match expected offset"),
+        ({"buffer_handle": "h", "offset": 0}, (memoryview(b""),), "nonempty and fit"),
+        ({"buffer_handle": "h", "offset": 0}, (memoryview(b"abcde"),), "nonempty and fit"),
+    ],
+)
+def test_append_staged_buffer_chunk_rejects_invalid_chunks(
+    metadata: dict[str, object], buffers: tuple[memoryview, ...], message: str
+) -> None:
+    """Reject unknown handles, out-of-order offsets, empty chunks, and overflows."""
+    staged: dict[str, _execution_worker._StagedBuffer] = {"h": (bytearray(4), 0)}
+    with pytest.raises(ValueError, match=message):
+        _execution_worker.append_staged_buffer_chunk(metadata, buffers, staged)
+    assert staged["h"][1] == 0
+
+
+def _fit_linear_fold(
     model: object,
     fold: dict[str, object],
     buffers: tuple[memoryview, ...],
-) -> tuple[dict[str, _execution_codec._JsonValue], tuple[bytes, ...]]:
-    """Fit a linear regression and predict on the supplied test inputs in order."""
+) -> tuple[object, dict[str, _execution_codec._JsonValue], tuple[bytes, ...]]:
+    """Fit a linear regression using only the supplied training buffers."""
     fold_id = fold.get("fold_id")
     if model != {"regression": "linear"} or not isinstance(fold_id, str):
         raise ValueError("Expected a linear model and a fold identifier.")
-    train_x, train_y, test_x = buffers
-    fit = linear_regression(unpack("<3d", train_x), unpack("<3d", train_y))
-    predictions = tuple(fit.slope * value + fit.intercept for value in unpack("<2d", test_x))
+    train_x, train_y = buffers
+    fitted = linear_regression(unpack("<3d", train_x), unpack("<3d", train_y))
+    return fitted, {"fold_id": fold_id}, ()
+
+
+def _predict_linear_fold(
+    fitted: object,
+    fold: dict[str, object],
+    buffers: tuple[memoryview, ...],
+) -> tuple[dict[str, _execution_codec._JsonValue], tuple[bytes, ...]]:
+    """Predict on the supplied testing buffer using the fitted linear model."""
+    fold_id = fold.get("fold_id")
+    if not isinstance(fold_id, str) or not hasattr(fitted, "slope") or not hasattr(fitted, "intercept"):
+        raise ValueError("Expected a fitted linear model and a fold identifier.")
+    (test_x,) = buffers
+    predictions = tuple(fitted.slope * value + fitted.intercept for value in unpack("<2d", test_x))
     return {"fold_id": fold_id}, (pack("<2d", *predictions),)
 
 
-def test_invoke_model_in_boundary_fits_and_predicts_using_retained_model() -> None:
-    """Load a model, resolve its handle, and return predictions in test input order."""
+def test_fit_and_predict_in_boundary_supports_inline_and_staged_buffers_with_cleanup() -> None:
+    """Run separate fit and predict calls while releasing staged buffers and fitted fold state."""
     models: dict[str, object] = {}
-    handle = _execution_worker.load_model_in_boundary(
+    fitted_models: dict[str, object] = {}
+    staged: dict[str, _execution_worker._StagedBuffer] = {}
+    model_handle = _execution_worker.load_model_in_boundary(
         ExecutionTrustMode.PRIVATE,
         {"family": "sklearn-like", "extension": ".pkl"},
         (memoryview(pickle.dumps({"regression": "linear"})),),
         models,
     )
-    buffers = (
-        memoryview(pack("<3d", 0.0, 1.0, 2.0)),
-        memoryview(pack("<3d", 1.0, 3.0, 5.0)),
-        memoryview(pack("<2d", 4.0, 1.0)),
+
+    x_handle, _ = _execution_worker.begin_staged_buffer(
+        {"total_bytes": 24}, (memoryview(pack("<3d", 0.0, 1.0, 2.0)),), staged
+    )
+    y_handle, _ = _execution_worker.begin_staged_buffer(
+        {"total_bytes": 24}, (memoryview(pack("<3d", 1.0, 3.0, 5.0)),), staged
+    )
+    fit_handle, fit_meta, fit_buffers = _execution_worker.fit_model_in_boundary(
+        model_handle,
+        {"fold_id": "1", "buffer_handles": [x_handle, y_handle]},
+        (),
+        models,
+        fitted_models,
+        staged,
+        _fit_linear_fold,
     )
 
-    metadata, predictions = _execution_worker.invoke_model_in_boundary(
-        handle, {"fold_id": "1"}, buffers, models, _fit_predict_linear_fold
+    assert fit_meta == {"fold_id": "1"}
+    assert fit_buffers == ()
+    assert staged == {}
+    assert fit_handle in fitted_models
+
+    pred_meta, pred_buffers = _execution_worker.predict_model_in_boundary(
+        fit_handle,
+        {"fold_id": "1"},
+        (memoryview(pack("<2d", 4.0, 1.0)),),
+        fitted_models,
+        staged,
+        _predict_linear_fold,
     )
 
-    assert metadata == {"fold_id": "1"}
-    assert len(predictions) == 1
-    assert unpack("<2d", predictions[0]) == pytest.approx((9.0, 3.0))
+    assert pred_meta == {"fold_id": "1"}
+    assert unpack("<2d", pred_buffers[0]) == pytest.approx((9.0, 3.0))
+    assert fitted_models == {}
+    assert model_handle in models
 
 
-def test_invoke_model_in_boundary_rejects_unknown_handle() -> None:
-    """Reject an unresolved handle before the fold adapter can run."""
-    models: dict[str, object] = {"existing": {"regression": "linear"}}
+def test_fit_and_predict_in_boundary_rejects_invalid_handles_and_incomplete_buffers() -> None:
+    """Reject unknown handles, mixed inline/staged inputs, and incomplete staged buffers."""
+    models: dict[str, object] = {"m": {"regression": "linear"}}
+    fitted_models: dict[str, object] = {"f": linear_regression((0.0, 1.0), (1.0, 3.0))}
+    staged: dict[str, _execution_worker._StagedBuffer] = {"partial": (bytearray(8), 4)}
+
     with pytest.raises(ValueError, match="Unknown execution model handle"):
-        _execution_worker.invoke_model_in_boundary("missing", {}, (), models, _fit_predict_linear_fold)
+        _execution_worker.fit_model_in_boundary("missing", {}, (), models, fitted_models, staged, _fit_linear_fold)
+    with pytest.raises(ValueError, match="Unknown fitted execution model handle"):
+        _execution_worker.predict_model_in_boundary("missing", {}, (), fitted_models, staged, _predict_linear_fold)
+    with pytest.raises(ValueError, match="is incomplete"):
+        _execution_worker.fit_model_in_boundary(
+            "m", {"buffer_handles": ["partial"]}, (), models, fitted_models, staged, _fit_linear_fold
+        )
+    with pytest.raises(ValueError, match="no inline buffers"):
+        _execution_worker.predict_model_in_boundary(
+            "f",
+            {"buffer_handles": ["partial"]},
+            (memoryview(b"x"),),
+            fitted_models,
+            staged,
+            _predict_linear_fold,
+        )
 
 
-def test_dispatch_execution_operation_loads_and_invokes_through_messages() -> None:
-    """Load a model and fit a fold through the same session and message codec."""
+def test_dispatch_execution_operation_loads_stages_fits_and_predicts_through_messages() -> None:
+    """Load a model, stage chunked training inputs, fit, and predict through the message codec."""
     models: dict[str, object] = {}
+    fitted_models: dict[str, object] = {}
+    staged_buffers: dict[str, _execution_worker._StagedBuffer] = {}
     handler = partial(
-        _execution_worker.dispatch_execution_operation, models=models, fit_predict=_fit_predict_linear_fold
+        _execution_worker.dispatch_execution_operation,
+        models=models,
+        fitted_models=fitted_models,
+        staged_buffers=staged_buffers,
+        fit=_fit_linear_fold,
+        predict=_predict_linear_fold,
     )
-    load_request = _execution_codec.encode_execution_message(
+
+    def _call(
+        metadata: dict[str, _execution_codec._JsonValue], buffers: tuple[bytes, ...]
+    ) -> tuple[dict[str, object], tuple[memoryview, ...]]:
+        """Encode one request, run the message handler, and decode its reply."""
+        request = _execution_codec.encode_execution_message(metadata, buffers, 256, 512)
+        reply = _execution_worker.handle_execution_message(
+            request, ExecutionTrustMode.PRIVATE, handler, max_header_bytes=256, max_payload_bytes=512
+        )
+        return _execution_codec.decode_execution_message(reply, 256)
+
+    load_meta, load_buffers = _call(
         {"operation": "load_model", "family": "sklearn-like", "extension": ".pkl"},
         (pickle.dumps({"regression": "linear"}),),
-        256,
-        512,
     )
-    load_reply = _execution_worker.handle_execution_message(
-        load_request, ExecutionTrustMode.PRIVATE, handler, max_header_bytes=256, max_payload_bytes=512
-    )
-    load_metadata, load_buffers = _execution_codec.decode_execution_message(load_reply, 256)
-    handle = load_metadata["handle"]
-    assert isinstance(handle, str)
+    model_handle = load_meta["handle"]
+    assert isinstance(model_handle, str)
     assert load_buffers == ()
 
-    fold_request = _execution_codec.encode_execution_message(
-        {"operation": "fit_predict", "handle": handle, "fold_id": "1"},
-        (pack("<3d", 0.0, 1.0, 2.0), pack("<3d", 1.0, 3.0, 5.0), pack("<2d", 4.0, 1.0)),
-        256,
-        512,
+    train_x_bytes = pack("<3d", 0.0, 1.0, 2.0)
+    begin_meta, _ = _call({"operation": "begin_buffer", "total_bytes": 24}, (train_x_bytes[:12],))
+    x_handle = begin_meta["buffer_handle"]
+    assert isinstance(x_handle, str)
+    assert begin_meta["received_bytes"] == 12
+    append_meta, _ = _call(
+        {"operation": "append_buffer_chunk", "buffer_handle": x_handle, "offset": 12}, (train_x_bytes[12:],)
     )
-    fold_reply = _execution_worker.handle_execution_message(
-        fold_request, ExecutionTrustMode.PRIVATE, handler, max_header_bytes=256, max_payload_bytes=512
-    )
-    fold_metadata, predictions = _execution_codec.decode_execution_message(fold_reply, 256)
+    assert append_meta == {"received_bytes": 24}
 
-    assert fold_metadata == {"fold_id": "1"}
+    y_meta, _ = _call({"operation": "begin_buffer", "total_bytes": 24}, (pack("<3d", 1.0, 3.0, 5.0),))
+    y_handle = y_meta["buffer_handle"]
+    assert isinstance(y_handle, str)
+
+    fit_meta, fit_buffers = _call(
+        {"operation": "fit", "handle": model_handle, "fold_id": "1", "buffer_handles": [x_handle, y_handle]}, ()
+    )
+    fit_handle = fit_meta["fit_handle"]
+    assert isinstance(fit_handle, str)
+    assert fit_meta["fold_id"] == "1"
+    assert fit_buffers == ()
+    assert staged_buffers == {}
+    assert fit_handle in fitted_models
+
+    pred_meta, predictions = _call(
+        {"operation": "predict", "fit_handle": fit_handle, "fold_id": "1"}, (pack("<2d", 4.0, 1.0),)
+    )
+    assert pred_meta == {"fold_id": "1"}
     assert len(predictions) == 1
     assert unpack("<2d", predictions[0]) == pytest.approx((9.0, 3.0))
+    assert fitted_models == {}
 
 
 @pytest.mark.parametrize(
@@ -481,20 +635,34 @@ def test_dispatch_execution_operation_loads_and_invokes_through_messages() -> No
     [
         ({}, "Unsupported execution operation"),
         ({"operation": "unknown"}, "Unsupported execution operation"),
-        ({"operation": "fit_predict"}, "requires a model handle string"),
-        ({"operation": "fit_predict", "handle": 1}, "requires a model handle string"),
+        ({"operation": "fit_predict"}, "Unsupported execution operation"),
+        ({"operation": "fit"}, "Fit requires a model handle string"),
+        ({"operation": "fit", "handle": 1}, "Fit requires a model handle string"),
+        ({"operation": "predict"}, "Predict requires a fit_handle string"),
+        ({"operation": "predict", "fit_handle": 1}, "Predict requires a fit_handle string"),
     ],
 )
 def test_dispatch_execution_operation_rejects_invalid_routing_metadata(
     metadata: dict[str, object], message: str
 ) -> None:
-    """Reject invalid routing fields before loading or invoking a model."""
+    """Reject invalid routing fields before loading, staging, fitting, or predicting."""
     models: dict[str, object] = {}
+    fitted_models: dict[str, object] = {}
+    staged_buffers: dict[str, _execution_worker._StagedBuffer] = {}
     with pytest.raises(ValueError, match=message):
         _execution_worker.dispatch_execution_operation(
-            ExecutionTrustMode.PRIVATE, metadata, (), models=models, fit_predict=_fit_predict_linear_fold
+            ExecutionTrustMode.PRIVATE,
+            metadata,
+            (),
+            models=models,
+            fitted_models=fitted_models,
+            staged_buffers=staged_buffers,
+            fit=_fit_linear_fold,
+            predict=_predict_linear_fold,
         )
     assert models == {}
+    assert fitted_models == {}
+    assert staged_buffers == {}
 
 
 def test_run_execution_worker_serves_model_load_in_child_process() -> None:
@@ -506,8 +674,14 @@ import sys
 from cocoonet._contracts.execution import ExecutionTrustMode
 from cocoonet._execution_worker import run_execution_worker
 
-fit_predict = runpy.run_path(sys.argv[1])["_fit_predict_linear_fold"]
-run_execution_worker(ExecutionTrustMode.PRIVATE, fit_predict, max_header_bytes=256, max_payload_bytes=512)
+module = runpy.run_path(sys.argv[1])
+run_execution_worker(
+    ExecutionTrustMode.PRIVATE,
+    module["_fit_linear_fold"],
+    module["_predict_linear_fold"],
+    max_header_bytes=256,
+    max_payload_bytes=512,
+)
 """
     request = _execution_codec.encode_execution_message(
         {"operation": "load_model", "family": "sklearn-like", "extension": ".pkl"},

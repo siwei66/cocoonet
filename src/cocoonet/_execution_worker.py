@@ -19,7 +19,12 @@ type _ExecutionMessageHandler = Callable[
     [ExecutionTrustMode, dict[str, object], tuple[memoryview, ...]],
     tuple[dict[str, _JsonValue], tuple[bytes | memoryview, ...]],
 ]
-type _FoldInvocation = Callable[
+type _StagedBuffer = tuple[bytearray, int]
+type _FitInvocation = Callable[
+    [object, dict[str, object], tuple[memoryview, ...]],
+    tuple[object, dict[str, _JsonValue], tuple[bytes | memoryview, ...]],
+]
+type _PredictInvocation = Callable[
     [object, dict[str, object], tuple[memoryview, ...]],
     tuple[dict[str, _JsonValue], tuple[bytes | memoryview, ...]],
 ]
@@ -482,29 +487,244 @@ def load_model_in_boundary(
 
 
 @validate_args
-def invoke_model_in_boundary(
+def begin_staged_buffer(
+    metadata: dict[str, object],
+    buffers: tuple[memoryview, ...],
+    staged_buffers: dict[str, _StagedBuffer],
+) -> tuple[str, int]:
+    """Allocate one contiguous writable buffer for chunked array upload.
+
+    Parameters
+    ----------
+    metadata : dict of str to object
+        Operation metadata containing positive integer ``total_bytes``.
+    buffers : tuple of memoryview
+        Optional initial chunk (at most one buffer) written at offset 0.
+    staged_buffers : dict of str to _StagedBuffer
+        Session-owned table retaining active staged buffers by handle.
+
+    Returns
+    -------
+    tuple of str and int
+        Assigned buffer handle and byte count already written.
+
+    Raises
+    ------
+    TypeError
+        If an argument has an incorrect runtime type.
+    ValueError
+        If metadata fields, ``total_bytes``, or the optional initial chunk
+        are invalid or exceed ``total_bytes``.
+
+    Notes
+    -----
+    Pre-allocating one ``bytearray`` avoids intermediate concatenation copies
+    and lets downstream adapters view the completed buffer without copying.
+
+    Node usage scope: Worker - Allocates one staged input buffer inside the boundary.
+    """
+    if metadata.keys() != {"total_bytes"}:
+        raise ValueError("begin_buffer requires only the total_bytes field.")
+    total_bytes = metadata["total_bytes"]
+    if isinstance(total_bytes, bool) or not isinstance(total_bytes, int) or total_bytes < 1:
+        raise ValueError("total_bytes must be a positive integer.")
+    if len(buffers) > 1:
+        raise ValueError("begin_buffer accepts at most one initial chunk buffer.")
+
+    # Allocate once so subsequent chunk appends write directly into final contiguous storage.
+    storage = bytearray(total_bytes)
+    received = 0
+    if buffers:
+        initial = buffers[0]
+        received = len(initial)
+        if received > total_bytes:
+            raise ValueError("Initial staged buffer chunk exceeds total_bytes.")
+        storage[:received] = initial
+
+    handle = uuid4().hex
+    staged_buffers[handle] = (storage, received)
+    return handle, received
+
+
+@validate_args
+def append_staged_buffer_chunk(
+    metadata: dict[str, object],
+    buffers: tuple[memoryview, ...],
+    staged_buffers: dict[str, _StagedBuffer],
+) -> int:
+    """Write the next sequential chunk into an active staged buffer.
+
+    Parameters
+    ----------
+    metadata : dict of str to object
+        Operation metadata containing ``buffer_handle`` and sequential ``offset``.
+    buffers : tuple of memoryview
+        Single nonempty byte chunk to write at ``offset``.
+    staged_buffers : dict of str to _StagedBuffer
+        Session-owned table retaining active staged buffers by handle.
+
+    Returns
+    -------
+    int
+        Updated cumulative byte count written into the staged buffer.
+
+    Raises
+    ------
+    TypeError
+        If an argument has an incorrect runtime type.
+    ValueError
+        If metadata, handle, offset, or chunk bounds are invalid.
+
+    Notes
+    -----
+    Chunks must arrive sequentially with no gaps or overlap so every byte of
+    the pre-allocated buffer is initialized before model invocation.
+
+    Node usage scope: Worker - Appends one streamed chunk inside the boundary.
+    """
+    if metadata.keys() != {"buffer_handle", "offset"} or len(buffers) != 1:
+        raise ValueError("append_buffer_chunk requires buffer_handle, offset, and one chunk buffer.")
+    handle = metadata["buffer_handle"]
+    offset = metadata["offset"]
+    if not isinstance(handle, str) or isinstance(offset, bool) or not isinstance(offset, int):
+        raise ValueError("append_buffer_chunk requires a string buffer_handle and integer offset.")
+
+    entry = staged_buffers.get(handle)
+    if entry is None:
+        raise ValueError(f"Unknown staged buffer handle {handle!r}.")
+    storage, received = entry
+    if offset != received:
+        raise ValueError(f"Staged buffer offset {offset} does not match expected offset {received}.")
+
+    chunk = buffers[0]
+    end = received + len(chunk)
+    if not chunk or end > len(storage):
+        raise ValueError("Staged buffer chunk must be nonempty and fit within total_bytes.")
+    storage[received:end] = chunk
+    staged_buffers[handle] = (storage, end)
+    return end
+
+
+def _resolve_invocation_buffers(
+    fold: dict[str, object],
+    buffers: tuple[memoryview, ...],
+    staged_buffers: dict[str, _StagedBuffer],
+) -> tuple[dict[str, object], tuple[memoryview, ...], tuple[str, ...]]:
+    """Resolve inline fast-path buffers or completed staged buffer handles for an invocation."""
+    arguments = fold.copy()
+    if "buffer_handles" not in arguments:
+        return arguments, buffers, ()
+
+    raw_handles = arguments.pop("buffer_handles")
+    if buffers or not isinstance(raw_handles, list) or not raw_handles:
+        raise ValueError("Staged invocation requires nonempty buffer_handles and no inline buffers.")
+
+    resolved: list[memoryview] = []
+    consumed: list[str] = []
+    seen: set[str] = set()
+    for item in raw_handles:
+        if not isinstance(item, str) or item in seen:
+            raise ValueError("buffer_handles must contain unique staged buffer handle strings.")
+        entry = staged_buffers.get(item)
+        if entry is None:
+            raise ValueError(f"Unknown staged buffer handle {item!r}.")
+        storage, received = entry
+        if received != len(storage):
+            raise ValueError(f"Staged buffer {item!r} is incomplete ({received} of {len(storage)} bytes).")
+        seen.add(item)
+        consumed.append(item)
+        resolved.append(memoryview(storage))
+    return arguments, tuple(resolved), tuple(consumed)
+
+
+@validate_args
+def fit_model_in_boundary(
     handle: str,
     fold: dict[str, object],
     buffers: tuple[memoryview, ...],
     models: dict[str, object],
-    fit_predict: _FoldInvocation,
-) -> tuple[dict[str, _JsonValue], tuple[bytes | memoryview, ...]]:
-    """Run one combined fold fit and prediction on a retained model.
+    fitted_models: dict[str, object],
+    staged_buffers: dict[str, _StagedBuffer],
+    fit: _FitInvocation,
+) -> tuple[str, dict[str, _JsonValue], tuple[bytes | memoryview, ...]]:
+    """Fit one fold on a retained model and release consumed training buffers.
 
     Parameters
     ----------
     handle : str
         Opaque model handle returned by a successful session load.
     fold : dict of str to object
-        Operation-specific fold metadata from the execution codec.
+        Operation-specific fold metadata, optionally containing ``buffer_handles``.
     buffers : tuple of memoryview
-        Ordered training and testing input buffers for the fold.
+        Inline training buffers when using the single-frame fast path.
     models : dict of str to object
-        Model table owned by the isolated session.
-    fit_predict : callable
-        Worker-supplied adapter that receives the retained model, fold
-        metadata, and buffers and returns data-only prediction metadata
-        and buffers.
+        Pristine model table owned by the isolated session.
+    fitted_models : dict of str to object
+        Session table retaining fitted fold models until prediction completes.
+    staged_buffers : dict of str to _StagedBuffer
+        Session table holding completed staged buffers.
+    fit : callable
+        Worker-supplied fold fit adapter receiving only training inputs.
+
+    Returns
+    -------
+    tuple
+        Assigned fitted-model handle, reply metadata, and reply buffers.
+
+    Raises
+    ------
+    TypeError
+        If an argument has an incorrect runtime type.
+    ValueError
+        If the model handle or staged buffer references are invalid or incomplete.
+
+    Notes
+    -----
+    Consumed staged training buffers are released immediately in a ``finally``
+    block so training memory is freed before prediction inputs arrive.
+
+    Node usage scope: Worker - Fits one fold inside the isolated session.
+    """
+    if handle not in models:
+        raise ValueError(f"Unknown execution model handle {handle!r}.")
+    fold_args, input_buffers, consumed = _resolve_invocation_buffers(fold, buffers, staged_buffers)
+    # Release staged training storage unconditionally once fit finishes or fails.
+    try:
+        fitted_model, reply_metadata, reply_buffers = fit(models[handle], fold_args, input_buffers)
+    finally:
+        for buffer_handle in consumed:
+            staged_buffers.pop(buffer_handle, None)
+
+    fit_handle = uuid4().hex
+    fitted_models[fit_handle] = fitted_model
+    return fit_handle, reply_metadata, reply_buffers
+
+
+@validate_args
+def predict_model_in_boundary(
+    fit_handle: str,
+    fold: dict[str, object],
+    buffers: tuple[memoryview, ...],
+    fitted_models: dict[str, object],
+    staged_buffers: dict[str, _StagedBuffer],
+    predict: _PredictInvocation,
+) -> tuple[dict[str, _JsonValue], tuple[bytes | memoryview, ...]]:
+    """Predict one fold with a retained fitted model and release fold resources.
+
+    Parameters
+    ----------
+    fit_handle : str
+        Opaque fitted-model handle returned by ``fit_model_in_boundary``.
+    fold : dict of str to object
+        Operation-specific fold metadata, optionally containing ``buffer_handles``.
+    buffers : tuple of memoryview
+        Inline testing buffers when using the single-frame fast path.
+    fitted_models : dict of str to object
+        Session table retaining fitted fold models until prediction completes.
+    staged_buffers : dict of str to _StagedBuffer
+        Session table holding completed staged buffers.
+    predict : callable
+        Worker-supplied fold prediction adapter receiving only testing inputs.
 
     Returns
     -------
@@ -516,19 +736,25 @@ def invoke_model_in_boundary(
     TypeError
         If an argument has an incorrect runtime type.
     ValueError
-        If the handle is unknown to the session.
+        If the fitted-model handle or staged buffer references are invalid or incomplete.
 
     Notes
     -----
-    The adapter owns reconstruction and fitting for the current fold,
-    interpretation of the supplied buffers, and preservation of testing
-    order. Adapter errors propagate to the caller.
+    Both the fitted fold handle and any consumed staged testing buffers are
+    released in a ``finally`` block, leaving only the pristine model handle.
 
-    Node usage scope: Worker - Invokes one fold inside the isolated session.
+    Node usage scope: Worker - Predicts one fold inside the isolated session.
     """
-    if handle not in models:
-        raise ValueError(f"Unknown execution model handle {handle!r}.")
-    return fit_predict(models[handle], fold, buffers)
+    if fit_handle not in fitted_models:
+        raise ValueError(f"Unknown fitted execution model handle {fit_handle!r}.")
+    fold_args, input_buffers, consumed = _resolve_invocation_buffers(fold, buffers, staged_buffers)
+    # Release both the fold's fitted model and staged testing storage after prediction.
+    try:
+        return predict(fitted_models[fit_handle], fold_args, input_buffers)
+    finally:
+        fitted_models.pop(fit_handle, None)
+        for buffer_handle in consumed:
+            staged_buffers.pop(buffer_handle, None)
 
 
 @validate_args
@@ -538,7 +764,10 @@ def dispatch_execution_operation(
     buffers: tuple[memoryview, ...],
     *,
     models: dict[str, object],
-    fit_predict: _FoldInvocation,
+    fitted_models: dict[str, object],
+    staged_buffers: dict[str, _StagedBuffer],
+    fit: _FitInvocation,
+    predict: _PredictInvocation,
 ) -> tuple[dict[str, _JsonValue], tuple[bytes | memoryview, ...]]:
     """Route one decoded request to a worker session operation.
 
@@ -547,21 +776,25 @@ def dispatch_execution_operation(
     trust_mode : ExecutionTrustMode
         Admission mode from the isolated worker's configuration.
     metadata : dict of str to object
-        Decoded request metadata containing an operation name. A model
-        load includes admission fields. A fit-and-predict request includes
-        a model handle and fold metadata.
+        Decoded request metadata containing an operation name and operation
+        fields.
     buffers : tuple of memoryview
         Ordered buffers from the decoded request.
     models : dict of str to object
-        Model table owned by the isolated session.
-    fit_predict : callable
-        Worker-supplied adapter that performs one combined fold invocation.
+        Pristine model table owned by the isolated session.
+    fitted_models : dict of str to object
+        Fitted fold-model table owned by the isolated session.
+    staged_buffers : dict of str to _StagedBuffer
+        Staged upload-buffer table owned by the isolated session.
+    fit : callable
+        Worker-supplied adapter that fits one fold on training inputs.
+    predict : callable
+        Worker-supplied adapter that predicts one fold on testing inputs.
 
     Returns
     -------
     tuple
-        Reply metadata and buffers for the execution codec. A model load
-        returns its handle in metadata and has no reply buffers.
+        Reply metadata and buffers for the execution codec.
 
     Raises
     ------
@@ -572,41 +805,59 @@ def dispatch_execution_operation(
 
     Notes
     -----
-    Bind the session's model table and fold adapter before passing this
-    function to the message handler. Operation errors propagate to the
-    session driver.
+    Bind the session tables and fold adapters before passing this function to
+    the message handler. Operation errors propagate to the session driver.
 
-    Node usage scope: Worker - Dispatches load and fold requests inside the isolated session.
+    Node usage scope: Worker - Dispatches load, staging, fit, and predict requests inside the isolated session.
     """
     arguments = metadata.copy()
     operation = arguments.pop("operation", None)
     if operation == "load_model":
         handle = load_model_in_boundary(trust_mode, arguments, buffers, models)
         return {"handle": handle}, ()
-    if operation == "fit_predict":
+    if operation == "begin_buffer":
+        buffer_handle, received = begin_staged_buffer(arguments, buffers, staged_buffers)
+        return {"buffer_handle": buffer_handle, "received_bytes": received}, ()
+    if operation == "append_buffer_chunk":
+        received = append_staged_buffer_chunk(arguments, buffers, staged_buffers)
+        return {"received_bytes": received}, ()
+    if operation == "fit":
         requested_handle = arguments.pop("handle", None)
         if not isinstance(requested_handle, str):
-            raise ValueError("Fit-and-predict requires a model handle string.")
-        return invoke_model_in_boundary(requested_handle, arguments, buffers, models, fit_predict)
+            raise ValueError("Fit requires a model handle string.")
+        fit_handle, reply_metadata, reply_buffers = fit_model_in_boundary(
+            requested_handle, arguments, buffers, models, fitted_models, staged_buffers, fit
+        )
+        if "fit_handle" in reply_metadata:
+            raise ValueError("Fit reply metadata must not set reserved key 'fit_handle'.")
+        return {"fit_handle": fit_handle, **reply_metadata}, reply_buffers
+    if operation == "predict":
+        requested_handle = arguments.pop("fit_handle", None)
+        if not isinstance(requested_handle, str):
+            raise ValueError("Predict requires a fit_handle string.")
+        return predict_model_in_boundary(requested_handle, arguments, buffers, fitted_models, staged_buffers, predict)
     raise ValueError(f"Unsupported execution operation {operation!r}.")
 
 
 @validate_args
 def run_execution_worker(
     trust_mode: ExecutionTrustMode,
-    fit_predict: _FoldInvocation,
+    fit: _FitInvocation,
+    predict: _PredictInvocation,
     *,
     max_header_bytes: int,
     max_payload_bytes: int,
 ) -> None:
-    """Run one isolated worker session with its own model table.
+    """Run one isolated worker session with its own session tables.
 
     Parameters
     ----------
     trust_mode : ExecutionTrustMode
         Admission mode from trusted worker configuration.
-    fit_predict : callable
-        Worker-supplied adapter that performs one combined fold invocation.
+    fit : callable
+        Worker-supplied adapter that fits one fold on training inputs.
+    predict : callable
+        Worker-supplied adapter that predicts one fold on testing inputs.
     max_header_bytes : int
         Positive limit on each request or reply JSON header.
     max_payload_bytes : int
@@ -626,12 +877,21 @@ def run_execution_worker(
     Notes
     -----
     Call once from the dedicated process, after startup checks and before
-    anything writes to standard output. The model table belongs to this
-    session and remains local to the isolated process. Session errors
-    propagate to the process entry point.
+    anything writes to standard output. The model, fitted-model, and staged-
+    buffer tables belong to this session and remain local to the isolated
+    process. Session errors propagate to the process entry point.
 
-    Node usage scope: Worker - Owns the model table and serves the isolated stdio session.
+    Node usage scope: Worker - Owns session tables and serves the isolated stdio session.
     """
     models: dict[str, object] = {}
-    handler = partial(dispatch_execution_operation, models=models, fit_predict=fit_predict)
+    fitted_models: dict[str, object] = {}
+    staged_buffers: dict[str, _StagedBuffer] = {}
+    handler = partial(
+        dispatch_execution_operation,
+        models=models,
+        fitted_models=fitted_models,
+        staged_buffers=staged_buffers,
+        fit=fit,
+        predict=predict,
+    )
     serve_execution_stdio(trust_mode, handler, max_header_bytes=max_header_bytes, max_payload_bytes=max_payload_bytes)
