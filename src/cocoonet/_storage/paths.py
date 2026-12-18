@@ -866,6 +866,61 @@ def worker_dataset_directory(
 
 
 @validate_args
+def resolve_worker_dataset_source(
+    layout: WorkerStorageLayout,
+    dataset_id: DatasetId,
+    source: str,
+    /,
+) -> Path:
+    """Resolve a synchronized sample source inside its worker dataset directory.
+
+    Parameters
+    ----------
+    layout : WorkerStorageLayout
+        Worker storage layout containing the synchronized dataset.
+    dataset_id : DatasetId
+        Dataset identifier represented as 12 lowercase hexadecimal characters.
+    source : str
+        Relative path from the worker dataset reference.
+
+    Returns
+    -------
+    pathlib.Path
+        Physical path strictly inside the selected dataset directory.
+
+    Raises
+    ------
+    TypeError
+        If an argument has an incorrect runtime type.
+    ValueError
+        If the dataset identifier or source path is invalid, the dataset
+        directory redirects, or the source resolves outside it.
+    StorageError
+        If the operating system cannot resolve a path.
+
+    Notes
+    -----
+    This function resolves paths without opening or creating a sample.
+    The caller opens the resolved source using the dataset's storage format.
+
+    Node usage scope: Worker - Resolves synchronized sample files for host-side reads.
+    """
+    relative_source = Path(source)
+    if relative_source.anchor or not relative_source.parts:
+        raise ValueError(f"Worker dataset source must be a nonempty relative path: {source!r}.")
+
+    dataset_directory = worker_dataset_directory(layout, dataset_id)
+    canonical_dataset = resolve_physical_path(dataset_directory)
+    if not _paths_equal(canonical_dataset, dataset_directory):
+        raise ValueError(f"Worker dataset directory {str(dataset_directory)!r} must not redirect.")
+
+    candidate = resolve_physical_path(canonical_dataset / relative_source)
+    if not _is_path_within(candidate, canonical_dataset):
+        raise ValueError(f"Worker dataset source {source!r} must resolve inside its dataset directory.")
+    return candidate
+
+
+@validate_args
 def worker_trusted_model_dill_path(
     layout: WorkerStorageLayout,
     parent_id: ParentId,

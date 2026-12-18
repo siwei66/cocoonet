@@ -629,11 +629,28 @@ def _validate_numpy_array_annotation(
             "NumPy dtype annotation must declare one scalar type",
         )
 
-    _validate_numpy_dtype_value(
-        value,
-        expected_dtype=dtype_arguments[0],
-        field=path,
-    )
+    scalar_type = dtype_arguments[0]
+    if scalar_type is Any:
+        return
+
+    # Abstract scalar classes describe dtype families. Concrete dtypes still match exactly.
+    if scalar_type in (
+        numpy.generic,
+        numpy.number,
+        numpy.inexact,
+        numpy.floating,
+        numpy.complexfloating,
+        numpy.integer,
+        numpy.signedinteger,
+        numpy.unsignedinteger,
+        numpy.flexible,
+        numpy.character,
+    ):
+        if not numpy.issubdtype(value.dtype, scalar_type):
+            _fail(f"{path}.dtype", scalar_type, value.dtype)
+        return
+
+    _validate_numpy_dtype_value(value, expected_dtype=scalar_type, field=path)
 
 
 def _mapping_path(path: str, key: object, index: int) -> str:
@@ -912,6 +929,8 @@ def _validate_alias_or_variable(
             numpy_types: tuple[type[object], ...] = () if numpy is None else (numpy.ndarray, numpy.generic)
             if not _matches_numpy_array_like(value, numpy_types, set()):
                 _fail(path, expected_type, value)
+        elif numpy_typing is not None and expected_type is numpy_typing.NDArray:
+            _validate_runtime_class(value, _load_scientific_dependency("numpy").ndarray, path)
         else:
             _validate(value, expected_type.__value__, path, visited)
         return True
@@ -1342,6 +1361,15 @@ def _validate_container(
 
     if numpy is not None and origin is numpy.ndarray:
         _validate_numpy_array_annotation(value, expected_type, path)
+        return True
+
+    numpy_typing = sys.modules.get("numpy.typing")
+    if numpy is not None and numpy_typing is not None and origin is numpy_typing.NDArray:
+        arguments = get_args(expected_type)
+        if len(arguments) != 1:
+            _fail(path, expected_type, value, "NDArray annotation must declare one scalar type")
+        (scalar_type,) = arguments
+        _validate_numpy_array_annotation(value, numpy.ndarray[Any, numpy.dtype[scalar_type]], path)
         return True
 
     if origin is tuple:

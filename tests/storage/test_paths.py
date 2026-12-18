@@ -27,6 +27,7 @@ from cocoonet._storage.paths import (
     build_worker_storage_layout,
     discover_protected_locations,
     resolve_physical_path,
+    resolve_worker_dataset_source,
     root_bundle_publication_paths,
     root_trusted_model_dill_path,
     validate_dataset_source_ownership,
@@ -1031,3 +1032,56 @@ def test_bundle_publication_paths_reject_layout_escape(
 
     assert not escaped_root.attempt_results.exists()
     assert not escaped_parent.attempt_results.exists()
+
+
+def test_resolve_worker_dataset_source_resolves_nested_sample(tmp_path: Path) -> None:
+    """Resolve a synchronized source inside the selected dataset directory."""
+    layout = build_worker_storage_layout(tmp_path / "worker")
+    dataset_id = DatasetId("0123456789ab")
+    dataset = worker_dataset_directory(layout, dataset_id)
+    sample = dataset / "samples" / "sample.npy"
+    sample.parent.mkdir(parents=True)
+    sample.touch()
+
+    assert resolve_worker_dataset_source(layout, dataset_id, "samples/sample.npy") == sample.resolve()
+
+
+@pytest.mark.parametrize("source", ["", ".", "../dataset_other/sample.npy"])
+def test_resolve_worker_dataset_source_rejects_invalid_relative_sources(tmp_path: Path, source: str) -> None:
+    """Reject missing paths and paths that leave the selected dataset."""
+    layout = build_worker_storage_layout(tmp_path / "worker")
+
+    with pytest.raises(ValueError, match="nonempty relative path|inside its dataset directory"):
+        resolve_worker_dataset_source(layout, DatasetId("0123456789ab"), source)
+
+
+def test_resolve_worker_dataset_source_rejects_absolute_source(tmp_path: Path) -> None:
+    """Require a relative reference even when its absolute target is inside the dataset."""
+    layout = build_worker_storage_layout(tmp_path / "worker")
+    dataset_id = DatasetId("0123456789ab")
+    dataset = worker_dataset_directory(layout, dataset_id)
+
+    with pytest.raises(ValueError, match="nonempty relative path"):
+        resolve_worker_dataset_source(layout, dataset_id, str(dataset / "sample.npy"))
+
+
+@pytest.mark.parametrize("redirect_dataset", [False, True])
+def test_resolve_worker_dataset_source_rejects_links_outside_dataset(tmp_path: Path, redirect_dataset: bool) -> None:
+    """Reject both a redirected dataset directory and a sample link that escapes it."""
+    layout = build_worker_storage_layout(tmp_path / "worker")
+    dataset_id = DatasetId("0123456789ab")
+    dataset = worker_dataset_directory(layout, dataset_id)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    target = outside / "sample.npy"
+    target.touch()
+
+    link = dataset if redirect_dataset else dataset / "sample.npy"
+    link.parent.mkdir(parents=True)
+    try:
+        link.symlink_to(outside if redirect_dataset else target, target_is_directory=redirect_dataset)
+    except OSError as error:
+        pytest.skip(f"Symlinks are unavailable: {error}")
+
+    with pytest.raises(ValueError, match="must not redirect|inside its dataset directory"):
+        resolve_worker_dataset_source(layout, dataset_id, "sample.npy")

@@ -30,7 +30,7 @@ import numpy as np
 import pandas as pd
 import pytest
 import torch
-from numpy.typing import ArrayLike
+from numpy.typing import ArrayLike, NDArray
 
 import cocoonet._type_validation as type_validation
 from cocoonet._storage.paths import PathInput
@@ -880,6 +880,30 @@ def test_numpy_dtype_annotation_preserves_union_fallback() -> None:
         [1, 2],
         expected_type=np.ndarray[Any, np.dtype[np.float32]] | list[int],
     )
+
+
+@pytest.mark.parametrize("annotation", [NDArray, NDArray[Any]])
+def test_validate_declared_types_accepts_untyped_ndarray(annotation: object) -> None:
+    """Require an array while leaving its dtype unrestricted."""
+    validate_declared_types(np.array(["sample"]), expected_type=annotation)
+    with pytest.raises(TypeError, match=r"path: value"):
+        validate_declared_types(["sample"], expected_type=annotation)
+
+
+def test_validate_declared_types_requires_exact_ndarray_dtype() -> None:
+    """Match the concrete dtype carried by the alias."""
+    validate_declared_types(np.array([1.0], dtype=np.float32), expected_type=NDArray[np.float32])
+    with pytest.raises(TypeError, match=r"path: value\.dtype"):
+        validate_declared_types(np.array([1.0], dtype=np.float64), expected_type=NDArray[np.float32])
+
+
+@pytest.mark.parametrize("annotation", [NDArray[np.floating], np.ndarray[Any, np.dtype[np.floating]]])
+def test_validate_declared_types_accepts_ndarray_dtype_family(annotation: object) -> None:
+    """Accept each floating precision and reject dtypes outside the family."""
+    for dtype in (np.float16, np.float32, np.float64):
+        validate_declared_types(np.array([1.0], dtype=dtype), expected_type=annotation)
+    with pytest.raises(TypeError, match=r"path: value\.dtype"):
+        validate_declared_types(np.array([1], dtype=np.int64), expected_type=annotation)
 
 
 @pytest.mark.parametrize("annotation", [ArrayLike, PathInput | ArrayLike])

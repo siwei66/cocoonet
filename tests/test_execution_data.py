@@ -1,0 +1,233 @@
+"""Tests for reading synchronized execution samples."""
+
+from dataclasses import replace
+from pathlib import Path
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+
+from cocoonet import _execution_data
+from cocoonet._contracts.data import FoldRecord, SampleRecord
+from cocoonet._contracts.execution import TaskKind
+from cocoonet._contracts.identity import DatasetId, FoldId, SampleId
+from cocoonet._storage.paths import build_worker_storage_layout, worker_dataset_directory
+
+
+@pytest.mark.parametrize("suffix", [".npy", ".npz"])
+def test_read_file_backed_execution_sample_preserves_stored_array(tmp_path: Path, suffix: str) -> None:
+    """Read a standalone array or select the requested member of a real archive."""
+    layout = build_worker_storage_layout(tmp_path / "worker")
+    dataset_id = DatasetId("0123456789ab")
+    dataset = worker_dataset_directory(layout, dataset_id)
+    dataset.mkdir(parents=True)
+    source = f"sample{suffix}"
+    expected = np.array([[1, 2], [3, 4]], dtype=np.int16)
+    if suffix == ".npy":
+        np.save(dataset / source, expected)
+    else:
+        np.savez(dataset / source, other=np.zeros((1,)), selected=expected)
+
+    sample = _execution_data.read_file_backed_execution_sample(layout, dataset_id, source, "selected")
+
+    np.testing.assert_array_equal(sample, expected)
+    assert sample.dtype == expected.dtype
+
+
+def test_read_file_backed_execution_sample_rejects_missing_archive_key(tmp_path: Path) -> None:
+    """Reject a missing label instead of selecting another array."""
+    layout = build_worker_storage_layout(tmp_path / "worker")
+    dataset_id = DatasetId("0123456789ab")
+    dataset = worker_dataset_directory(layout, dataset_id)
+    dataset.mkdir(parents=True)
+    np.savez(dataset / "sample.npz", other=np.array([1]))
+
+    with pytest.raises(ValueError, match="has no array key"):
+        _execution_data.read_file_backed_execution_sample(layout, dataset_id, "sample.npz", "missing")
+
+
+def test_read_file_backed_execution_sample_rejects_pickled_array(tmp_path: Path) -> None:
+    """Reject an object array that requires pickle during loading."""
+    layout = build_worker_storage_layout(tmp_path / "worker")
+    dataset_id = DatasetId("0123456789ab")
+    dataset = worker_dataset_directory(layout, dataset_id)
+    dataset.mkdir(parents=True)
+    np.save(dataset / "sample.npy", np.array(["object"], dtype=object))
+
+    with pytest.raises(ValueError, match="allow_pickle=False"):
+        _execution_data.read_file_backed_execution_sample(layout, dataset_id, "sample.npy", "sample")
+
+
+def test_read_inline_execution_samples_preserves_requested_orders(tmp_path: Path) -> None:
+    """Select samples by identity and emit features in the requested order."""
+    layout = build_worker_storage_layout(tmp_path / "worker")
+    dataset_id = DatasetId("0123456789ab")
+    dataset = worker_dataset_directory(layout, dataset_id)
+    dataset.mkdir(parents=True)
+    table = pa.table({"sample_id": ["3", "1", "2"], "x1": [30.0, 10.0, 20.0], "x2": [31.0, 11.0, 21.0]})
+    pq.write_table(table, dataset / "shard.parquet")
+
+    rows = _execution_data.read_inline_execution_samples(
+        layout, dataset_id, "shard.parquet", (SampleId("2"), SampleId("1")), ("x2", "x1")
+    )
+
+    assert rows == ((21.0, 20.0), (11.0, 10.0))
+
+
+@pytest.mark.parametrize(
+    ("stored_ids", "stored_values", "message"),
+    [
+        (["2"], [2.0], "missing requested samples"),
+        (["1", "1"], [1.0, 2.0], "duplicate sample"),
+        (["1"], [None], "invalid feature values"),
+    ],
+)
+def test_read_inline_execution_samples_rejects_invalid_rows(
+    tmp_path: Path, stored_ids: list[str], stored_values: list[float | None], message: str
+) -> None:
+    """Reject missing, ambiguous, or invalid requested rows in a real shard."""
+    layout = build_worker_storage_layout(tmp_path / "worker")
+    dataset_id = DatasetId("0123456789ab")
+    dataset = worker_dataset_directory(layout, dataset_id)
+    dataset.mkdir(parents=True)
+    table = pa.table({"sample_id": stored_ids, "x1": pa.array(stored_values, type=pa.float32())})
+    pq.write_table(table, dataset / "shard.parquet")
+
+    with pytest.raises(ValueError, match=message):
+        _execution_data.read_inline_execution_samples(layout, dataset_id, "shard.parquet", (SampleId("1"),), ("x1",))
+
+
+def _worker_sample(sample_id: str, source: str) -> SampleRecord:
+    """Build a synchronized sample record with a file reference."""
+    return SampleRecord(
+        sample_id=SampleId(sample_id),
+        sample_label=f"sample_{sample_id}",
+        group="group",
+        train_mask=1,
+        test_mask=1,
+        target=0.0,
+        sources=source,
+    )
+
+
+def test_read_execution_feature_matrix_preserves_order_across_shards(tmp_path: Path) -> None:
+    """Batch each shard and assemble rows in the supplied population order."""
+    layout = build_worker_storage_layout(tmp_path / "worker")
+    dataset_id = DatasetId("0123456789ab")
+    dataset = worker_dataset_directory(layout, dataset_id)
+    dataset.mkdir(parents=True)
+    pq.write_table(pa.table({"sample_id": ["1", "3"], "x1": [10.0, 30.0]}), dataset / "a.parquet")
+    pq.write_table(pa.table({"sample_id": ["2"], "x1": [20.0]}), dataset / "b.parquet")
+    samples = (
+        _worker_sample("3", "a.parquet"),
+        _worker_sample("2", "b.parquet"),
+        _worker_sample("1", "a.parquet"),
+    )
+
+    features = _execution_data.read_execution_feature_matrix(
+        layout, dataset_id, samples, floating_precision="float32", feature_columns=("x1",)
+    )
+
+    np.testing.assert_array_equal(features, [[30.0], [20.0], [10.0]])
+    assert features.dtype == np.dtype("float32")
+    assert features.flags.c_contiguous
+
+
+def test_read_execution_feature_matrix_stacks_numpy_samples(tmp_path: Path) -> None:
+    """Keep sample dimensions when stacking file-backed arrays at the configured precision."""
+    layout = build_worker_storage_layout(tmp_path / "worker")
+    dataset_id = DatasetId("0123456789ab")
+    dataset = worker_dataset_directory(layout, dataset_id)
+    dataset.mkdir(parents=True)
+    np.save(dataset / "first.npy", np.array([[1], [2]]))
+    np.savez(dataset / "second.npz", sample_2=np.array([[3], [4]]))
+    samples = (_worker_sample("2", "second.npz"), _worker_sample("1", "first.npy"))
+
+    features = _execution_data.read_execution_feature_matrix(layout, dataset_id, samples, floating_precision="float64")
+
+    np.testing.assert_array_equal(features, [[[3.0], [4.0]], [[1.0], [2.0]]])
+    assert features.dtype == np.dtype("float64")
+    assert features.flags.c_contiguous
+
+
+@pytest.mark.parametrize("task_kind", [TaskKind.REGRESSION, TaskKind.CLASSIFICATION])
+def test_prepare_execution_inputs_shuffles_only_training(tmp_path: Path, task_kind: TaskKind) -> None:
+    """Keep features and targets aligned while preserving the saved test order."""
+    layout = build_worker_storage_layout(tmp_path / "worker")
+    dataset_id = DatasetId("0123456789ab")
+    dataset = worker_dataset_directory(layout, dataset_id)
+    dataset.mkdir(parents=True)
+    records: dict[SampleId, SampleRecord] = {}
+    for value in range(1, 6):
+        source = f"sample_{value}.npy"
+        np.save(dataset / source, np.array([value]))
+        record = _worker_sample(str(value), source)
+        target = f"label_{value}" if task_kind is TaskKind.CLASSIFICATION else float(value * 10)
+        records[record.sample_id] = replace(record, target=target)
+    fold = FoldRecord(
+        fold_id=FoldId("1"),
+        training_sample_ids=(SampleId("1"), SampleId("2"), SampleId("3")),
+        testing_sample_ids=(SampleId("5"), SampleId("4")),
+    )
+
+    (train_x, train_y), (test_x, test_y) = _execution_data.prepare_execution_inputs(
+        layout,
+        dataset_id,
+        fold,
+        records,
+        task_kind=task_kind,
+        floating_precision="float32",
+        rng=np.random.default_rng(42),
+    )
+
+    train_values = np.arange(1, 4)[np.random.default_rng(42).permutation(3)]
+    np.testing.assert_array_equal(train_x[:, 0], train_values)
+    np.testing.assert_array_equal(test_x[:, 0], [5, 4])
+    assert train_x.dtype == test_x.dtype == np.dtype("float32")
+    if task_kind is TaskKind.CLASSIFICATION:
+        assert train_y == tuple(f"label_{value}" for value in train_values)
+        assert test_y == ("label_5", "label_4")
+    else:
+        assert isinstance(train_y, np.ndarray) and isinstance(test_y, np.ndarray)
+        assert train_y.dtype == test_y.dtype == np.dtype("float64")
+        np.testing.assert_array_equal(train_y, train_values * 10)
+        np.testing.assert_array_equal(test_y, [50.0, 40.0])
+
+
+def test_validate_regression_execution_outputs_preserves_order_and_precision() -> None:
+    """Keep predictions aligned to the saved testing order at their supplied precision."""
+    testing_ids = (SampleId("3"), SampleId("2"))
+    fold = FoldRecord(fold_id=FoldId("1"), training_sample_ids=(SampleId("1"),), testing_sample_ids=testing_ids)
+    values = np.array([3.5, 2.5], dtype=np.float32)
+
+    predictions = _execution_data.validate_regression_execution_outputs(values, testing_ids, fold=fold)
+
+    assert predictions.fold_id == fold.fold_id
+    assert predictions.sample_ids == testing_ids
+    assert predictions.values == (np.float32(3.5), np.float32(2.5))
+    assert all(isinstance(value, np.float32) for value in predictions.values)
+    assert predictions.failure_ids == ((), ())
+
+
+@pytest.mark.parametrize(
+    ("values", "sample_ids", "message"),
+    [
+        (np.array([[3.5, 2.5]]), (SampleId("3"), SampleId("2")), "one-dimensional"),
+        (np.array([3.5]), (SampleId("3"), SampleId("2")), "values must contain 2 entries"),
+        (np.array([2.5, 3.5]), (SampleId("2"), SampleId("3")), "must equal fold.testing_sample_ids"),
+        (np.array([3.5, np.inf]), (SampleId("3"), SampleId("2")), "must be finite"),
+    ],
+)
+def test_validate_regression_execution_outputs_rejects_invalid_reply(
+    values: np.ndarray, sample_ids: tuple[SampleId, ...], message: str
+) -> None:
+    """Reject malformed vectors, reordered samples, and nonfinite predictions."""
+    fold = FoldRecord(
+        fold_id=FoldId("1"),
+        training_sample_ids=(SampleId("1"),),
+        testing_sample_ids=(SampleId("3"), SampleId("2")),
+    )
+
+    with pytest.raises(ValueError, match=message):
+        _execution_data.validate_regression_execution_outputs(values, sample_ids, fold=fold)
