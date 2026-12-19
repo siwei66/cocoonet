@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import re
+import shutil
 import sys
 from collections.abc import Callable
 from contextlib import suppress
@@ -335,6 +336,78 @@ def test_run_oci_control_command_rejects_an_expired_deadline() -> None:
 
         with pytest.raises(TimeoutError, match="deadline has expired"):
             await _oci.run_oci_control_command(command, deadline)
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    ("runtime", "deadline_offset", "startup_command", "poll_interval_s", "error", "message"),
+    [
+        (Path("docker"), 10.0, None, 0.5, ValueError, "absolute Docker executable"),
+        (Path.cwd() / "podman", 10.0, None, 0.5, ValueError, "absolute Docker executable"),
+        (Path.cwd() / "docker", float("inf"), None, 0.5, ValueError, "deadline must be finite"),
+        (Path.cwd() / "docker", -1.0, None, 0.5, TimeoutError, "deadline has expired"),
+        (Path.cwd() / "docker", 10.0, (), 0.5, ValueError, "startup_command"),
+        (Path.cwd() / "docker", 10.0, ("Docker Desktop.exe",), 0.5, ValueError, "startup_command"),
+        (Path.cwd() / "docker", 10.0, None, 0.0, ValueError, "poll_interval_s"),
+        (Path.cwd() / "docker", 10.0, None, float("inf"), ValueError, "poll_interval_s"),
+    ],
+    ids=[
+        "relative_runtime",
+        "non_docker_runtime",
+        "nonfinite_deadline",
+        "expired_deadline",
+        "empty_startup_command",
+        "relative_startup_command",
+        "nonpositive_poll_interval",
+        "nonfinite_poll_interval",
+    ],
+)
+def test_ensure_docker_runtime_ready_rejects_invalid_arguments(
+    runtime: Path,
+    deadline_offset: float,
+    startup_command: tuple[str, ...] | None,
+    poll_interval_s: float,
+    error: type[Exception],
+    message: str,
+) -> None:
+    """Reject invalid runtime, deadline, startup command, or poll interval before probing."""
+
+    async def exercise() -> None:
+        """Validate inputs against the running event loop's clock."""
+        deadline = (
+            deadline_offset if deadline_offset == float("inf") else asyncio.get_running_loop().time() + deadline_offset
+        )
+        with pytest.raises(error, match=message):
+            await _oci.ensure_docker_runtime_ready(
+                runtime,
+                deadline,
+                startup_command=startup_command,
+                poll_interval_s=poll_interval_s,
+            )
+
+    asyncio.run(exercise())
+
+
+def test_ensure_docker_runtime_ready_reports_server_version_for_running_daemon() -> None:
+    """Validate that a local Docker engine starts or responds with a nonempty server version."""
+    try:
+        runtime = _oci.resolve_oci_runtime("docker")
+    except FileNotFoundError:
+        pytest.skip("Docker executable is not installed on the host search path.")
+    if os.name == "nt" and shutil.which("wsl.exe") is None:
+        pytest.skip("WSL is not available for Docker on Windows.")
+
+    async def exercise() -> None:
+        """Ensure the local Docker engine is running and reports a version."""
+        deadline = asyncio.get_running_loop().time() + 60.0
+        try:
+            version = await _oci.ensure_docker_runtime_ready(runtime, deadline)
+        except RuntimeError as error:
+            if "no user-launchable startup command" in str(error):
+                pytest.skip(str(error))
+            raise
+        assert version
 
     asyncio.run(exercise())
 

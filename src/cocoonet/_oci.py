@@ -3,6 +3,8 @@
 import json
 import os
 import re
+import shutil
+import sys
 from asyncio import (
     StreamReader,
     StreamWriter,
@@ -10,6 +12,7 @@ from asyncio import (
     create_task,
     get_running_loop,
     shield,
+    sleep,
     timeout,
     timeout_at,
     to_thread,
@@ -410,6 +413,125 @@ async def run_oci_control_command(command: tuple[str, ...], deadline: float, /) 
     if process.returncode:
         raise CalledProcessError(process.returncode, command, output=stdout, stderr=stderr)
     return stdout
+
+
+def _resolve_docker_startup_command(runtime: Path, /) -> tuple[str, ...] | None:
+    """Return a user-launchable Docker startup command for this host, if available."""
+    if os.name == "nt":
+        if shutil.which("wsl.exe") is None or len(runtime.parents) < 3:
+            return None
+        desktop = runtime.parents[2] / "Docker Desktop.exe"
+        return (str(desktop),) if desktop.is_file() else None
+    if sys.platform == "darwin":
+        if Path("/usr/bin/open").is_file() and Path("/Applications/Docker.app").exists():
+            return ("/usr/bin/open", "-a", "Docker")
+        return None
+    if sys.platform.startswith("linux"):
+        systemctl = shutil.which("systemctl")
+        user_unit = Path.home() / ".config" / "systemd" / "user" / "docker.service"
+        if systemctl is not None and user_unit.is_file():
+            return (systemctl, "--user", "start", "docker")
+    return None
+
+
+async def _probe_docker_server_version(runtime: Path, deadline: float, /) -> str:
+    """Query the local Docker daemon and return its nonempty server version."""
+    output = await run_oci_control_command((str(runtime), "info", "--format", "{{.ServerVersion}}"), deadline)
+    version = output.decode("utf-8", errors="replace").strip()
+    if not version:
+        raise RuntimeError("Docker info returned an empty server version.")
+    return version
+
+
+async def ensure_docker_runtime_ready(
+    runtime: Path,
+    deadline: float,
+    /,
+    *,
+    startup_command: tuple[str, ...] | None = None,
+    poll_interval_s: float = 0.5,
+) -> str:
+    """Verify that the local Docker daemon is running, starting it if configured.
+
+    Parameters
+    ----------
+    runtime : Path
+        Absolute path to the worker-selected Docker executable.
+    deadline : float
+        Finite absolute deadline on the running event loop's clock.
+    startup_command : tuple of str, optional
+        Explicit argument vector starting with an absolute executable path
+        used to launch the Docker engine if the initial readiness probe fails.
+        When omitted, only known unprivileged host launchers (Docker Desktop
+        with WSL on Windows, Docker Desktop on macOS, or a user-level systemd
+        Docker unit on Linux) are attempted automatically.
+    poll_interval_s : float, default=0.5
+        Positive finite delay in seconds between readiness probes while
+        waiting for a newly launched Docker engine to become responsive.
+
+    Returns
+    -------
+    str
+        Nonempty Docker server version reported by ``docker info``.
+
+    Raises
+    ------
+    TypeError
+        If an argument has an incorrect runtime type.
+    ValueError
+        If the executable path, startup command, deadline, or poll interval
+        is invalid.
+    TimeoutError
+        If the deadline has already expired or is exhausted before the
+        daemon reports readiness.
+    RuntimeError
+        If the daemon is not running and no user-launchable startup command
+        is available, or if Docker reports an empty server version.
+    OSError
+        If the Docker CLI or startup command cannot be launched.
+
+    Notes
+    -----
+    Call this during worker activation (standalone or local worker startup)
+    rather than at module import time. It never pulls images or modifies
+    container state; image and seccomp validation remain separate steps.
+
+    Node usage scope: Worker - Ensures the host Docker engine is ready before accepting work.
+    """
+    validate_declared_types(runtime, expected_type=Path, field="runtime")
+    validate_declared_types(deadline, expected_type=float, field="deadline")
+    validate_declared_types(startup_command, expected_type=tuple[str, ...] | None, field="startup_command")
+    validate_declared_types(poll_interval_s, expected_type=float, field="poll_interval_s")
+
+    if not runtime.is_absolute() or runtime.name not in ("docker", "docker.exe"):
+        raise ValueError("runtime must be an absolute Docker executable path.")
+    if not isfinite(poll_interval_s) or poll_interval_s <= 0.0:
+        raise ValueError("poll_interval_s must be positive and finite.")
+    if startup_command is not None and (not startup_command or not Path(startup_command[0]).is_absolute()):
+        raise ValueError("startup_command must start with an absolute executable path.")
+
+    try:
+        return await _probe_docker_server_version(runtime, deadline)
+    except CalledProcessError as initial_error:
+        last_error = initial_error
+
+    # Launch the host Docker engine once when stopped, then poll until ready or expired.
+    launch_command = _resolve_docker_startup_command(runtime) if startup_command is None else startup_command
+    if launch_command is None:
+        raise RuntimeError(
+            "Docker daemon is not running and no user-launchable startup command is available."
+        ) from last_error
+
+    await create_subprocess_exec(*launch_command, stdin=DEVNULL, stdout=DEVNULL, stderr=DEVNULL)
+    while True:
+        remaining = deadline - get_running_loop().time()
+        if remaining <= 0.0:
+            raise TimeoutError("Docker daemon did not become ready before the startup deadline.") from last_error
+        await sleep(min(poll_interval_s, remaining))
+        try:
+            return await _probe_docker_server_version(runtime, deadline)
+        except CalledProcessError as probe_error:
+            last_error = probe_error
 
 
 async def inspect_docker_image(runtime: Path, image: str, deadline: float, /) -> str:
