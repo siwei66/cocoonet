@@ -448,6 +448,113 @@ def test_inspect_docker_image_returns_the_id_of_a_local_worker_image() -> None:
     asyncio.run(exercise(image_id))
 
 
+def test_default_docker_seccomp_profile_matches_integrity_check(tmp_path: Path) -> None:
+    """Return canonical seccomp JSON denying network sockets with a matching SHA-256."""
+    profile_bytes, expected_sha256 = _oci.default_docker_seccomp_profile()
+    parsed = json.loads(profile_bytes.decode("utf-8"))
+
+    assert parsed["defaultAction"] == "SCMP_ACT_ALLOW"
+    assert parsed["syscalls"] == [{"names": ["socket", "socketpair"], "action": "SCMP_ACT_ERRNO"}]
+    assert re.fullmatch(r"[0-9a-f]{64}", expected_sha256) is not None
+
+    profile_path = tmp_path / "seccomp.json"
+    profile_path.write_bytes(profile_bytes)
+    assert _oci.read_approved_docker_seccomp_profile(profile_path, expected_sha256) == profile_bytes
+
+
+@pytest.mark.parametrize(
+    "base_image",
+    ["", "--platform=linux/amd64", "python:3.12-slim\nRUN echo bad", "python 3.12"],
+    ids=["empty", "leading_hyphen", "newline", "space"],
+)
+def test_build_default_worker_dockerfile_rejects_invalid_base_image(base_image: str) -> None:
+    """Reject malformed base image references before generating a Dockerfile."""
+    with pytest.raises(ValueError, match="base_image"):
+        _oci.build_default_worker_dockerfile(base_image)
+
+
+def test_build_default_worker_dockerfile_emits_ready_entrypoint_without_volumes() -> None:
+    """Generate a minimal Linux Dockerfile without VOLUME declarations."""
+    dockerfile = _oci.build_default_worker_dockerfile()
+    assert dockerfile.startswith("FROM python:3.12-slim\nENTRYPOINT ")
+    assert "VOLUME" not in dockerfile
+    assert "ready" in dockerfile
+
+
+@pytest.mark.parametrize(
+    ("runtime", "tag", "dockerfile", "deadline_offset", "error", "message"),
+    [
+        (Path("docker"), "worker:test", "FROM python:3.12-slim\n", 10.0, ValueError, "absolute Docker"),
+        (Path.cwd() / "podman", "worker:test", "FROM python:3.12-slim\n", 10.0, ValueError, "absolute Docker"),
+        (Path.cwd() / "docker", "", "FROM python:3.12-slim\n", 10.0, ValueError, "tag"),
+        (Path.cwd() / "docker", "--file=bad", "FROM python:3.12-slim\n", 10.0, ValueError, "tag"),
+        (Path.cwd() / "docker", "bad tag", "FROM python:3.12-slim\n", 10.0, ValueError, "tag"),
+        (Path.cwd() / "docker", "worker:test", "   ", 10.0, ValueError, "dockerfile"),
+        (Path.cwd() / "docker", "worker:test", "FROM python:3.12-slim\n", float("inf"), ValueError, "finite"),
+        (Path.cwd() / "docker", "worker:test", "FROM python:3.12-slim\n", -1.0, TimeoutError, "expired"),
+    ],
+    ids=[
+        "relative_runtime",
+        "non_docker_runtime",
+        "empty_tag",
+        "flag_tag",
+        "whitespace_tag",
+        "empty_dockerfile",
+        "nonfinite_deadline",
+        "expired_deadline",
+    ],
+)
+def test_ensure_docker_worker_image_rejects_invalid_arguments(
+    runtime: Path,
+    tag: str,
+    dockerfile: str,
+    deadline_offset: float,
+    error: type[Exception],
+    message: str,
+) -> None:
+    """Reject invalid image-provisioning arguments before invoking Docker."""
+
+    async def exercise() -> None:
+        """Validate arguments under the running event loop's clock."""
+        deadline = (
+            deadline_offset if deadline_offset == float("inf") else asyncio.get_running_loop().time() + deadline_offset
+        )
+        with pytest.raises(error, match=message):
+            await _oci.ensure_docker_worker_image(runtime, tag, dockerfile, deadline)
+
+    asyncio.run(exercise())
+
+
+def test_ensure_docker_worker_image_builds_and_reuses_local_image() -> None:
+    """Provision the default local worker image when Docker is available and reuse it."""
+    try:
+        runtime = _oci.resolve_oci_runtime("docker")
+    except FileNotFoundError:
+        pytest.skip("Docker executable is not installed on the host search path.")
+    if os.name == "nt" and shutil.which("wsl.exe") is None:
+        pytest.skip("WSL is not available for Docker on Windows.")
+
+    async def exercise() -> None:
+        """Start Docker if needed, build the default worker image, and verify reuse."""
+        loop = asyncio.get_running_loop()
+        try:
+            await _oci.ensure_docker_runtime_ready(runtime, loop.time() + 60.0)
+        except RuntimeError as error:
+            if "no user-launchable startup command" in str(error):
+                pytest.skip(str(error))
+            raise
+
+        tag = "cocoonet-test-worker:latest"
+        dockerfile = _oci.build_default_worker_dockerfile()
+        first_id = await _oci.ensure_docker_worker_image(runtime, tag, dockerfile, loop.time() + 180.0)
+        assert re.fullmatch(r"sha256:[0-9a-f]{64}", first_id) is not None
+
+        reused_id = await _oci.ensure_docker_worker_image(runtime, tag, dockerfile, loop.time() + 30.0)
+        assert reused_id == first_id
+
+    asyncio.run(exercise())
+
+
 def test_read_approved_docker_seccomp_profile_checks_exact_bytes(tmp_path: Path) -> None:
     """Return the approved bytes and reject the same file after modification."""
     profile = tmp_path / "seccomp.json"

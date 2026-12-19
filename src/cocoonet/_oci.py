@@ -24,7 +24,7 @@ from hashlib import sha256
 from math import isfinite
 from pathlib import Path
 from subprocess import CalledProcessError
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import Literal
 from uuid import uuid4
 
@@ -34,6 +34,10 @@ from cocoonet._type_validation import validate_args, validate_declared_types
 _FRAME_HEADER_BYTES = 4
 _READY_PAYLOAD = b'{"status":"ready"}'
 _DOCKER_SESSION_LABEL = "org.cocoonet.session"
+_DEFAULT_DOCKER_SECCOMP_BYTES = (
+    b'{"defaultAction":"SCMP_ACT_ALLOW","syscalls":[{"names":["socket","socketpair"],"action":"SCMP_ACT_ERRNO"}]}\n'
+)
+_DEFAULT_DOCKER_SECCOMP_SHA256 = sha256(_DEFAULT_DOCKER_SECCOMP_BYTES).hexdigest()
 
 
 @validate_args
@@ -580,6 +584,147 @@ async def inspect_docker_image(runtime: Path, image: str, deadline: float, /) ->
 
     output = await run_oci_control_command((str(runtime), "image", "inspect", image), deadline)
     return validate_docker_image_inspection(output)
+
+
+def default_docker_seccomp_profile() -> tuple[bytes, str]:
+    """Return Cocoonet's built-in worker seccomp profile bytes and SHA-256 digest.
+
+    Returns
+    -------
+    tuple of (bytes, str)
+        Pair ``(profile_bytes, expected_sha256)`` where ``profile_bytes`` is
+        the canonical JSON seccomp policy denying network socket creation and
+        ``expected_sha256`` is its lowercase hexadecimal SHA-256 digest.
+
+    Notes
+    -----
+    The bundled profile pairs with ``--network=none`` to deny network socket
+    syscalls including loopback. Operators supplying a custom profile continue
+    to verify it through ``read_approved_docker_seccomp_profile``.
+
+    Node usage scope: Worker - Supplies the default approved seccomp policy for Docker launches.
+    """
+    return _DEFAULT_DOCKER_SECCOMP_BYTES, _DEFAULT_DOCKER_SECCOMP_SHA256
+
+
+@validate_args
+def build_default_worker_dockerfile(base_image: str = "python:3.12-slim", /) -> str:
+    """Build a deterministic Dockerfile for a minimal Linux ready-handshake worker image.
+
+    Parameters
+    ----------
+    base_image : str, default="python:3.12-slim"
+        Linux Python base image reference declaring no volumes.
+
+    Returns
+    -------
+    str
+        Dockerfile text compatible with ``--read-only`` and ``--user=65534:65534``
+        whose entrypoint emits the OCI readiness frame and waits for stdin EOF.
+
+    Raises
+    ------
+    TypeError
+        If ``base_image`` is not a string.
+    ValueError
+        If ``base_image`` is empty, starts with a hyphen, or contains whitespace.
+
+    Notes
+    -----
+    The generated image declares no volumes and disables bytecode writes so it
+    can start cleanly under a read-only root filesystem.
+
+    Node usage scope: Worker - Generates the Dockerfile for local worker image provisioning.
+    """
+    if not base_image or base_image.startswith("-") or any(ch.isspace() for ch in base_image):
+        raise ValueError("base_image must be a nonempty image reference without whitespace or leading hyphen.")
+
+    entrypoint = (
+        "import sys; "
+        'payload = b\'{"status":"ready"}\'; '
+        "sys.stdout.buffer.write(len(payload).to_bytes(4, 'big') + payload); "
+        "sys.stdout.buffer.flush(); "
+        "sys.stdin.buffer.read()"
+    )
+    entrypoint_json = json.dumps(["python3", "-B", "-u", "-c", entrypoint])
+    return f"FROM {base_image}\nENTRYPOINT {entrypoint_json}\n"
+
+
+async def ensure_docker_worker_image(
+    runtime: Path,
+    tag: str,
+    dockerfile: str,
+    deadline: float,
+    /,
+    *,
+    rebuild: bool = False,
+) -> str:
+    """Return the pinned ID of a local Docker worker image, building it if absent.
+
+    Parameters
+    ----------
+    runtime : Path
+        Absolute path to the worker-selected Docker executable.
+    tag : str
+        Local image tag (without whitespace or leading hyphen) to inspect or build.
+    dockerfile : str
+        Nonempty Dockerfile text used when building the local image.
+    deadline : float
+        Finite absolute deadline on the running event loop's clock.
+    rebuild : bool, default=False
+        If True, always rebuild ``tag`` instead of reusing a valid local image.
+
+    Returns
+    -------
+    str
+        Full lowercase SHA-256 image ID verified by ``inspect_docker_image``.
+
+    Raises
+    ------
+    TypeError
+        If an argument has an incorrect runtime type.
+    ValueError
+        If the executable path, tag, Dockerfile, deadline, or resulting image
+        metadata is invalid.
+    TimeoutError
+        If inspection or build exhausts ``deadline``.
+    subprocess.CalledProcessError
+        If ``docker image build`` or post-build inspection exits unsuccessfully.
+    OSError
+        If the temporary build context or Docker subprocess cannot be opened.
+
+    Notes
+    -----
+    When ``rebuild`` is False and a valid local Linux image without declared
+    volumes already exists at ``tag``, no build runs. Container launches still
+    enforce ``--pull=never`` using the returned pinned image ID.
+
+    Node usage scope: Worker - Provisions and validates the local Docker worker image.
+    """
+    validate_declared_types(runtime, expected_type=Path, field="runtime")
+    validate_declared_types(tag, expected_type=str, field="tag")
+    validate_declared_types(dockerfile, expected_type=str, field="dockerfile")
+    validate_declared_types(deadline, expected_type=float, field="deadline")
+    validate_declared_types(rebuild, expected_type=bool, field="rebuild")
+
+    if not runtime.is_absolute() or runtime.name not in ("docker", "docker.exe"):
+        raise ValueError("runtime must be an absolute Docker executable path.")
+    if not tag or tag.startswith("-") or any(ch.isspace() for ch in tag):
+        raise ValueError("tag must be a nonempty image tag without whitespace or leading hyphen.")
+    if not dockerfile.strip():
+        raise ValueError("dockerfile must be nonempty.")
+
+    if not rebuild:
+        try:
+            return await inspect_docker_image(runtime, tag, deadline)
+        except CalledProcessError:
+            pass
+
+    # Stage an isolated build context containing only the Dockerfile, then verify the built image.
+    with TemporaryDirectory(prefix="cocoonet-oci-build-") as context_dir:
+        (Path(context_dir) / "Dockerfile").write_text(dockerfile, encoding="utf-8")
+        await run_oci_control_command((str(runtime), "image", "build", "--tag", tag, context_dir), deadline)
+    return await inspect_docker_image(runtime, tag, deadline)
 
 
 @validate_args
