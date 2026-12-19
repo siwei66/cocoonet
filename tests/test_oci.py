@@ -6,8 +6,9 @@ import os
 import re
 import shutil
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import suppress
+from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 from subprocess import CalledProcessError
@@ -19,6 +20,70 @@ import pytest
 
 from cocoonet import _oci
 from cocoonet._contracts.execution import BoundaryPolicy, ExecutionTrustMode, ModelExecutionBoundary
+
+
+@dataclass(frozen=True, slots=True)
+class _DockerWorkerEnvironment:
+    """Provisioned Docker runtime, image IDs, and seccomp profile for live tests."""
+
+    runtime: Path
+    image_id: str
+    ready_image_id: str
+    seccomp_profile: Path
+    seccomp_sha256: str
+
+
+@pytest.fixture(scope="session")
+def docker_worker_environment() -> Iterator[_DockerWorkerEnvironment]:
+    """Start Docker and provision the default local worker image when host prerequisites exist."""
+    try:
+        runtime = _oci.resolve_oci_runtime("docker")
+    except FileNotFoundError:
+        pytest.skip("Docker executable is not installed on the host search path.")
+    if os.name == "nt" and shutil.which("wsl.exe") is None:
+        pytest.skip("WSL is not available for Docker on Windows.")
+
+    image_override = os.environ.get("COCOONET_TEST_DOCKER_IMAGE_ID")
+    ready_override = os.environ.get("COCOONET_TEST_DOCKER_READY_IMAGE_ID")
+    profile_override = os.environ.get("COCOONET_TEST_DOCKER_SECCOMP_PROFILE")
+    sha256_override = os.environ.get("COCOONET_TEST_DOCKER_SECCOMP_SHA256")
+
+    async def provision() -> tuple[str, str]:
+        """Ensure Docker is running and return pinned image IDs for live tests."""
+        loop = asyncio.get_running_loop()
+        try:
+            await _oci.ensure_docker_runtime_ready(runtime, loop.time() + 60.0)
+        except RuntimeError as error:
+            if "no user-launchable startup command" in str(error):
+                pytest.skip(str(error))
+            raise
+        if image_override and ready_override:
+            return image_override, ready_override
+        default_id = await _oci.ensure_docker_worker_image(
+            runtime,
+            "cocoonet-test-worker:latest",
+            _oci.build_default_worker_dockerfile(),
+            loop.time() + 180.0,
+        )
+        return image_override or default_id, ready_override or default_id
+
+    image_id, ready_image_id = asyncio.run(provision())
+    # Stage the bundled seccomp profile for the session unless explicit overrides are supplied.
+    with TemporaryDirectory(prefix="cocoonet-test-seccomp-") as temp_dir:
+        if profile_override and sha256_override:
+            seccomp_profile = Path(profile_override)
+            seccomp_sha256 = sha256_override
+        else:
+            profile_bytes, seccomp_sha256 = _oci.default_docker_seccomp_profile()
+            seccomp_profile = Path(temp_dir) / "seccomp.json"
+            seccomp_profile.write_bytes(profile_bytes)
+        yield _DockerWorkerEnvironment(
+            runtime=runtime,
+            image_id=image_id,
+            ready_image_id=ready_image_id,
+            seccomp_profile=seccomp_profile,
+            seccomp_sha256=seccomp_sha256,
+        )
 
 
 @pytest.mark.parametrize("runtime", ["docker", "podman"])
@@ -433,12 +498,12 @@ def test_inspect_docker_image_rejects_invalid_arguments(runtime: Path, image: st
     asyncio.run(exercise())
 
 
-def test_inspect_docker_image_returns_the_id_of_a_local_worker_image() -> None:
+def test_inspect_docker_image_returns_the_id_of_a_local_worker_image(
+    docker_worker_environment: _DockerWorkerEnvironment,
+) -> None:
     """Inspect a real worker image provisioned in the test Docker engine."""
-    image_id = os.environ.get("COCOONET_TEST_DOCKER_IMAGE_ID")
-    if not image_id:
-        pytest.skip("Set COCOONET_TEST_DOCKER_IMAGE_ID to a local Linux image ID with no declared volumes.")
-    runtime = _oci.resolve_oci_runtime("docker")
+    runtime = docker_worker_environment.runtime
+    image_id = docker_worker_environment.image_id
 
     async def exercise(expected_id: str) -> None:
         """Check the inspected ID against the provisioned image ID."""
@@ -641,12 +706,12 @@ def test_remove_docker_container_rejects_invalid_identifiers(runtime: Path, cont
     asyncio.run(exercise())
 
 
-def test_remove_docker_container_is_repeatable_for_an_owned_container() -> None:
-    """Remove only a disposable container created by this opt-in integration test."""
-    image_id = os.environ.get("COCOONET_TEST_DOCKER_IMAGE_ID")
-    if not image_id:
-        pytest.skip("Set COCOONET_TEST_DOCKER_IMAGE_ID to a local Linux image ID with no declared volumes.")
-    runtime = _oci.resolve_oci_runtime("docker")
+def test_remove_docker_container_is_repeatable_for_an_owned_container(
+    docker_worker_environment: _DockerWorkerEnvironment,
+) -> None:
+    """Remove only a disposable container created by this integration test."""
+    runtime = docker_worker_environment.runtime
+    image_id = docker_worker_environment.image_id
 
     async def exercise(worker_image_id: str) -> None:
         """Create a stopped container, remove it twice, and verify absence."""
@@ -701,12 +766,12 @@ def test_find_docker_container_by_owner_rejects_invalid_inputs(runtime: Path, ow
     asyncio.run(exercise())
 
 
-def test_find_docker_container_by_owner_finds_only_the_labeled_container() -> None:
+def test_find_docker_container_by_owner_finds_only_the_labeled_container(
+    docker_worker_environment: _DockerWorkerEnvironment,
+) -> None:
     """Resolve the label of one stopped, disposable container."""
-    image_id = os.environ.get("COCOONET_TEST_DOCKER_IMAGE_ID")
-    if not image_id:
-        pytest.skip("Set COCOONET_TEST_DOCKER_IMAGE_ID to a local Linux image ID with no declared volumes.")
-    runtime = _oci.resolve_oci_runtime("docker")
+    runtime = docker_worker_environment.runtime
+    image_id = docker_worker_environment.image_id
 
     async def exercise(worker_image_id: str) -> None:
         """Check lookup before and after creating the labeled container."""
@@ -766,12 +831,12 @@ def test_create_docker_container_rejects_unpinned_identity(image_id: str, owner_
     asyncio.run(exercise())
 
 
-def test_create_docker_container_records_ownership_before_start() -> None:
-    """Create and remove one stopped, disposable container on an opt-in Docker engine."""
-    image_id = os.environ.get("COCOONET_TEST_DOCKER_IMAGE_ID")
-    if not image_id:
-        pytest.skip("Set COCOONET_TEST_DOCKER_IMAGE_ID to a local Linux image ID with no declared volumes.")
-    runtime = _oci.resolve_oci_runtime("docker")
+def test_create_docker_container_records_ownership_before_start(
+    docker_worker_environment: _DockerWorkerEnvironment,
+) -> None:
+    """Create and remove one stopped, disposable container on a Docker engine."""
+    runtime = docker_worker_environment.runtime
+    image_id = docker_worker_environment.image_id
 
     async def exercise(worker_image_id: str) -> None:
         """Verify the created state and recover by label if the create reply fails."""
@@ -832,15 +897,16 @@ def test_start_docker_container_rejects_invalid_identity(container_id: str, owne
     asyncio.run(exercise())
 
 
-def test_start_docker_container_waits_for_ready_worker() -> None:
-    """Attach to an opt-in worker image that implements the readiness handshake."""
-    image_id = os.environ.get("COCOONET_TEST_DOCKER_READY_IMAGE_ID")
-    profile_path = os.environ.get("COCOONET_TEST_DOCKER_SECCOMP_PROFILE")
-    expected_sha256 = os.environ.get("COCOONET_TEST_DOCKER_SECCOMP_SHA256")
-    if not image_id or not profile_path or not expected_sha256:
-        pytest.skip("Set the Docker ready image ID, seccomp profile path, and approved SHA-256.")
-    runtime = _oci.resolve_oci_runtime("docker")
-    profile_bytes = _oci.read_approved_docker_seccomp_profile(Path(profile_path), expected_sha256)
+def test_start_docker_container_waits_for_ready_worker(
+    docker_worker_environment: _DockerWorkerEnvironment,
+) -> None:
+    """Attach to a worker image that implements the readiness handshake."""
+    runtime = docker_worker_environment.runtime
+    image_id = docker_worker_environment.ready_image_id
+    profile_bytes = _oci.read_approved_docker_seccomp_profile(
+        docker_worker_environment.seccomp_profile,
+        docker_worker_environment.seccomp_sha256,
+    )
 
     async def exercise(worker_image_id: str) -> None:
         """Create, start, and remove only this test's labeled container."""
@@ -1013,12 +1079,13 @@ def test_close_docker_session_reaps_attachment_when_removal_times_out() -> None:
 
 
 @pytest.mark.parametrize("recorded_id", [False, True])
-def test_close_docker_session_removes_owned_container(recorded_id: bool) -> None:
+def test_close_docker_session_removes_owned_container(
+    recorded_id: bool,
+    docker_worker_environment: _DockerWorkerEnvironment,
+) -> None:
     """Remove a disposable stopped container by known ID or ownership lookup."""
-    image_id = os.environ.get("COCOONET_TEST_DOCKER_IMAGE_ID")
-    if not image_id:
-        pytest.skip("Set COCOONET_TEST_DOCKER_IMAGE_ID to a local Linux image ID with no declared volumes.")
-    runtime = _oci.resolve_oci_runtime("docker")
+    runtime = docker_worker_environment.runtime
+    image_id = docker_worker_environment.image_id
 
     async def exercise(worker_image_id: str) -> None:
         """Create only this test's labeled container and verify its removal."""
@@ -1084,15 +1151,16 @@ def test_open_docker_session_rejects_invalid_budgets(
     asyncio.run(exercise())
 
 
-def test_open_docker_session_returns_ready_attachment() -> None:
-    """Open and close one session on an opt-in Docker engine."""
-    image_id = os.environ.get("COCOONET_TEST_DOCKER_READY_IMAGE_ID")
-    profile_path = os.environ.get("COCOONET_TEST_DOCKER_SECCOMP_PROFILE")
-    expected_sha256 = os.environ.get("COCOONET_TEST_DOCKER_SECCOMP_SHA256")
-    if not image_id or not profile_path or not expected_sha256:
-        pytest.skip("Set the Docker ready image ID, seccomp profile path, and approved SHA-256.")
-    runtime = _oci.resolve_oci_runtime("docker")
-    profile_bytes = _oci.read_approved_docker_seccomp_profile(Path(profile_path), expected_sha256)
+def test_open_docker_session_returns_ready_attachment(
+    docker_worker_environment: _DockerWorkerEnvironment,
+) -> None:
+    """Open and close one session on a Docker engine."""
+    runtime = docker_worker_environment.runtime
+    image_id = docker_worker_environment.ready_image_id
+    profile_bytes = _oci.read_approved_docker_seccomp_profile(
+        docker_worker_environment.seccomp_profile,
+        docker_worker_environment.seccomp_sha256,
+    )
 
     async def exercise(worker_image_id: str) -> None:
         """Verify that the ready attachment belongs to the created container."""
@@ -1156,14 +1224,14 @@ def test_oci_container_backend_rejects_invocation_before_start() -> None:
     asyncio.run(exercise())
 
 
-def test_oci_container_backend_starts_and_closes_owned_session() -> None:
-    """Start and close a single disposable session on an opt-in Docker engine."""
-    image_id = os.environ.get("COCOONET_TEST_DOCKER_READY_IMAGE_ID")
-    profile_path = os.environ.get("COCOONET_TEST_DOCKER_SECCOMP_PROFILE")
-    expected_sha256 = os.environ.get("COCOONET_TEST_DOCKER_SECCOMP_SHA256")
-    if not image_id or not profile_path or not expected_sha256:
-        pytest.skip("Set the Docker ready image ID, seccomp profile path, and approved SHA-256.")
-    runtime = _oci.resolve_oci_runtime("docker")
+def test_oci_container_backend_starts_and_closes_owned_session(
+    docker_worker_environment: _DockerWorkerEnvironment,
+) -> None:
+    """Start and close a single disposable session on a Docker engine."""
+    runtime = docker_worker_environment.runtime
+    image_id = docker_worker_environment.ready_image_id
+    profile_path = docker_worker_environment.seccomp_profile
+    expected_sha256 = docker_worker_environment.seccomp_sha256
 
     async def exercise(worker_image_id: str, approved_profile: Path, approved_sha256: str) -> None:
         """Verify ownership during startup and absence after repeated close."""
