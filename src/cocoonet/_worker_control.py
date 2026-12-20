@@ -7,13 +7,18 @@ from time import time_ns
 from typing import Literal
 
 from cocoonet._contracts.failure import TraceContext
-from cocoonet._contracts.identity import WorkerId
+from cocoonet._contracts.identity import AttemptId, WorkerId
 from cocoonet._contracts.state import StopDisposition, StopReason, StopStatus
 from cocoonet._storage.logging import LogChannel, StructuredLogRecord, append_worker_log
 from cocoonet._storage.metadata import NodeRole
 from cocoonet._storage.paths import WorkerStorageLayout
 from cocoonet._type_validation import validate_args
-from cocoonet._worker_resources import WorkerResourceMonitor, enforce_worker_resource_limits, start_worker_attempt
+from cocoonet._worker_resources import (
+    WorkerResourceMonitor,
+    enforce_worker_resource_limits,
+    reserve_worker_attempt_cpus,
+    start_worker_attempt,
+)
 
 
 class WorkerControl:
@@ -532,7 +537,8 @@ async def run_worker_attempt[Result](
     run_attempt: Callable[[], Awaitable[Result]],
     close_boundary: Callable[[], Awaitable[None]],
     *,
-    reserved_cpus: int,
+    reservations: dict[AttemptId, int],
+    attempt_id: AttemptId,
     requested_cpus: int,
     poll_interval_s: float,
 ) -> tuple[Result | None, tuple[Literal["memory", "disk"], ...]]:
@@ -548,8 +554,10 @@ async def run_worker_attempt[Result](
         Operation on the started boundary that supports cancellation.
     close_boundary : callable
         Boundary shutdown operation that can recover partial startup or shutdown.
-    reserved_cpus : int
-        Logical CPUs reserved by other active attempts.
+    reservations : dict
+        Worker-owned map of pending and active CPU reservations.
+    attempt_id : AttemptId
+        Identifier used to reserve CPUs for this attempt.
     requested_cpus : int
         Positive logical CPU quota for this attempt.
     poll_interval_s : float
@@ -566,18 +574,22 @@ async def run_worker_attempt[Result](
     TypeError
         If an argument has an incorrect runtime type.
     ValueError
-        If the watchdog interval, reserves, CPU quota, or measurements are invalid.
+        If an attempt is already reserved or the watchdog interval, reserves,
+        CPU quota, or measurements are invalid.
     RuntimeError
         If the worker lacks headroom for the attempt.
 
     Notes
     -----
-    The caller serializes admission and owns reservation updates. Callback
-    errors propagate. If an attempt fails after startup begins, cleanup
-    runs before the original error propagates, with any cleanup error noted.
+    Share one reservation map among attempts on the worker supervisor's
+    event loop. This call owns the entry until admission is rejected or
+    shutdown succeeds. If shutdown fails, the caller retains the entry
+    until it confirms cleanup. Callback errors propagate. Cleanup errors
+    during exception handling are attached to the original error.
 
     Node usage scope: Worker - Owns the execution boundary lifetime for one admitted attempt.
     """
+    reserved_cpus = reserve_worker_attempt_cpus(reservations, attempt_id, requested_cpus)
     startup_entered = False
 
     async def start_accepted_attempt(cpu_limit: int) -> None:
@@ -586,23 +598,29 @@ async def run_worker_attempt[Result](
         startup_entered = True
         await start_attempt(cpu_limit)
 
-    # Admission rejection leaves the boundary untouched. Once startup begins,
-    # even a partially opened boundary belongs to this attempt.
+    async def close_attempt_boundary() -> None:
+        """Release the reservation after the boundary closes."""
+        await close_boundary()
+        del reservations[attempt_id]
+
+    # Keep the quota charged until startup is ruled out or shutdown succeeds.
     try:
         await start_worker_attempt(
             monitor, start_accepted_attempt, reserved_cpus=reserved_cpus, requested_cpus=requested_cpus
         )
         result, exhausted = await run_supervised_attempt(
-            run_attempt, monitor, close_boundary, poll_interval_s=poll_interval_s
+            run_attempt, monitor, close_attempt_boundary, poll_interval_s=poll_interval_s
         )
     except BaseException as attempt_error:
-        if startup_entered:
+        if not startup_entered:
+            del reservations[attempt_id]
+        elif attempt_id in reservations:
             try:
-                await close_boundary()
+                await close_attempt_boundary()
             except Exception as cleanup_error:
                 attempt_error.add_note(f"Worker attempt cleanup failed: {cleanup_error!r}")
         raise
 
     if not exhausted:
-        await close_boundary()
+        await close_attempt_boundary()
     return result, exhausted

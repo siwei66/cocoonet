@@ -8,7 +8,7 @@ import pytest
 
 from cocoonet import _oci, _worker_control, _worker_resources
 from cocoonet._contracts.failure import TraceContext
-from cocoonet._contracts.identity import WorkerId
+from cocoonet._contracts.identity import AttemptId, WorkerId
 from cocoonet._contracts.state import StopDisposition, StopReason, StopStatus
 from cocoonet._storage.logging import LogChannel, decode_structured_log_record
 from cocoonet._storage.metadata import NodeRole
@@ -352,14 +352,18 @@ def test_run_supervised_attempt_returns_reply_or_exhausted_resources(reply_ready
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize("payload", [b"reply", b"\xff", None])
-def test_run_worker_attempt_owns_admitted_boundary(payload: bytes | None) -> None:
-    """Close the stream after success or failure and leave rejected startup untouched."""
+@pytest.mark.parametrize(
+    ("payload", "close_fails"), [(b"reply", False), (b"\xff", False), (None, False), (b"reply", True)]
+)
+def test_run_worker_attempt_owns_admitted_boundary(payload: bytes | None, close_fails: bool) -> None:
+    """Keep CPUs reserved until admission is rejected or the stream closes."""
     monitor = _worker_resources.WorkerResourceMonitor(
         disk_path=Path(__file__).resolve().parent,
         memory_reserve_pct=100.0 if payload is None else 1.0,
         disk_reserve_pct=1.0,
     )
+    attempt_id = AttemptId("attempt")
+    reservations: dict[AttemptId, int] = {}
     stream: BytesIO | None = None
 
     async def start(cpu_limit: int) -> None:
@@ -367,6 +371,7 @@ def test_run_worker_attempt_owns_admitted_boundary(payload: bytes | None) -> Non
         nonlocal stream
         assert payload is not None
         assert cpu_limit == 1
+        assert reservations == {attempt_id: 1}
         stream = BytesIO(payload)
 
     async def read() -> str:
@@ -377,15 +382,36 @@ def test_run_worker_attempt_owns_admitted_boundary(payload: bytes | None) -> Non
     async def close() -> None:
         """Close the stream opened by this attempt."""
         assert stream is not None and not stream.closed
-        stream.close()
+        assert reservations == {attempt_id: 1}
+        if close_fails:
+            with stream.getbuffer():
+                stream.close()
+        else:
+            stream.close()
 
     attempt = _worker_control.run_worker_attempt(
-        monitor, start, read, close, reserved_cpus=0, requested_cpus=1, poll_interval_s=60.0
+        monitor,
+        start,
+        read,
+        close,
+        reservations=reservations,
+        attempt_id=attempt_id,
+        requested_cpus=1,
+        poll_interval_s=60.0,
     )
     if payload is None:
         with pytest.raises(RuntimeError, match="Worker RAM reserve leaves no headroom"):
             asyncio.run(attempt)
         assert stream is None
+        assert reservations == {}
+        return
+
+    if close_fails:
+        with pytest.raises(BufferError):
+            asyncio.run(attempt)
+        assert stream is not None and not stream.closed
+        assert reservations == {attempt_id: 1}
+        stream.close()
         return
 
     if payload == b"\xff":
@@ -394,3 +420,4 @@ def test_run_worker_attempt_owns_admitted_boundary(payload: bytes | None) -> Non
     else:
         assert asyncio.run(attempt) == ("reply", ())
     assert stream is not None and stream.closed
+    assert reservations == {}

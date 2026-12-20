@@ -9,6 +9,7 @@ import pytest
 from psutil import Process, virtual_memory
 
 from cocoonet import _worker_resources
+from cocoonet._contracts.identity import AttemptId
 
 
 @pytest.mark.parametrize(
@@ -160,3 +161,20 @@ def test_watch_worker_resource_reserves_returns_when_attempt_already_finished() 
         assert await _worker_resources.watch_worker_resource_reserves(monitor, finished, poll_interval_s=60.0) == ()
 
     asyncio.run(exercise())
+
+
+def test_reserve_worker_attempt_cpus_counts_earlier_reservations() -> None:
+    """Expose pending reservations to later requests and preserve the map on rejection."""
+    first = AttemptId("first")
+    second = AttemptId("second")
+    reservations: dict[AttemptId, int] = {}
+
+    assert _worker_resources.reserve_worker_attempt_cpus(reservations, first, 2) == 0
+    assert _worker_resources.reserve_worker_attempt_cpus(reservations, second, 3) == 2
+
+    with pytest.raises(ValueError, match="already has a CPU reservation"):
+        _worker_resources.reserve_worker_attempt_cpus(reservations, first, 4)
+    with pytest.raises(ValueError, match="requested_cpus must be positive"):
+        _worker_resources.reserve_worker_attempt_cpus(reservations, AttemptId("third"), 0)
+
+    assert reservations == {first: 2, second: 3}

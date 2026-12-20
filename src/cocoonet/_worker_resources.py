@@ -12,6 +12,7 @@ from typing import Literal
 
 from psutil import Process, virtual_memory
 
+from cocoonet._contracts.identity import AttemptId
 from cocoonet._type_validation import validate_args
 
 
@@ -432,3 +433,51 @@ async def start_worker_attempt(
         disk_headroom=disk[2],
     )
     await start_attempt(requested_cpus)
+
+
+@validate_args
+def reserve_worker_attempt_cpus(
+    reservations: dict[AttemptId, int],
+    attempt_id: AttemptId,
+    requested_cpus: int,
+) -> int:
+    """Record a pending CPU reservation and return the previous total.
+
+    Parameters
+    ----------
+    reservations : dict
+        Worker-owned map from attempt identifiers to reserved logical CPUs.
+    attempt_id : AttemptId
+        Identifier of the attempt entering admission.
+    requested_cpus : int
+        Positive logical CPU quota requested by this attempt.
+
+    Returns
+    -------
+    int
+        Total logical CPUs already reserved before this request. Pass this
+        value to the live headroom check for the new attempt.
+
+    Raises
+    ------
+    TypeError
+        If an argument has an incorrect runtime type.
+    ValueError
+        If the request is nonpositive or the attempt already has a reservation.
+
+    Notes
+    -----
+    Use one reservation map per worker on its supervisor event loop. Record
+    the request before awaiting admission so later requests see it. The
+    caller removes the entry after admission rejection or confirmed shutdown.
+
+    Node usage scope: Worker - Accounts for CPU quotas during attempt admission and execution.
+    """
+    if requested_cpus < 1:
+        raise ValueError("requested_cpus must be positive.")
+    if attempt_id in reservations:
+        raise ValueError("The attempt already has a CPU reservation.")
+
+    reserved_cpus = sum(reservations.values())
+    reservations[attempt_id] = requested_cpus
+    return reserved_cpus
