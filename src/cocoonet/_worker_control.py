@@ -13,7 +13,7 @@ from cocoonet._storage.logging import LogChannel, StructuredLogRecord, append_wo
 from cocoonet._storage.metadata import NodeRole
 from cocoonet._storage.paths import WorkerStorageLayout
 from cocoonet._type_validation import validate_args
-from cocoonet._worker_resources import WorkerResourceMonitor, enforce_worker_resource_limits
+from cocoonet._worker_resources import WorkerResourceMonitor, enforce_worker_resource_limits, start_worker_attempt
 
 
 class WorkerControl:
@@ -523,3 +523,86 @@ async def run_supervised_attempt[Result](
         if not attempt.done():
             attempt.cancel()
         await gather(attempt, return_exceptions=True)
+
+
+@validate_args
+async def run_worker_attempt[Result](
+    monitor: WorkerResourceMonitor,
+    start_attempt: Callable[[int], Awaitable[None]],
+    run_attempt: Callable[[], Awaitable[Result]],
+    close_boundary: Callable[[], Awaitable[None]],
+    *,
+    reserved_cpus: int,
+    requested_cpus: int,
+    poll_interval_s: float,
+) -> tuple[Result | None, tuple[Literal["memory", "disk"], ...]]:
+    """Admit, run, and close one supervised worker attempt.
+
+    Parameters
+    ----------
+    monitor : WorkerResourceMonitor
+        Configuration and reader for fresh resource measurements.
+    start_attempt : callable
+        Boundary startup operation that applies the admitted logical CPU quota.
+    run_attempt : callable
+        Operation on the started boundary that supports cancellation.
+    close_boundary : callable
+        Boundary shutdown operation that can recover partial startup or shutdown.
+    reserved_cpus : int
+        Logical CPUs reserved by other active attempts.
+    requested_cpus : int
+        Positive logical CPU quota for this attempt.
+    poll_interval_s : float
+        Positive finite delay in seconds between watchdog observations.
+
+    Returns
+    -------
+    tuple
+        The attempt result and an empty resource tuple on completion, or
+        None and the exhausted resources after reserve-triggered shutdown.
+
+    Raises
+    ------
+    TypeError
+        If an argument has an incorrect runtime type.
+    ValueError
+        If the watchdog interval, reserves, CPU quota, or measurements are invalid.
+    RuntimeError
+        If the worker lacks headroom for the attempt.
+
+    Notes
+    -----
+    The caller serializes admission and owns reservation updates. Callback
+    errors propagate. If an attempt fails after startup begins, cleanup
+    runs before the original error propagates, with any cleanup error noted.
+
+    Node usage scope: Worker - Owns the execution boundary lifetime for one admitted attempt.
+    """
+    startup_entered = False
+
+    async def start_accepted_attempt(cpu_limit: int) -> None:
+        """Take ownership of cleanup before entering startup."""
+        nonlocal startup_entered
+        startup_entered = True
+        await start_attempt(cpu_limit)
+
+    # Admission rejection leaves the boundary untouched. Once startup begins,
+    # even a partially opened boundary belongs to this attempt.
+    try:
+        await start_worker_attempt(
+            monitor, start_accepted_attempt, reserved_cpus=reserved_cpus, requested_cpus=requested_cpus
+        )
+        result, exhausted = await run_supervised_attempt(
+            run_attempt, monitor, close_boundary, poll_interval_s=poll_interval_s
+        )
+    except BaseException as attempt_error:
+        if startup_entered:
+            try:
+                await close_boundary()
+            except Exception as cleanup_error:
+                attempt_error.add_note(f"Worker attempt cleanup failed: {cleanup_error!r}")
+        raise
+
+    if not exhausted:
+        await close_boundary()
+    return result, exhausted

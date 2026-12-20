@@ -1,6 +1,7 @@
 """Tests for worker cooperative stop state."""
 
 import asyncio
+from io import BytesIO
 from pathlib import Path
 
 import pytest
@@ -349,3 +350,47 @@ def test_run_supervised_attempt_returns_reply_or_exhausted_resources(reply_ready
         assert result == expected
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("payload", [b"reply", b"\xff", None])
+def test_run_worker_attempt_owns_admitted_boundary(payload: bytes | None) -> None:
+    """Close the stream after success or failure and leave rejected startup untouched."""
+    monitor = _worker_resources.WorkerResourceMonitor(
+        disk_path=Path(__file__).resolve().parent,
+        memory_reserve_pct=100.0 if payload is None else 1.0,
+        disk_reserve_pct=1.0,
+    )
+    stream: BytesIO | None = None
+
+    async def start(cpu_limit: int) -> None:
+        """Open the stream after admission grants the requested CPU quota."""
+        nonlocal stream
+        assert payload is not None
+        assert cpu_limit == 1
+        stream = BytesIO(payload)
+
+    async def read() -> str:
+        """Decode the result from the open stream."""
+        assert stream is not None
+        return stream.read().decode("ascii")
+
+    async def close() -> None:
+        """Close the stream opened by this attempt."""
+        assert stream is not None and not stream.closed
+        stream.close()
+
+    attempt = _worker_control.run_worker_attempt(
+        monitor, start, read, close, reserved_cpus=0, requested_cpus=1, poll_interval_s=60.0
+    )
+    if payload is None:
+        with pytest.raises(RuntimeError, match="Worker RAM reserve leaves no headroom"):
+            asyncio.run(attempt)
+        assert stream is None
+        return
+
+    if payload == b"\xff":
+        with pytest.raises(UnicodeDecodeError):
+            asyncio.run(attempt)
+    else:
+        assert asyncio.run(attempt) == ("reply", ())
+    assert stream is not None and stream.closed
