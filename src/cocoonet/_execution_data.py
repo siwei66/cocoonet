@@ -11,8 +11,8 @@ from numpy.typing import NDArray
 
 from cocoonet._contracts.data import FoldRecord, SampleRecord
 from cocoonet._contracts.execution import TaskKind
-from cocoonet._contracts.failure import FailureScope
-from cocoonet._contracts.identity import DatasetId, SampleId, ScalarLabel
+from cocoonet._contracts.failure import FailureRecord, FailureScope, TraceContext, validate_failure_record
+from cocoonet._contracts.identity import DatasetId, FailureId, SampleId, ScalarLabel
 from cocoonet._contracts.prediction import (
     ClassificationPredictions,
     RegressionPredictions,
@@ -611,3 +611,62 @@ def classify_execution_failure(
     if kind == "sandbox_violation":
         return FailureScope.FIT_PREDICTION, None
     return FailureScope.WORKER_PROCESS, AttemptStatus.ATTEMPT_FAILED
+
+
+@validate_args
+def build_execution_failure_record(
+    kind: Literal["sandbox_violation", "boundary_crash"],
+    *,
+    failure_id: FailureId,
+    context: TraceContext,
+    exception_type: str,
+    message: str,
+    traceback: str = "",
+) -> tuple[FailureRecord, AttemptStatus | None]:
+    """Build a validated record and status for a confirmed execution failure.
+
+    Parameters
+    ----------
+    kind : {"sandbox_violation", "boundary_crash"}
+        Failure kind established by the worker supervisor.
+    failure_id : FailureId
+        Failure identifier assigned by the caller.
+    context : TraceContext
+        Stage and identities associated with the failure.
+    exception_type : str
+        Exception type or descriptive name supplied by the supervisor.
+    message : str
+        Diagnostic message describing the failure.
+    traceback : str, default=""
+        Complete captured traceback, or empty for a detected failure.
+
+    Returns
+    -------
+    tuple
+        Validated failure record and any immediate attempt status.
+
+    Raises
+    ------
+    TypeError
+        If an argument or record field has an incorrect runtime type.
+    ValueError
+        If the context or diagnostics violate the failure record contract.
+
+    Notes
+    -----
+    The supervisor supplies the diagnostics and owns persistence and any
+    resulting attempt state transition.
+
+    Node usage scope: Worker - Builds failure records from confirmed execution faults.
+    """
+    scope, status = classify_execution_failure(kind)
+    record = FailureRecord(
+        failure_id=failure_id,
+        scope=scope,
+        context=context,
+        exception_type=exception_type,
+        message=message,
+        traceback=traceback,
+    )
+    validate_failure_record(record)
+    return record, status

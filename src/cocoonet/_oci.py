@@ -226,6 +226,7 @@ def build_docker_run_command(
     seccomp_profile: Path,
     scratch_bytes: int,
     shm_bytes: int,
+    cpu_limit: int | None = None,
 ) -> tuple[str, ...]:
     """Build the argument vector for a Linux CPU execution container.
 
@@ -245,6 +246,8 @@ def build_docker_run_command(
         Positive byte limit for the ephemeral scratch mount at /tmp.
     shm_bytes : int
         Positive byte limit for private shared memory at /dev/shm.
+    cpu_limit : int or None, default=None
+        Positive CPU quota in logical CPU units, when supplied.
 
     Returns
     -------
@@ -257,7 +260,7 @@ def build_docker_run_command(
         If an argument has an incorrect runtime type.
     ValueError
         If an executable or profile path is invalid, an image or container
-        name is empty or option-like, or a size limit is nonpositive.
+        name is empty or option-like, or a size limit or CPU quota is nonpositive.
 
     Notes
     -----
@@ -278,7 +281,10 @@ def build_docker_run_command(
         raise ValueError("scratch_bytes must be positive.")
     if shm_bytes < 1:
         raise ValueError("shm_bytes must be positive.")
+    if cpu_limit is not None and cpu_limit < 1:
+        raise ValueError("cpu_limit must be positive.")
 
+    cpu_options = () if cpu_limit is None else (f"--cpus={cpu_limit}",)
     return (
         str(runtime),
         "run",
@@ -292,6 +298,7 @@ def build_docker_run_command(
         f"--security-opt=seccomp={seccomp_profile}",
         "--user=65534:65534",
         "--ipc=private",
+        *cpu_options,
         f"--tmpfs=/tmp:rw,noexec,nosuid,nodev,mode=1777,size={scratch_bytes}",
         f"--shm-size={shm_bytes}b",
         image,
@@ -953,6 +960,7 @@ async def create_docker_container(
     scratch_bytes: int,
     shm_bytes: int,
     deadline: float,
+    cpu_limit: int | None = None,
 ) -> str:
     """Create an owned Linux CPU execution container without starting it.
 
@@ -975,6 +983,8 @@ async def create_docker_container(
         Positive byte limit for private shared memory.
     deadline : float
         Absolute startup deadline on the running event loop's clock.
+    cpu_limit : int or None, default=None
+        Positive CPU quota in logical CPU units, when supplied.
 
     Returns
     -------
@@ -1015,6 +1025,7 @@ async def create_docker_container(
         seccomp_profile=seccomp_profile,
         scratch_bytes=scratch_bytes,
         shm_bytes=shm_bytes,
+        cpu_limit=cpu_limit,
     )
     # Apply the launch options at creation so the owner label exists before startup.
     command = (
@@ -1270,6 +1281,7 @@ async def open_docker_session(
     shm_bytes: int,
     startup_deadline: float,
     cleanup_timeout_s: float,
+    cpu_limit: int | None = None,
 ) -> tuple[str, Process]:
     """Create and start a worker-owned Docker session.
 
@@ -1294,6 +1306,8 @@ async def open_docker_session(
     cleanup_timeout_s : float
         Positive finite budget in seconds for Docker control commands
         during failed-startup cleanup.
+    cpu_limit : int or None, default=None
+        Positive CPU quota in logical CPU units, when supplied.
 
     Returns
     -------
@@ -1350,6 +1364,7 @@ async def open_docker_session(
             scratch_bytes=scratch_bytes,
             shm_bytes=shm_bytes,
             deadline=startup_deadline,
+            cpu_limit=cpu_limit,
         )
         attachment = await start_docker_container(runtime, container_id, owner_token, startup_deadline)
     except BaseException as startup_error:
@@ -1390,13 +1405,15 @@ class OCIContainerBackend:
         Positive payload limit for request and reply frames.
     cleanup_timeout_s : float
         Positive finite budget for Docker control commands during cleanup.
+    cpu_limit : int or None, default=None
+        Positive CPU quota in logical CPU units, when supplied.
 
     Raises
     ------
     TypeError
         If a configuration argument has an incorrect runtime type.
     ValueError
-        If the frame limit or cleanup budget is invalid.
+        If the frame limit, cleanup budget, or CPU quota is invalid.
 
     Notes
     -----
@@ -1420,12 +1437,15 @@ class OCIContainerBackend:
         shm_bytes: int,
         max_frame_bytes: int,
         cleanup_timeout_s: float,
+        cpu_limit: int | None = None,
     ) -> None:
         """Store worker configuration and initialize empty session state."""
         if max_frame_bytes < 1:
             raise ValueError("max_frame_bytes must be positive.")
         if not isfinite(cleanup_timeout_s) or cleanup_timeout_s <= 0.0:
             raise ValueError("cleanup_timeout_s must be positive and finite.")
+        if cpu_limit is not None and cpu_limit < 1:
+            raise ValueError("cpu_limit must be positive.")
 
         self._runtime = runtime
         self._image = image
@@ -1436,6 +1456,7 @@ class OCIContainerBackend:
         self._shm_bytes = shm_bytes
         self._max_frame_bytes = max_frame_bytes
         self._cleanup_timeout_s = cleanup_timeout_s
+        self._cpu_limit = cpu_limit
         self._owner_token: str | None = None
         self._container_id: str | None = None
         self._attachment: Process | None = None
@@ -1497,6 +1518,7 @@ class OCIContainerBackend:
                 shm_bytes=self._shm_bytes,
                 startup_deadline=deadline,
                 cleanup_timeout_s=self._cleanup_timeout_s,
+                cpu_limit=self._cpu_limit,
             )
         self._policy = policy
 

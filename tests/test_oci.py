@@ -18,7 +18,7 @@ from uuid import uuid4
 
 import pytest
 
-from cocoonet import _oci
+from cocoonet import _oci, _worker_resources
 from cocoonet._contracts.execution import BoundaryPolicy, ExecutionTrustMode, ModelExecutionBoundary
 
 
@@ -258,10 +258,12 @@ def test_await_oci_ready_rejects_a_nonfinite_deadline() -> None:
     asyncio.run(exercise())
 
 
-def test_build_docker_run_command_declares_cpu_isolation_options() -> None:
+@pytest.mark.parametrize("cpu_limit", [None, 2])
+def test_build_docker_run_command_declares_cpu_isolation_options(cpu_limit: int | None) -> None:
     """Build separate arguments for the executable and isolation options."""
     runtime = Path.cwd() / "tool directory" / "docker"
     profile = Path.cwd() / "worker settings" / "seccomp.json"
+    cpu_options = () if cpu_limit is None else ("--cpus=2",)
 
     assert _oci.build_docker_run_command(
         runtime,
@@ -270,6 +272,7 @@ def test_build_docker_run_command_declares_cpu_isolation_options() -> None:
         seccomp_profile=profile,
         scratch_bytes=8192,
         shm_bytes=4096,
+        cpu_limit=cpu_limit,
     ) == (
         str(runtime),
         "run",
@@ -283,6 +286,7 @@ def test_build_docker_run_command_declares_cpu_isolation_options() -> None:
         f"--security-opt=seccomp={profile}",
         "--user=65534:65534",
         "--ipc=private",
+        *cpu_options,
         "--tmpfs=/tmp:rw,noexec,nosuid,nodev,mode=1777,size=8192",
         "--shm-size=4096b",
         "cocoonet-worker:local",
@@ -301,6 +305,8 @@ def test_build_docker_run_command_declares_cpu_isolation_options() -> None:
         ("seccomp_profile", Path("seccomp.json")),
         ("scratch_bytes", 0),
         ("shm_bytes", 0),
+        ("cpu_limit", 0),
+        ("cpu_limit", -1),
     ],
 )
 def test_build_docker_run_command_rejects_invalid_settings(field: str, value: object) -> None:
@@ -803,18 +809,21 @@ def test_find_docker_container_by_owner_finds_only_the_labeled_container(
 
 
 @pytest.mark.parametrize(
-    ("image_id", "owner_token", "message"),
+    ("image_id", "owner_token", "cpu_limit", "message"),
     [
-        ("cocoonet-worker:local", "a" * 32, "image_id"),
-        ("sha256:" + "a" * 64, "a" * 31, "owner_token"),
+        ("cocoonet-worker:local", "a" * 32, None, "image_id"),
+        ("sha256:" + "a" * 64, "a" * 31, None, "owner_token"),
+        ("sha256:" + "a" * 64, "a" * 32, 0, "cpu_limit"),
     ],
-    ids=["unpinned_image_tag", "short_owner_token"],
+    ids=["unpinned_image_tag", "short_owner_token", "nonpositive_cpu_quota"],
 )
-def test_create_docker_container_rejects_unpinned_identity(image_id: str, owner_token: str, message: str) -> None:
-    """Reject an image tag or invalid owner token before contacting Docker."""
+def test_create_docker_container_rejects_invalid_settings(
+    image_id: str, owner_token: str, cpu_limit: int | None, message: str
+) -> None:
+    """Reject invalid identity or CPU quota before contacting Docker."""
 
     async def exercise() -> None:
-        """Validate identity while sufficient startup time remains."""
+        """Validate settings while sufficient startup time remains."""
         deadline = asyncio.get_running_loop().time() + 10.0
         with pytest.raises(ValueError, match=message):
             await _oci.create_docker_container(
@@ -826,6 +835,7 @@ def test_create_docker_container_rejects_unpinned_identity(image_id: str, owner_
                 scratch_bytes=8192,
                 shm_bytes=4096,
                 deadline=deadline,
+                cpu_limit=cpu_limit,
             )
 
     asyncio.run(exercise())
@@ -860,14 +870,21 @@ def test_create_docker_container_records_ownership_before_start(
                     scratch_bytes=8192,
                     shm_bytes=4096,
                     deadline=deadline,
+                    cpu_limit=1,
                 )
 
             assert await _oci.find_docker_container_by_owner(runtime, owner_token, loop.time() + 10.0) == container_id
-            state = await _oci.run_oci_control_command(
-                (str(runtime), "container", "inspect", "--format={{.State.Status}}", container_id),
+            details = await _oci.run_oci_control_command(
+                (
+                    str(runtime),
+                    "container",
+                    "inspect",
+                    "--format={{.State.Status}} {{.HostConfig.NanoCpus}}",
+                    container_id,
+                ),
                 loop.time() + 10.0,
             )
-            assert state.strip() == b"created"
+            assert details.strip() == b"created 1000000000"
         finally:
             if container_id is None:
                 container_id = await _oci.find_docker_container_by_owner(runtime, owner_token, loop.time() + 10.0)
@@ -1184,10 +1201,16 @@ def test_open_docker_session_returns_ready_attachment(
                     shm_bytes=4096,
                     startup_deadline=deadline,
                     cleanup_timeout_s=10.0,
+                    cpu_limit=1,
                 )
 
             assert attachment.returncode is None
             assert await _oci.find_docker_container_by_owner(runtime, owner_token, loop.time() + 10.0) == container_id
+            quota = await _oci.run_oci_control_command(
+                (str(runtime), "container", "inspect", "--format={{.HostConfig.NanoCpus}}", container_id),
+                loop.time() + 10.0,
+            )
+            assert quota.strip() == b"1000000000"
         finally:
             await _oci.close_docker_session(
                 runtime,
@@ -1224,6 +1247,23 @@ def test_oci_container_backend_rejects_invocation_before_start() -> None:
     asyncio.run(exercise())
 
 
+def test_oci_container_backend_rejects_nonpositive_cpu_quota() -> None:
+    """Reject an invalid worker CPU quota before starting a session."""
+    with pytest.raises(ValueError, match="cpu_limit"):
+        _oci.OCIContainerBackend(
+            runtime=Path.cwd() / "docker",
+            image="cocoonet-worker:local",
+            seccomp_profile=Path.cwd() / "seccomp.json",
+            seccomp_sha256="a" * 64,
+            staging_dir=Path.cwd(),
+            scratch_bytes=8192,
+            shm_bytes=4096,
+            max_frame_bytes=4096,
+            cleanup_timeout_s=10.0,
+            cpu_limit=0,
+        )
+
+
 def test_oci_container_backend_starts_and_closes_owned_session(
     docker_worker_environment: _DockerWorkerEnvironment,
 ) -> None:
@@ -1246,6 +1286,7 @@ def test_oci_container_backend_starts_and_closes_owned_session(
                 shm_bytes=4096,
                 max_frame_bytes=4096,
                 cleanup_timeout_s=10.0,
+                cpu_limit=1,
             )
             policy = BoundaryPolicy(trust_mode=ExecutionTrustMode.DECLARATIVE, startup_timeout_s=10.0)
             try:
@@ -1256,6 +1297,18 @@ def test_oci_container_backend_starts_and_closes_owned_session(
                 assert container_id is not None
                 deadline = asyncio.get_running_loop().time() + 10.0
                 assert await _oci.find_docker_container_by_owner(runtime, owner_token, deadline) == container_id
+                quota = await _oci.run_oci_control_command(
+                    (str(runtime), "container", "inspect", "--format={{.HostConfig.NanoCpus}}", container_id),
+                    deadline,
+                )
+                assert quota.strip() == b"1000000000"
+                monitor = _worker_resources.WorkerResourceMonitor(
+                    disk_path=Path(staging_dir), memory_reserve_pct=100.0, disk_reserve_pct=100.0
+                )
+                exhausted = await _worker_resources.enforce_worker_resource_limits(
+                    monitor, asyncio.Event(), backend.close, poll_interval_s=60.0
+                )
+                assert exhausted == ("memory", "disk")
             finally:
                 await backend.close()
 
@@ -1264,3 +1317,38 @@ def test_oci_container_backend_starts_and_closes_owned_session(
             assert await _oci.find_docker_container_by_owner(runtime, owner_token, deadline) is None
 
     asyncio.run(exercise(image_id, Path(profile_path), expected_sha256))
+
+
+def test_start_worker_attempt_rejects_exhausted_ram_before_docker_start() -> None:
+    """Reject startup on exhausted RAM before touching the configured Docker backend."""
+    directory = Path(__file__).resolve().parent
+    monitor = _worker_resources.WorkerResourceMonitor(
+        disk_path=directory, memory_reserve_pct=100.0, disk_reserve_pct=20.0
+    )
+    policy = BoundaryPolicy(trust_mode=ExecutionTrustMode.DECLARATIVE, startup_timeout_s=10.0)
+
+    async def start_backend(cpu_limit: int) -> None:
+        """Start the actual backend with the supplied CPU quota."""
+        backend = _oci.OCIContainerBackend(
+            runtime=directory / "docker",
+            image="cocoonet-worker:local",
+            seccomp_profile=directory / "unused-seccomp.json",
+            seccomp_sha256="a" * 64,
+            staging_dir=directory,
+            scratch_bytes=8192,
+            shm_bytes=4096,
+            max_frame_bytes=4096,
+            cleanup_timeout_s=10.0,
+            cpu_limit=cpu_limit,
+        )
+        try:
+            await backend.start(policy)
+        finally:
+            await backend.close()
+
+    async def exercise() -> None:
+        """Check that the admission error precedes OCI preflight."""
+        with pytest.raises(RuntimeError, match="Worker RAM reserve"):
+            await _worker_resources.start_worker_attempt(monitor, start_backend, reserved_cpus=0, requested_cpus=1)
+
+    asyncio.run(exercise())

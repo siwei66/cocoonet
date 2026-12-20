@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 import pyarrow as pa
@@ -11,8 +12,8 @@ import pytest
 from cocoonet import _execution_data
 from cocoonet._contracts.data import FoldRecord, SampleRecord
 from cocoonet._contracts.execution import TaskKind
-from cocoonet._contracts.failure import FailureScope
-from cocoonet._contracts.identity import DatasetId, FoldId, SampleId
+from cocoonet._contracts.failure import FailureScope, TraceContext
+from cocoonet._contracts.identity import AttemptId, DatasetId, FailureId, FoldId, ModelId, ParentId, SampleId, WorkerId
 from cocoonet._contracts.state import AttemptStatus
 from cocoonet._storage.paths import build_worker_storage_layout, worker_dataset_directory
 
@@ -446,3 +447,53 @@ def test_classify_execution_failure_marks_boundary_crash_as_attempt_failed() -> 
         FailureScope.WORKER_PROCESS,
         AttemptStatus.ATTEMPT_FAILED,
     )
+
+
+@pytest.mark.parametrize(
+    ("kind", "scope", "status"),
+    [
+        ("sandbox_violation", FailureScope.FIT_PREDICTION, None),
+        ("boundary_crash", FailureScope.WORKER_PROCESS, AttemptStatus.ATTEMPT_FAILED),
+    ],
+)
+def test_build_execution_failure_record_preserves_context_and_diagnostics(
+    kind: Literal["sandbox_violation", "boundary_crash"], scope: FailureScope, status: AttemptStatus | None
+) -> None:
+    """Build a traceable record for each confirmed failure kind."""
+    context = TraceContext(
+        stage="prediction",
+        parent_id=ParentId("0123456789abcdef"),
+        model_id=ModelId("1"),
+        attempt_id=AttemptId("1"),
+        worker_id=WorkerId("worker"),
+        fold_id=FoldId("2"),
+    )
+
+    record, attempt_status = _execution_data.build_execution_failure_record(
+        kind,
+        failure_id=FailureId("failure-1"),
+        context=context,
+        exception_type="RuntimeError",
+        message="Execution stopped.",
+        traceback="Captured traceback",
+    )
+
+    assert record.scope is scope
+    assert record.failure_id == FailureId("failure-1")
+    assert record.context == context
+    assert record.exception_type == "RuntimeError"
+    assert record.message == "Execution stopped."
+    assert record.traceback == "Captured traceback"
+    assert attempt_status is status
+
+
+def test_build_execution_failure_record_rejects_missing_attempt_context() -> None:
+    """Require attempt identity for a scientific failure record."""
+    with pytest.raises(ValueError, match=r"requires context\.attempt_id"):
+        _execution_data.build_execution_failure_record(
+            "sandbox_violation",
+            failure_id=FailureId("failure-1"),
+            context=TraceContext(stage="prediction"),
+            exception_type="SandboxViolation",
+            message="Execution violated the sandbox policy.",
+        )
