@@ -11,7 +11,9 @@ import pytest
 from cocoonet import _execution_data
 from cocoonet._contracts.data import FoldRecord, SampleRecord
 from cocoonet._contracts.execution import TaskKind
+from cocoonet._contracts.failure import FailureScope
 from cocoonet._contracts.identity import DatasetId, FoldId, SampleId
+from cocoonet._contracts.state import AttemptStatus
 from cocoonet._storage.paths import build_worker_storage_layout, worker_dataset_directory
 
 
@@ -376,3 +378,71 @@ def test_validate_regression_execution_outputs_rejects_invalid_reply(
 
     with pytest.raises(ValueError, match=message):
         _execution_data.validate_regression_execution_outputs(values, sample_ids, fold=fold)
+
+
+def test_validate_classification_execution_outputs_preserves_axes_and_precision() -> None:
+    """Keep predictions in saved sample and class order at their supplied precision."""
+    testing_ids = (SampleId("3"), SampleId("2"))
+    fold = FoldRecord(fold_id=FoldId("1"), training_sample_ids=(SampleId("1"),), testing_sample_ids=testing_ids)
+    classes = ("dog", "cat")
+    probabilities = np.array([[0.75, 0.25], [0.125, 0.875]], dtype=np.float32)
+
+    predictions = _execution_data.validate_classification_execution_outputs(
+        ("dog", "cat"), probabilities, testing_ids, classes, fold=fold, class_labels=classes
+    )
+
+    assert predictions.fold_id == fold.fold_id
+    assert predictions.sample_ids == testing_ids
+    assert predictions.class_labels == classes
+    assert predictions.predicted_labels == ("dog", "cat")
+    assert predictions.probabilities == ((0.75, 0.25), (0.125, 0.875))
+    assert all(isinstance(value, np.float32) for row in predictions.probabilities for value in row)
+    assert predictions.label_failure_ids == ((), ())
+    assert predictions.probability_failure_ids == (((), ()), ((), ()))
+
+
+@pytest.mark.parametrize(
+    ("probabilities", "sample_ids", "reply_classes", "error", "message"),
+    [
+        (np.array([0.75, 0.25]), ("3", "2"), ("dog", "cat"), ValueError, "two-dimensional"),
+        (np.array([[0.75], [0.25]]), ("3", "2"), ("dog", "cat"), ValueError, "2 class entries"),
+        (np.ones((2, 2), dtype=np.int64), ("3", "2"), ("dog", "cat"), TypeError, r"probabilities\.dtype"),
+        (np.full((2, 2), 0.5), ("2", "3"), ("dog", "cat"), ValueError, "must equal fold.testing_sample_ids"),
+        (np.full((2, 2), 0.5), ("3", "2"), ("cat", "dog"), ValueError, "must equal class_labels"),
+        (np.array([[1.25, 0.25], [0.25, 0.75]]), ("3", "2"), ("dog", "cat"), ValueError, r"within \[0, 1\]"),
+    ],
+)
+def test_validate_classification_execution_outputs_rejects_invalid_reply(
+    probabilities: np.ndarray,
+    sample_ids: tuple[str, str],
+    reply_classes: tuple[str, str],
+    error: type[Exception],
+    message: str,
+) -> None:
+    """Reject invalid probability matrices and mismatched reply coordinates."""
+    fold = FoldRecord(
+        fold_id=FoldId("1"), training_sample_ids=(SampleId("1"),), testing_sample_ids=(SampleId("3"), SampleId("2"))
+    )
+
+    with pytest.raises(error, match=message):
+        _execution_data.validate_classification_execution_outputs(
+            ("dog", "cat"),
+            probabilities,
+            tuple(SampleId(sample_id) for sample_id in sample_ids),
+            reply_classes,
+            fold=fold,
+            class_labels=("dog", "cat"),
+        )
+
+
+def test_classify_execution_failure_keeps_sandbox_violation_scientific() -> None:
+    """Record a sandbox violation as a fit or prediction failure."""
+    assert _execution_data.classify_execution_failure("sandbox_violation") == (FailureScope.FIT_PREDICTION, None)
+
+
+def test_classify_execution_failure_marks_boundary_crash_as_attempt_failed() -> None:
+    """Mark unexpected loss of the boundary as an operational attempt failure."""
+    assert _execution_data.classify_execution_failure("boundary_crash") == (
+        FailureScope.WORKER_PROCESS,
+        AttemptStatus.ATTEMPT_FAILED,
+    )

@@ -2,6 +2,7 @@
 
 from collections.abc import Iterator, Mapping
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 import pyarrow.parquet as pq
@@ -10,8 +11,15 @@ from numpy.typing import NDArray
 
 from cocoonet._contracts.data import FoldRecord, SampleRecord
 from cocoonet._contracts.execution import TaskKind
+from cocoonet._contracts.failure import FailureScope
 from cocoonet._contracts.identity import DatasetId, SampleId, ScalarLabel
-from cocoonet._contracts.prediction import RegressionPredictions, validate_regression_predictions
+from cocoonet._contracts.prediction import (
+    ClassificationPredictions,
+    RegressionPredictions,
+    validate_classification_predictions,
+    validate_regression_predictions,
+)
+from cocoonet._contracts.state import AttemptStatus
 from cocoonet._dataset import FloatingPrecision
 from cocoonet._storage.paths import WorkerStorageLayout, resolve_worker_dataset_source
 from cocoonet._type_validation import validate_args
@@ -506,3 +514,100 @@ def validate_regression_execution_outputs(
     )
     validate_regression_predictions(predictions, fold=fold)
     return predictions
+
+
+@validate_args
+def validate_classification_execution_outputs(
+    predicted_labels: tuple[ScalarLabel, ...],
+    probabilities: NDArray[np.floating],
+    sample_ids: tuple[SampleId, ...],
+    reply_class_labels: tuple[ScalarLabel, ...],
+    *,
+    fold: FoldRecord,
+    class_labels: tuple[ScalarLabel, ...],
+) -> ClassificationPredictions:
+    """Validate successful classification outputs against the saved fold and class order.
+
+    Parameters
+    ----------
+    predicted_labels : tuple of ScalarLabel
+        Predicted labels in reply sample order.
+    probabilities : numpy.ndarray
+        Two-dimensional floating-point matrix in reply sample and class order.
+    sample_ids : tuple of SampleId
+        Sample identities in the order reported by the reply.
+    reply_class_labels : tuple of ScalarLabel
+        Class identities in the probability column order reported by the reply.
+    fold : FoldRecord
+        Saved fold supplying the authoritative testing population and order.
+    class_labels : tuple of ScalarLabel
+        Parent-defined vocabulary in the required probability column order.
+
+    Returns
+    -------
+    ClassificationPredictions
+        Standardized predictions with the supplied probability precision preserved.
+
+    Raises
+    ------
+    TypeError
+        If an argument, label, or probability has an incorrect runtime type.
+    ValueError
+        If the matrix is not two-dimensional or the prediction contract
+        rejects the coordinates, dimensions, labels, or probabilities.
+
+    Notes
+    -----
+    The adapter supplies the reply coordinates. This function validates
+    them against the saved coordinates. The supervisor owns failure mapping.
+
+    Node usage scope: Worker - Checks decoded classification outputs on the worker host.
+    """
+    if probabilities.ndim != 2:
+        raise ValueError("Classification execution probabilities must be two-dimensional.")
+
+    predictions = ClassificationPredictions(
+        fold_id=fold.fold_id,
+        sample_ids=sample_ids,
+        class_labels=reply_class_labels,
+        predicted_labels=predicted_labels,
+        label_failure_ids=((),) * len(predicted_labels),
+        probabilities=tuple(tuple(row) for row in probabilities),
+        probability_failure_ids=(((),) * probabilities.shape[1],) * probabilities.shape[0],
+    )
+    validate_classification_predictions(predictions, fold=fold, class_labels=class_labels)
+    return predictions
+
+
+@validate_args
+def classify_execution_failure(
+    kind: Literal["sandbox_violation", "boundary_crash"],
+) -> tuple[FailureScope, AttemptStatus | None]:
+    """Map a confirmed boundary failure to its scope and attempt status.
+
+    Parameters
+    ----------
+    kind : {"sandbox_violation", "boundary_crash"}
+        Failure kind established by the worker supervisor.
+
+    Returns
+    -------
+    tuple
+        Failure scope and any immediate attempt status. A sandbox violation
+        has no immediate attempt status change.
+
+    Raises
+    ------
+    TypeError
+        If kind is outside the supported failure kinds.
+
+    Notes
+    -----
+    The supervisor owns fault detection, failure records, and state updates.
+    Call with a confirmed failure kind from worker-side evidence.
+
+    Node usage scope: Worker - Classifies failures observed by the execution supervisor.
+    """
+    if kind == "sandbox_violation":
+        return FailureScope.FIT_PREDICTION, None
+    return FailureScope.WORKER_PROCESS, AttemptStatus.ATTEMPT_FAILED
