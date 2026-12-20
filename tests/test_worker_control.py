@@ -1,6 +1,7 @@
 """Tests for worker cooperative stop state."""
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from io import BytesIO
 from pathlib import Path
 
@@ -421,3 +422,114 @@ def test_run_worker_attempt_owns_admitted_boundary(payload: bytes | None, close_
         assert asyncio.run(attempt) == ("reply", ())
     assert stream is not None and stream.closed
     assert reservations == {}
+
+
+@pytest.mark.parametrize("stop_requested", [False, True])
+def test_invoke_session_request_returns_bytes_or_signals_stop(stop_requested: bool) -> None:
+    """Keep normal replies and surface observed stops to session callers."""
+    control = _worker_control.WorkerControl()
+    with BytesIO(b"reply") as stream:
+
+        async def invoke(request: bytes) -> bytes:
+            """Read the response from the live session stream."""
+            assert request == b"request"
+            return stream.read()
+
+        async def close_boundary() -> None:
+            """Close the live session stream."""
+            stream.close()
+
+        if stop_requested:
+            control.request_stop(StopReason.PARENT_INTERRUPTED)
+            with pytest.raises(_worker_control.WorkerAttemptStoppedError, match="observed a cooperative stop"):
+                asyncio.run(control.invoke_session_request(invoke, b"request", close_boundary, grace_period_s=0.0))
+            assert control.stop_disposition.status is StopStatus.OBSERVED
+            assert stream.closed
+        else:
+            reply = asyncio.run(control.invoke_session_request(invoke, b"request", close_boundary, grace_period_s=0.0))
+            assert reply == b"reply"
+            assert control.stop_disposition.status is StopStatus.NONE
+
+
+@pytest.mark.parametrize("stop_requested", [False, True])
+def test_run_worker_session_attempt_closes_boundary_and_releases_cpus(stop_requested: bool) -> None:
+    """Close the session once and release its reservation on completion or stop."""
+    control = _worker_control.WorkerControl()
+    monitor = _worker_resources.WorkerResourceMonitor(
+        disk_path=Path(__file__).resolve().parent, memory_reserve_pct=1.0, disk_reserve_pct=1.0
+    )
+    attempt_id = AttemptId("attempt")
+    reservations: dict[AttemptId, int] = {}
+    with BytesIO() as stream:
+
+        async def start_attempt(cpu_limit: int) -> None:
+            """Prepare a stream reply under the admitted CPU quota."""
+            assert cpu_limit == 1
+            stream.write(b"reply")
+            stream.seek(0)
+
+        async def invoke(request: bytes) -> bytes:
+            """Read the session response for the caller's request."""
+            assert request == b"request"
+            return stream.read()
+
+        async def close_boundary() -> None:
+            """Close the stream while its CPU reservation is still present."""
+            assert reservations == {attempt_id: 1}
+            assert not stream.closed
+            stream.close()
+
+        async def run_attempt(request: Callable[[bytes], Awaitable[bytes]]) -> bytes:
+            """Send a session request with or without a pending stop."""
+            if stop_requested:
+                control.request_stop(StopReason.PARENT_INTERRUPTED)
+            return await request(b"request")
+
+        attempt = _worker_control.run_worker_session_attempt(
+            control,
+            monitor,
+            start_attempt,
+            run_attempt,
+            invoke,
+            close_boundary,
+            reservations=reservations,
+            attempt_id=attempt_id,
+            requested_cpus=1,
+            poll_interval_s=60.0,
+            grace_period_s=0.0,
+        )
+        if stop_requested:
+            with pytest.raises(_worker_control.WorkerAttemptStoppedError):
+                asyncio.run(attempt)
+            assert control.stop_disposition.status is StopStatus.OBSERVED
+        else:
+            assert asyncio.run(attempt) == (b"reply", ())
+        assert stream.closed
+        assert reservations == {}
+
+
+def test_reconcile_worker_attempt_shutdown_keeps_cpus_until_close_succeeds() -> None:
+    """Retain a quota on failed closure and release it after a successful retry."""
+    attempt_id = AttemptId("attempt")
+    reservations = {attempt_id: 1}
+    with BytesIO(b"reply") as stream:
+
+        async def close_boundary() -> None:
+            """Close the stream while the attempt still has its reservation."""
+            assert reservations == {attempt_id: 1}
+            assert not stream.closed
+            stream.close()
+
+        async def reconcile() -> None:
+            """Exercise a failed close, a successful retry, and an absent reservation."""
+            with stream.getbuffer(), pytest.raises(BufferError):
+                await _worker_control.reconcile_worker_attempt_shutdown(reservations, attempt_id, close_boundary)
+            assert reservations == {attempt_id: 1}
+            assert not stream.closed
+
+            assert await _worker_control.reconcile_worker_attempt_shutdown(reservations, attempt_id, close_boundary)
+            assert stream.closed
+            assert reservations == {}
+            assert not await _worker_control.reconcile_worker_attempt_shutdown(reservations, attempt_id, close_boundary)
+
+        asyncio.run(reconcile())

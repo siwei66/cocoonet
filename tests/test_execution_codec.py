@@ -118,3 +118,20 @@ def test_encode_execution_message_rejects_strided_buffer_views() -> None:
     """Require contiguous binary data for transport."""
     with pytest.raises(ValueError, match="C-contiguous"):
         _execution_codec.encode_execution_message({}, (memoryview(b"abcd")[::2],), 1024, 1024)
+
+
+def test_execution_inline_buffer_budget_matches_encoded_frame() -> None:
+    """Account for UTF-8 metadata, buffer sizes, and the framing prefix."""
+    metadata: dict[str, _execution_codec._JsonValue] = {"operation": "fit", "targets": ["café"]}
+    buffers = (b"abc", b"1234567890")
+    sizes = tuple(len(buffer) for buffer in buffers)
+    encoded = _execution_codec.encode_execution_message(metadata, buffers, 256, 512)
+    header_length = int.from_bytes(encoded[:4], "big")
+
+    assert _execution_codec.execution_inline_buffer_budget(metadata, sizes, header_length, len(encoded)) == sum(sizes)
+    assert (
+        _execution_codec.execution_inline_buffer_budget(metadata, sizes, header_length, len(encoded) - 1)
+        == sum(sizes) - 1
+    )
+    assert _execution_codec.execution_inline_buffer_budget(metadata, sizes, header_length - 1, len(encoded)) == 0
+    assert _execution_codec.execution_inline_buffer_budget(metadata, sizes, header_length, 4) == 0

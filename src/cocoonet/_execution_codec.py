@@ -159,12 +159,7 @@ def encode_execution_message(
         else:
             sizes.append(len(buffer))
 
-    header = json.dumps(
-        {"metadata": metadata, "buffer_sizes": sizes},
-        ensure_ascii=False,
-        allow_nan=False,
-        separators=(",", ":"),
-    ).encode("utf-8")
+    header = _encode_execution_message_header(metadata, tuple(sizes))
     header_length = len(header)
     if header_length > min(max_header_bytes, (1 << (8 * _HEADER_LENGTH_BYTES)) - 1):
         raise ValueError("Execution message header length exceeds the limit.")
@@ -172,3 +167,69 @@ def encode_execution_message(
         raise ValueError("Execution message payload length exceeds the limit.")
 
     return b"".join((header_length.to_bytes(_HEADER_LENGTH_BYTES, "big"), header, *buffers))
+
+
+def _encode_execution_message_header(metadata: dict[str, _JsonValue], sizes: tuple[int, ...]) -> bytes:
+    """Encode the shared JSON header for sizing and frame construction."""
+    return json.dumps(
+        {"metadata": metadata, "buffer_sizes": sizes},
+        ensure_ascii=False,
+        allow_nan=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+
+@validate_args
+def execution_inline_buffer_budget(
+    metadata: dict[str, _JsonValue],
+    buffer_sizes: tuple[int, ...],
+    max_header_bytes: int,
+    max_payload_bytes: int,
+    /,
+) -> int:
+    """Measure the available inline buffer bytes for a proposed frame.
+
+    Parameters
+    ----------
+    metadata : dict
+        Data-only operation metadata that would be sent inline.
+    buffer_sizes : tuple of int
+        Nonnegative byte lengths for the inline buffers in request order.
+    max_header_bytes : int
+        Positive limit on the UTF-8 header length.
+    max_payload_bytes : int
+        Positive limit on the complete encoded message.
+
+    Returns
+    -------
+    int
+        Bytes available for inline buffers after framing and metadata.
+        Zero means there is no room for a positive-length buffer.
+
+    Raises
+    ------
+    TypeError
+        If an argument has an incorrect runtime type.
+    ValueError
+        If a size is invalid or the metadata cannot be encoded as finite UTF-8 JSON.
+    RecursionError
+        If metadata exceeds the interpreter's nesting limit.
+
+    Notes
+    -----
+    Compare the combined declared buffer length with the returned budget.
+    Use the same metadata and buffer lengths when encoding the request.
+
+    Node usage scope: Worker - Selects inline transport before reading feature bytes.
+    """
+    if max_header_bytes < 1:
+        raise ValueError("max_header_bytes must be positive.")
+    if max_payload_bytes < 1:
+        raise ValueError("max_payload_bytes must be positive.")
+    if any(size < 0 for size in buffer_sizes):
+        raise ValueError("Execution message buffer sizes must be nonnegative.")
+
+    header_length = len(_encode_execution_message_header(metadata, buffer_sizes))
+    if header_length > min(max_header_bytes, (1 << (8 * _HEADER_LENGTH_BYTES)) - 1):
+        return 0
+    return max(0, max_payload_bytes - _HEADER_LENGTH_BYTES - header_length)

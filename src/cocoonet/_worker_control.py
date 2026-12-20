@@ -2,6 +2,7 @@
 
 from asyncio import FIRST_COMPLETED, Event, Task, create_task, gather, wait
 from collections.abc import Awaitable, Callable
+from functools import partial
 from math import isfinite
 from time import time_ns
 from typing import Literal
@@ -19,6 +20,17 @@ from cocoonet._worker_resources import (
     reserve_worker_attempt_cpus,
     start_worker_attempt,
 )
+
+
+class WorkerAttemptStoppedError(RuntimeError):
+    """Signal that the worker observed a cooperative stop for an attempt.
+
+    Notes
+    -----
+    Read the controlling WorkerControl's stop disposition for the reason.
+
+    Node usage scope: Worker - Unwinds session requests after an observed cooperative stop.
+    """
 
 
 class WorkerControl:
@@ -297,6 +309,55 @@ class WorkerControl:
                 if not task.done():
                     task.cancel()
             await gather(invocation, stop, return_exceptions=True)
+
+    @validate_args
+    async def invoke_session_request(
+        self,
+        invoke: Callable[[bytes], Awaitable[bytes]],
+        request: bytes,
+        close_boundary: Callable[[], Awaitable[None]],
+        *,
+        grace_period_s: float,
+    ) -> bytes:
+        """Invoke a session request with cooperative stop handling.
+
+        Parameters
+        ----------
+        invoke : callable
+            Operation on the attempt's started execution boundary.
+        request : bytes
+            Encoded request frame for the operation.
+        close_boundary : callable
+            Shutdown operation for the attempt's boundary.
+        grace_period_s : float
+            Finite, nonnegative time for a pending invocation to finish on stop.
+
+        Returns
+        -------
+        bytes
+            Encoded reply frame from the boundary.
+
+        Raises
+        ------
+        TypeError
+            If an argument has an incorrect runtime type.
+        ValueError
+            If the grace period used for an in-flight stop is invalid.
+        WorkerAttemptStoppedError
+            If a cooperative stop has been observed.
+
+        Notes
+        -----
+        Bind the boundary operations and grace period to use this as a
+        bytes-in, bytes-out session callback. The supervisor serializes calls.
+        Boundary invocation and shutdown errors propagate to the caller.
+
+        Node usage scope: Worker - Carries cooperative stops through the session request interface.
+        """
+        reply = await self.invoke_until_stop(invoke, request, close_boundary, grace_period_s=grace_period_s)
+        if reply is None:
+            raise WorkerAttemptStoppedError("Worker attempt observed a cooperative stop.")
+        return reply
 
     @validate_args
     async def log_observed_stop(self, layout: WorkerStorageLayout, worker_id: WorkerId, /) -> bytes | None:
@@ -624,3 +685,137 @@ async def run_worker_attempt[Result](
     if not exhausted:
         await close_attempt_boundary()
     return result, exhausted
+
+
+@validate_args
+async def run_worker_session_attempt[Result](
+    control: WorkerControl,
+    monitor: WorkerResourceMonitor,
+    start_attempt: Callable[[int], Awaitable[None]],
+    run_attempt: Callable[[Callable[[bytes], Awaitable[bytes]]], Awaitable[Result]],
+    invoke: Callable[[bytes], Awaitable[bytes]],
+    close_boundary: Callable[[], Awaitable[None]],
+    *,
+    reservations: dict[AttemptId, int],
+    attempt_id: AttemptId,
+    requested_cpus: int,
+    poll_interval_s: float,
+    grace_period_s: float,
+) -> tuple[Result | None, tuple[Literal["memory", "disk"], ...]]:
+    """Run a reserved worker attempt with cooperative session requests.
+
+    Parameters
+    ----------
+    control : WorkerControl
+        Stop state for this attempt.
+    monitor : WorkerResourceMonitor
+        Configuration and reader for fresh resource measurements.
+    start_attempt : callable
+        Boundary startup operation that applies the admitted CPU quota.
+    run_attempt : callable
+        Attempt operation receiving the stop-aware session request callback.
+    invoke : callable
+        Operation on the attempt's started execution boundary.
+    close_boundary : callable
+        Boundary shutdown operation that can recover partial startup or shutdown.
+    reservations : dict
+        Worker-owned map of pending and active CPU reservations.
+    attempt_id : AttemptId
+        Identifier used to reserve CPUs for this attempt.
+    requested_cpus : int
+        Positive logical CPU quota for this attempt.
+    poll_interval_s : float
+        Positive finite delay in seconds between watchdog observations.
+    grace_period_s : float
+        Finite, nonnegative delay allowed for a pending invocation to finish on stop.
+
+    Returns
+    -------
+    tuple
+        The attempt result and an empty resource tuple on completion, or
+        None and the exhausted resources after reserve-triggered shutdown.
+
+    Raises
+    ------
+    TypeError
+        If an argument has an incorrect runtime type.
+    ValueError
+        If a reservation, resource setting, or interval is invalid.
+    RuntimeError
+        If the worker lacks headroom for the attempt.
+    WorkerAttemptStoppedError
+        If a session request observes a cooperative stop.
+
+    Notes
+    -----
+    Session requests are sequential. Cooperative stop and attempt cleanup
+    share the boundary close operation. The attempt supervisor releases
+    the CPU reservation after shutdown succeeds.
+
+    Node usage scope: Worker - Connects session requests to cooperative stop and resource supervision.
+    """
+    boundary_closed = False
+
+    async def close_once() -> None:
+        """Share successful closure across cooperative stop and attempt cleanup."""
+        nonlocal boundary_closed
+        if not boundary_closed:
+            await close_boundary()
+            boundary_closed = True
+
+    request = partial(control.invoke_session_request, invoke, close_boundary=close_once, grace_period_s=grace_period_s)
+    return await run_worker_attempt(
+        monitor,
+        start_attempt,
+        partial(run_attempt, request),
+        close_once,
+        reservations=reservations,
+        attempt_id=attempt_id,
+        requested_cpus=requested_cpus,
+        poll_interval_s=poll_interval_s,
+    )
+
+
+@validate_args
+async def reconcile_worker_attempt_shutdown(
+    reservations: dict[AttemptId, int],
+    attempt_id: AttemptId,
+    close_boundary: Callable[[], Awaitable[None]],
+) -> bool:
+    """Retry shutdown for an ended attempt with a retained CPU reservation.
+
+    Parameters
+    ----------
+    reservations : dict
+        Worker-owned map of pending and active CPU reservations, including
+        entries retained after failed shutdown.
+    attempt_id : AttemptId
+        Identifier of the ended attempt whose shutdown failed.
+    close_boundary : callable
+        Shutdown operation for that attempt's boundary.
+
+    Returns
+    -------
+    bool
+        True if shutdown succeeded and the reservation was released.
+        False if the attempt has no reservation to reconcile.
+
+    Raises
+    ------
+    TypeError
+        If an argument has an incorrect runtime type.
+
+    Notes
+    -----
+    Call after the original attempt has exited and serialize retries for
+    that attempt. Shutdown errors propagate and the reservation stays
+    in the map until shutdown succeeds.
+
+    Node usage scope: Worker - Reclaims reserved CPUs after confirming boundary shutdown.
+    """
+    if attempt_id not in reservations:
+        return False
+
+    await close_boundary()
+    del reservations[attempt_id]
+    return True

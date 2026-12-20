@@ -4,13 +4,17 @@ import pickle
 from collections.abc import Callable, Mapping
 from functools import partial
 from io import BufferedIOBase, BytesIO
+from math import prod
 from os import dup, dup2
 from types import MappingProxyType
+from typing import Literal
 from uuid import uuid4
 
 import dill
+import numpy as np
+from numpy.typing import NDArray
 
-from cocoonet._contracts.execution import ExecutionTrustMode, ModelFamily
+from cocoonet._contracts.execution import ExecutionTrustMode, ModelFamily, TaskKind
 from cocoonet._execution_codec import _JsonValue, decode_execution_message, encode_execution_message
 from cocoonet._oci import _FRAME_HEADER_BYTES, _READY_PAYLOAD
 from cocoonet._type_validation import validate_args
@@ -895,3 +899,311 @@ def run_execution_worker(
         predict=predict,
     )
     serve_execution_stdio(trust_mode, handler, max_header_bytes=max_header_bytes, max_payload_bytes=max_payload_bytes)
+
+
+@validate_args
+def decode_execution_feature_array(
+    buffer: memoryview,
+    shape: tuple[int, ...],
+    floating_precision: Literal["float16", "float32", "float64"],
+) -> NDArray[np.floating]:
+    """View one received execution feature buffer as a NumPy array.
+
+    Parameters
+    ----------
+    buffer : memoryview
+        C-contiguous data from an inline or completed staged buffer.
+    shape : tuple of int
+        Population shape, including the leading sample dimension.
+    floating_precision : {"float16", "float32", "float64"}
+        Floating-point precision used by the sender.
+
+    Returns
+    -------
+    numpy.ndarray
+        C-order array sharing the received storage.
+
+    Raises
+    ------
+    TypeError
+        If an argument has an incorrect runtime type.
+    ValueError
+        If the shape is empty, a dimension is negative, or the buffer
+        does not match the shape and precision.
+
+    Notes
+    -----
+    Treat the returned view as read-only. The sender and receiver use
+    the same native byte order, as with a host and its local container.
+
+    Node usage scope: Worker - Reconstructs feature arrays inside the execution boundary.
+    """
+    if not shape or any(dimension < 0 for dimension in shape):
+        raise ValueError("Execution features require a shape with nonnegative dimensions.")
+    dtype = np.dtype(floating_precision)
+    if not buffer.c_contiguous or buffer.nbytes != prod(shape) * dtype.itemsize:
+        raise ValueError("Execution feature buffer must be C-contiguous and match its shape and precision.")
+    return np.frombuffer(buffer.toreadonly(), dtype=dtype).reshape(shape)
+
+
+@validate_args
+def decode_execution_training_targets(
+    task_kind: TaskKind,
+    targets: memoryview | list[str],
+    sample_count: int,
+) -> NDArray[np.floating] | tuple[str, ...]:
+    """Decode the training targets for one isolated fold fit.
+
+    Parameters
+    ----------
+    task_kind : TaskKind
+        Registered task kind supplied by the worker.
+    targets : memoryview or list of str
+        Regression target bytes or classification labels from JSON metadata.
+    sample_count : int
+        Positive number of rows in the decoded training feature array.
+
+    Returns
+    -------
+    numpy.ndarray or tuple of str
+        Read-only float64 regression values or classification labels in
+        training row order.
+
+    Raises
+    ------
+    TypeError
+        If an argument has an incorrect runtime type.
+    ValueError
+        If the target representation or count does not match the fold.
+
+    Notes
+    -----
+    Supply the sample count from the feature array so target validation
+    uses the same row count as the fit adapter.
+
+    Node usage scope: Worker - Aligns training targets with features inside the execution boundary.
+    """
+    if sample_count < 1:
+        raise ValueError("An execution fit requires a positive sample count.")
+    if task_kind is TaskKind.REGRESSION:
+        if not isinstance(targets, memoryview):
+            raise ValueError("Regression targets require a float64 buffer.")
+        return decode_execution_feature_array(targets, (sample_count,), "float64")
+    if not isinstance(targets, list) or len(targets) != sample_count:
+        raise ValueError("Classification targets require one string label per training sample.")
+    return tuple(targets)
+
+
+@validate_args
+def decode_execution_fit_inputs(
+    fold: dict[str, object],
+    buffers: tuple[memoryview, ...],
+    *,
+    task_kind: TaskKind,
+    floating_precision: Literal["float16", "float32", "float64"],
+) -> tuple[NDArray[np.floating], NDArray[np.floating] | tuple[str, ...]]:
+    """Reconstruct the training features and targets for one isolated fold.
+
+    Parameters
+    ----------
+    fold : dict
+        Decoded fit metadata. The feature_shape field is a JSON array
+        of dimensions. Classification supplies a targets label array.
+    buffers : tuple of memoryview
+        Resolved training feature buffer followed by a regression target
+        buffer when the task is regression.
+    task_kind : TaskKind
+        Registered task kind supplied by the worker.
+    floating_precision : {"float16", "float32", "float64"}
+        Configured floating-point precision of the feature population.
+
+    Returns
+    -------
+    tuple
+        Feature array and aligned regression values or classification labels.
+
+    Raises
+    ------
+    TypeError
+        If an argument or decoded element has an incorrect runtime type.
+    ValueError
+        If the fit metadata or buffers do not describe aligned training data.
+
+    Notes
+    -----
+    Call after inline or staged buffers have been resolved. Both arrays
+    share their received storage. Training inputs stay inside the boundary.
+
+    Node usage scope: Worker - Prepares resolved training inputs for the isolated fit adapter.
+    """
+    shape = fold.get("feature_shape")
+    if not isinstance(shape, list):
+        raise ValueError("Fit feature_shape must be a JSON array.")
+
+    # Regression targets travel in a second buffer. Classification targets
+    # travel as labels in the metadata.
+    targets: memoryview | list[str]
+    if task_kind is TaskKind.REGRESSION:
+        if len(buffers) != 2 or "targets" in fold:
+            raise ValueError("Regression fit requires feature and target buffers.")
+        targets = buffers[1]
+    else:
+        labels = fold.get("targets")
+        if len(buffers) != 1 or not isinstance(labels, list):
+            raise ValueError("Classification fit requires one feature buffer and a target label array.")
+        targets = labels
+
+    features = decode_execution_feature_array(buffers[0], tuple(shape), floating_precision)
+    return features, decode_execution_training_targets(task_kind, targets, features.shape[0])
+
+
+@validate_args
+def decode_execution_predict_inputs(
+    fold: dict[str, object],
+    buffers: tuple[memoryview, ...],
+    *,
+    floating_precision: Literal["float16", "float32", "float64"],
+) -> NDArray[np.floating]:
+    """Reconstruct testing features for one isolated fold prediction.
+
+    Parameters
+    ----------
+    fold : dict
+        Decoded prediction metadata with a feature_shape JSON array
+        describing the testing population.
+    buffers : tuple of memoryview
+        Exactly one resolved testing feature buffer.
+    floating_precision : {"float16", "float32", "float64"}
+        Configured floating-point precision of the feature population.
+
+    Returns
+    -------
+    numpy.ndarray
+        Read-only testing features in their received row order.
+
+    Raises
+    ------
+    TypeError
+        If an argument or decoded element has an incorrect runtime type.
+    ValueError
+        If feature_shape is invalid, the buffer does not match the features,
+        or the prediction inputs include target data.
+
+    Notes
+    -----
+    Call after inline or staged buffers have been resolved. Testing targets
+    remain with the host for evaluation.
+
+    Node usage scope: Worker - Prepares resolved testing features for the isolated prediction adapter.
+    """
+    shape = fold.get("feature_shape")
+    if not isinstance(shape, list):
+        raise ValueError("Prediction feature_shape must be a JSON array.")
+    if len(buffers) != 1 or "targets" in fold:
+        raise ValueError("Prediction requires one feature buffer and no targets.")
+    return decode_execution_feature_array(buffers[0], tuple(shape), floating_precision)
+
+
+@validate_args
+def fit_configured_execution_fold(
+    model: object,
+    fold: dict[str, object],
+    buffers: tuple[memoryview, ...],
+    *,
+    task_kind: TaskKind,
+    floating_precision: Literal["float16", "float32", "float64"],
+    fit_model: Callable[[object, NDArray[np.floating], NDArray[np.floating] | tuple[str, ...]], object],
+) -> tuple[object, dict[str, _JsonValue], tuple[bytes | memoryview, ...]]:
+    """Fit one isolated fold using worker-configured training inputs.
+
+    Parameters
+    ----------
+    model : object
+        Pristine model or model specification retained by the session.
+    fold : dict
+        Decoded fit metadata carrying the shape and any target labels.
+    buffers : tuple of memoryview
+        Resolved feature and optional regression target buffers.
+    task_kind : TaskKind
+        Registered task kind supplied by the worker.
+    floating_precision : {"float16", "float32", "float64"}
+        Configured precision of the training features.
+    fit_model : callable
+        Framework operation that creates and fits a fresh fold model from
+        the pristine model, feature array, and training targets.
+
+    Returns
+    -------
+    tuple
+        Fitted fold model, empty reply metadata, and no reply buffers.
+
+    Raises
+    ------
+    TypeError
+        If an argument or decoded element has an incorrect runtime type.
+    ValueError
+        If the fit metadata or buffers do not describe aligned training data.
+
+    Notes
+    -----
+    Bind the worker configuration and framework operation before using
+    this as a session fit adapter. Framework errors propagate unchanged.
+    The session retains the fitted model and gives the host its handle.
+
+    Node usage scope: Worker - Fits decoded training data inside the execution boundary.
+    """
+    features, targets = decode_execution_fit_inputs(
+        fold, buffers, task_kind=task_kind, floating_precision=floating_precision
+    )
+    return fit_model(model, features, targets), {}, ()
+
+
+@validate_args
+def predict_configured_execution_fold(
+    fitted_model: object,
+    fold: dict[str, object],
+    buffers: tuple[memoryview, ...],
+    *,
+    floating_precision: Literal["float16", "float32", "float64"],
+    predict_model: Callable[
+        [object, NDArray[np.floating]], tuple[dict[str, _JsonValue], tuple[bytes | memoryview, ...]]
+    ],
+) -> tuple[dict[str, _JsonValue], tuple[bytes | memoryview, ...]]:
+    """Predict one isolated fold using worker-configured testing features.
+
+    Parameters
+    ----------
+    fitted_model : object
+        Fitted fold model retained by the session.
+    fold : dict
+        Decoded prediction metadata carrying the testing feature shape.
+    buffers : tuple of memoryview
+        Resolved testing feature buffer.
+    floating_precision : {"float16", "float32", "float64"}
+        Configured precision of the testing features.
+    predict_model : callable
+        Framework operation that uses the fitted model and testing features
+        to produce data-only prediction metadata and buffers.
+
+    Returns
+    -------
+    tuple
+        Prediction metadata and buffers for the execution codec.
+
+    Raises
+    ------
+    TypeError
+        If an argument or decoded element has an incorrect runtime type.
+    ValueError
+        If the prediction metadata or buffer does not describe valid testing features.
+
+    Notes
+    -----
+    Bind the worker configuration and framework operation before using
+    this as a session prediction adapter. Framework errors propagate
+    unchanged. The session owns cleanup of the fitted fold model.
+
+    Node usage scope: Worker - Predicts from decoded testing features inside the execution boundary.
+    """
+    features = decode_execution_predict_inputs(fold, buffers, floating_precision=floating_precision)
+    return predict_model(fitted_model, features)

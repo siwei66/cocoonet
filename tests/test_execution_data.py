@@ -1,5 +1,6 @@
 """Tests for reading synchronized execution samples."""
 
+from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
 from typing import Literal
@@ -9,7 +10,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from cocoonet import _execution_data
+from cocoonet import _execution_codec, _execution_data
 from cocoonet._contracts.data import FoldRecord, SampleRecord
 from cocoonet._contracts.execution import TaskKind
 from cocoonet._contracts.failure import FailureScope, TraceContext
@@ -497,3 +498,216 @@ def test_build_execution_failure_record_rejects_missing_attempt_context() -> Non
             exception_type="SandboxViolation",
             message="Execution violated the sandbox policy.",
         )
+
+
+def test_decode_regression_execution_reply_uses_saved_order_and_reply_precision() -> None:
+    """Decode one framed prediction vector and attach the host's testing identities."""
+    testing_ids = (SampleId("3"), SampleId("2"))
+    fold = FoldRecord(fold_id=FoldId("1"), training_sample_ids=(SampleId("1"),), testing_sample_ids=testing_ids)
+    values = np.array([3.5, 2.5], dtype=np.float32)
+    frame = _execution_codec.encode_execution_message(
+        {"floating_precision": "float32"}, (memoryview(values),), 256, 512
+    )
+    metadata, buffers = _execution_codec.decode_execution_message(frame, 256)
+
+    predictions = _execution_data.decode_regression_execution_reply(metadata, buffers, fold=fold)
+
+    assert predictions.fold_id == fold.fold_id
+    assert predictions.sample_ids == testing_ids
+    assert predictions.values == (np.float32(3.5), np.float32(2.5))
+    assert all(isinstance(value, np.float32) for value in predictions.values)
+
+
+@pytest.mark.parametrize(
+    ("precision", "values", "message"),
+    [
+        ("object", [3.5, 2.5], "supported floating_precision"),
+        ("float32", [3.5], "values must contain 2 entries"),
+        ("float32", [3.5, np.inf], "must be finite"),
+    ],
+)
+def test_decode_regression_execution_reply_rejects_invalid_values(
+    precision: str, values: list[float], message: str
+) -> None:
+    """Reject unsupported types and predictions that fail the saved fold contract."""
+    fold = FoldRecord(
+        fold_id=FoldId("1"), training_sample_ids=(SampleId("1"),), testing_sample_ids=(SampleId("3"), SampleId("2"))
+    )
+    buffer = memoryview(np.array(values, dtype=np.float32))
+
+    with pytest.raises(ValueError, match=message):
+        _execution_data.decode_regression_execution_reply({"floating_precision": precision}, (buffer,), fold=fold)
+
+
+def test_decode_classification_execution_reply_preserves_axes_and_precision() -> None:
+    """Decode framed labels and probabilities in the saved test and class order."""
+    testing_ids = (SampleId("3"), SampleId("2"))
+    fold = FoldRecord(fold_id=FoldId("1"), training_sample_ids=(SampleId("1"),), testing_sample_ids=testing_ids)
+    classes = ("dog", "cat")
+    probabilities = np.array([[0.75, 0.25], [0.125, 0.875]], dtype=np.float32)
+    frame = _execution_codec.encode_execution_message(
+        {"floating_precision": "float32", "predicted_labels": ["dog", "cat"], "class_labels": ["dog", "cat"]},
+        (memoryview(probabilities),),
+        256,
+        512,
+    )
+    metadata, buffers = _execution_codec.decode_execution_message(frame, 256)
+
+    predictions = _execution_data.decode_classification_execution_reply(
+        metadata, buffers, fold=fold, class_labels=classes
+    )
+
+    assert predictions.fold_id == fold.fold_id
+    assert predictions.sample_ids == testing_ids
+    assert predictions.class_labels == classes
+    assert predictions.predicted_labels == ("dog", "cat")
+    assert predictions.probabilities == ((0.75, 0.25), (0.125, 0.875))
+    assert all(isinstance(value, np.float32) for row in predictions.probabilities for value in row)
+
+
+@pytest.mark.parametrize(
+    ("reply_classes", "probabilities", "message"),
+    [
+        (["cat", "dog"], [[0.75, 0.25], [0.125, 0.875]], "must equal class_labels"),
+        (["dog", "cat"], [[0.75, 0.25]], "reshape"),
+    ],
+)
+def test_decode_classification_execution_reply_rejects_invalid_probabilities(
+    reply_classes: list[str], probabilities: list[list[float]], message: str
+) -> None:
+    """Reject reordered probability columns and a buffer with missing rows."""
+    fold = FoldRecord(
+        fold_id=FoldId("1"), training_sample_ids=(SampleId("1"),), testing_sample_ids=(SampleId("3"), SampleId("2"))
+    )
+    metadata: dict[str, object] = {
+        "floating_precision": "float32",
+        "predicted_labels": ["dog", "cat"],
+        "class_labels": reply_classes,
+    }
+    buffer = memoryview(np.array(probabilities, dtype=np.float32))
+
+    with pytest.raises(ValueError, match=message):
+        _execution_data.decode_classification_execution_reply(
+            metadata, (buffer,), fold=fold, class_labels=("dog", "cat")
+        )
+
+
+def test_iter_execution_feature_batches_preserves_shape_and_lazy_reads(tmp_path: Path) -> None:
+    """Expose sample dimensions while reading each file-backed batch on demand."""
+    layout = build_worker_storage_layout(tmp_path / "worker")
+    dataset_id = DatasetId("0123456789ab")
+    dataset = worker_dataset_directory(layout, dataset_id)
+    dataset.mkdir(parents=True)
+    records = (_worker_sample("1", "first.npy"), _worker_sample("2", "second.npy"))
+    batches = _execution_data._iter_execution_feature_batches(
+        layout,
+        dataset_id,
+        records,
+        floating_precision="float32",
+        max_chunk_bytes=16,
+        feature_columns=(),
+    )
+
+    first_expected = np.array([[1, 2], [3, 4]], dtype=np.int16)
+    np.save(dataset / "first.npy", first_expected)
+    first = next(batches)
+    assert first.shape == (1, 2, 2)
+    assert first.dtype == np.dtype("float32")
+    np.testing.assert_array_equal(first[0], first_expected)
+
+    second_expected = np.array([[5, 6], [7, 8]], dtype=np.int16)
+    np.save(dataset / "second.npy", second_expected)
+    np.testing.assert_array_equal(next(batches)[0], second_expected)
+    assert list(batches) == []
+
+
+def test_open_execution_feature_chunks_preserves_first_batch_and_laziness() -> None:
+    """Discover the full shape while leaving the second batch unread."""
+    first = np.arange(8, dtype=np.float32).reshape(2, 2, 2)
+    second = np.arange(8, 12, dtype=np.float32).reshape(1, 2, 2)
+    batches_read: list[int] = []
+
+    def read_batches() -> Iterator[np.ndarray]:
+        """Yield two ordered batches and record when each is read."""
+        batches_read.append(1)
+        yield first
+        batches_read.append(2)
+        yield second
+
+    shape, chunks = _execution_data.open_execution_feature_chunks(read_batches(), sample_count=3, max_chunk_bytes=12)
+
+    assert shape == (3, 2, 2)
+    assert batches_read == [1]
+    initial = next(chunks)
+    assert batches_read == [1]
+
+    remainder = tuple(chunks)
+    assert batches_read == [1, 2]
+    assert all(1 <= chunk.nbytes <= 12 for chunk in (initial, *remainder))
+    assert b"".join((initial, *remainder)) == first.tobytes() + second.tobytes()
+
+
+def test_open_execution_feature_population_keeps_later_files_lazy(tmp_path: Path) -> None:
+    """Read the first synchronized file for shape and leave the second file deferred."""
+    layout = build_worker_storage_layout(tmp_path / "worker")
+    dataset_id = DatasetId("0123456789ab")
+    dataset = worker_dataset_directory(layout, dataset_id)
+    dataset.mkdir(parents=True)
+    records = (_worker_sample("1", "first.npy"), _worker_sample("2", "second.npy"))
+    first = np.arange(4, dtype=np.float32).reshape(2, 2)
+    second = np.arange(4, 8, dtype=np.float32).reshape(2, 2)
+    np.save(dataset / "first.npy", first)
+
+    shape, chunks = _execution_data.open_execution_feature_population(
+        layout, dataset_id, records, floating_precision="float32", max_chunk_bytes=12
+    )
+    assert shape == (2, 2, 2)
+    initial = next(chunks)
+    assert bytes(initial) == first.tobytes()[:12]
+
+    np.save(dataset / "second.npy", second)
+    remainder = tuple(chunks)
+    assert all(1 <= chunk.nbytes <= 12 for chunk in (initial, *remainder))
+    assert b"".join((initial, *remainder)) == first.tobytes() + second.tobytes()
+
+
+def test_prepare_execution_fold_populations_opens_training_and_testing_separately(tmp_path: Path) -> None:
+    """Open each feature shape on demand and preserve feature-target alignment."""
+    layout = build_worker_storage_layout(tmp_path / "worker")
+    dataset_id = DatasetId("0123456789ab")
+    dataset = worker_dataset_directory(layout, dataset_id)
+    dataset.mkdir(parents=True)
+    records = {
+        SampleId("1"): replace(_worker_sample("1", "one.npy"), target=10.0),
+        SampleId("2"): replace(_worker_sample("2", "two.npy"), target=20.0),
+        SampleId("3"): replace(_worker_sample("3", "three.npy"), target=30.0),
+    }
+    fold = FoldRecord(
+        fold_id=FoldId("1"),
+        training_sample_ids=(SampleId("1"), SampleId("2")),
+        testing_sample_ids=(SampleId("3"),),
+    )
+    (open_train, train_y), (open_test, test_y) = _execution_data.prepare_execution_fold_populations(
+        layout,
+        dataset_id,
+        fold,
+        records,
+        task_kind=TaskKind.REGRESSION,
+        floating_precision="float32",
+        max_chunk_bytes=4,
+        rng=np.random.default_rng(42),
+    )
+
+    np.save(dataset / "one.npy", np.array([1.0], dtype=np.float32))
+    np.save(dataset / "two.npy", np.array([2.0], dtype=np.float32))
+    train_shape, train_chunks = open_train()
+    train_values = np.array([1.0, 2.0])[np.random.default_rng(42).permutation(2)]
+    assert train_shape == (2, 1)
+    np.testing.assert_array_equal(np.frombuffer(b"".join(train_chunks), dtype=np.float32), train_values)
+    np.testing.assert_array_equal(train_y, train_values * 10)
+
+    np.save(dataset / "three.npy", np.array([3.0], dtype=np.float32))
+    test_shape, test_chunks = open_test()
+    assert test_shape == (1, 1)
+    np.testing.assert_array_equal(np.frombuffer(b"".join(test_chunks), dtype=np.float32), [3.0])
+    np.testing.assert_array_equal(test_y, [30.0])

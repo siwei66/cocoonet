@@ -1,6 +1,10 @@
 """Host-side reads of synchronized data for model execution."""
 
-from collections.abc import Iterator, Mapping
+from asyncio import to_thread
+from collections.abc import Awaitable, Callable, Iterator, Mapping
+from functools import partial
+from itertools import chain, islice
+from math import prod
 from pathlib import Path
 from typing import Literal
 
@@ -10,9 +14,9 @@ from numpy.lib.npyio import NpzFile
 from numpy.typing import NDArray
 
 from cocoonet._contracts.data import FoldRecord, SampleRecord
-from cocoonet._contracts.execution import TaskKind
+from cocoonet._contracts.execution import ModelFamily, TaskKind
 from cocoonet._contracts.failure import FailureRecord, FailureScope, TraceContext, validate_failure_record
-from cocoonet._contracts.identity import DatasetId, FailureId, SampleId, ScalarLabel
+from cocoonet._contracts.identity import DatasetId, FailureId, ModelId, ParentId, SampleId, ScalarLabel
 from cocoonet._contracts.prediction import (
     ClassificationPredictions,
     RegressionPredictions,
@@ -21,10 +25,18 @@ from cocoonet._contracts.prediction import (
 )
 from cocoonet._contracts.state import AttemptStatus
 from cocoonet._dataset import FloatingPrecision
-from cocoonet._storage.paths import WorkerStorageLayout, resolve_worker_dataset_source
-from cocoonet._type_validation import validate_args
+from cocoonet._execution_codec import (
+    _JsonValue,
+    decode_execution_message,
+    encode_execution_message,
+    execution_inline_buffer_budget,
+)
+from cocoonet._storage.paths import WorkerStorageLayout, resolve_worker_dataset_source, worker_trusted_model_path
+from cocoonet._type_validation import validate_args, validate_declared_types
 
-type _ExecutionPopulation = tuple[Iterator[memoryview], NDArray[np.float64] | tuple[ScalarLabel, ...]]
+type _ExecutionTargets = NDArray[np.float64] | tuple[ScalarLabel, ...]
+type _ExecutionPopulation = tuple[Iterator[memoryview], _ExecutionTargets]
+type _DeferredExecutionPopulation = tuple[Callable[[], tuple[tuple[int, ...], Iterator[memoryview]]], _ExecutionTargets]
 
 
 @validate_args
@@ -240,7 +252,7 @@ def read_execution_feature_matrix(
 
 
 @validate_args
-def iter_execution_feature_chunks(  # noqa: C901
+def iter_execution_feature_chunks(
     layout: WorkerStorageLayout,
     dataset_id: DatasetId,
     samples: tuple[SampleRecord, ...],
@@ -290,6 +302,140 @@ def iter_execution_feature_chunks(  # noqa: C901
 
     Node usage scope: Worker - Streams a population's features in bounded chunks on the host.
     """
+    batches = _iter_execution_feature_batches(
+        layout,
+        dataset_id,
+        samples,
+        floating_precision=floating_precision,
+        max_chunk_bytes=max_chunk_bytes,
+        feature_columns=feature_columns,
+    )
+    return _chunk_execution_feature_batches(batches, max_chunk_bytes)
+
+
+def _chunk_execution_feature_batches(
+    batches: Iterator[NDArray[np.floating]], max_chunk_bytes: int
+) -> Iterator[memoryview]:
+    """Split each array into bounded contiguous byte views."""
+    for batch in batches:
+        raw = memoryview(batch).cast("B")
+        for offset in range(0, len(raw), max_chunk_bytes):
+            yield raw[offset : offset + max_chunk_bytes]
+
+
+def open_execution_feature_chunks(
+    batches: Iterator[NDArray[np.floating]],
+    *,
+    sample_count: int,
+    max_chunk_bytes: int,
+) -> tuple[tuple[int, ...], Iterator[memoryview]]:
+    """Read the population shape and open its byte stream.
+
+    Parameters
+    ----------
+    batches : iterator of numpy.ndarray
+        Ordered contiguous feature batches with a leading sample axis
+        and matching per-sample dimensions.
+    sample_count : int
+        Positive number of samples in the whole population.
+    max_chunk_bytes : int
+        Positive byte upper bound for each yielded chunk.
+
+    Returns
+    -------
+    tuple
+        Population shape and an iterator of contiguous feature bytes in
+        the original batch order.
+
+    Raises
+    ------
+    TypeError
+        If an argument has an incorrect runtime type.
+    ValueError
+        If a size is nonpositive or no first batch with a sample axis is available.
+
+    Notes
+    -----
+    Only the first batch is read when this function opens the stream.
+    Its bytes are yielded before any remaining batch is read.
+
+    Node usage scope: Worker - Supplies the shape and byte stream needed for host-side execution transport.
+    """
+    validate_declared_types(batches, expected_type=Iterator, field="batches")
+    validate_declared_types(sample_count, expected_type=int, field="sample_count")
+    validate_declared_types(max_chunk_bytes, expected_type=int, field="max_chunk_bytes")
+    if sample_count < 1 or max_chunk_bytes < 1:
+        raise ValueError("sample_count and max_chunk_bytes must be positive.")
+
+    first = next(batches, None)
+    if first is None or not first.shape or first.shape[0] == 0:
+        raise ValueError("An execution feature stream requires a nonempty first batch with a sample axis.")
+
+    shape = (sample_count, *first.shape[1:])
+    return shape, _chunk_execution_feature_batches(chain((first,), batches), max_chunk_bytes)
+
+
+@validate_args
+def open_execution_feature_population(
+    layout: WorkerStorageLayout,
+    dataset_id: DatasetId,
+    samples: tuple[SampleRecord, ...],
+    *,
+    floating_precision: FloatingPrecision,
+    max_chunk_bytes: int,
+    feature_columns: tuple[str, ...] = (),
+) -> tuple[tuple[int, ...], Iterator[memoryview]]:
+    """Open one synchronized feature population for execution transport.
+
+    Parameters
+    ----------
+    layout : WorkerStorageLayout
+        Worker layout containing the synchronized dataset.
+    dataset_id : DatasetId
+        Identifier of the dataset containing the samples.
+    samples : tuple of SampleRecord
+        Nonempty worker sample records in the intended execution order.
+    floating_precision : FloatingPrecision
+        Precision used to read the feature arrays.
+    max_chunk_bytes : int
+        Positive byte upper bound for each emitted chunk.
+    feature_columns : tuple of str, optional
+        Ordered inline Parquet columns. Empty selects file-backed samples.
+
+    Returns
+    -------
+    tuple
+        Full population shape and a lazy iterator of contiguous feature bytes.
+
+    Raises
+    ------
+    TypeError
+        If an argument has an incorrect runtime type.
+    ValueError
+        If the population is empty, the chunk limit is invalid, or the
+        sample references or shapes are invalid.
+
+    Notes
+    -----
+    Read the first batch to determine the sample dimensions. Open training
+    and testing populations in sequence so their feature batches need not
+    be held together.
+
+    Node usage scope: Worker - Opens a sized feature stream on the worker host.
+    """
+    batches = _iter_execution_feature_batches(
+        layout,
+        dataset_id,
+        samples,
+        floating_precision=floating_precision,
+        max_chunk_bytes=max_chunk_bytes,
+        feature_columns=feature_columns,
+    )
+    return open_execution_feature_chunks(batches, sample_count=len(samples), max_chunk_bytes=max_chunk_bytes)
+
+
+def _execution_feature_first_source(samples: tuple[SampleRecord, ...], max_chunk_bytes: int) -> str:
+    """Validate population inputs before any feature read and return the first source."""
     if not samples:
         raise ValueError("An execution feature population must contain samples.")
     if max_chunk_bytes < 1:
@@ -301,10 +447,25 @@ def iter_execution_feature_chunks(  # noqa: C901
         if not isinstance(source, str):
             raise ValueError(f"Execution sample {sample.sample_id!r} requires a synchronized file reference.")
         sources.append(source)
+    return sources[0]
 
-    # Size each batch by byte budget so small samples pack together and oversized samples slice cleanly.
-    def _stream() -> Iterator[memoryview]:
-        """Read and yield bounded C-contiguous byte slices for each batch."""
+
+def _iter_execution_feature_batches(
+    layout: WorkerStorageLayout,
+    dataset_id: DatasetId,
+    samples: tuple[SampleRecord, ...],
+    *,
+    floating_precision: FloatingPrecision,
+    max_chunk_bytes: int,
+    feature_columns: tuple[str, ...],
+) -> Iterator[NDArray[np.floating]]:
+    """Read ordered feature batches lazily while preserving their sample dimensions."""
+
+    first_source = _execution_feature_first_source(samples, max_chunk_bytes)
+
+    # Size batches by byte budget while keeping every sample intact.
+    def _stream() -> Iterator[NDArray[np.floating]]:
+        """Read one array batch at a time in input order."""
         dtype = np.dtype(floating_precision)
         if feature_columns:
             sample_bytes = len(feature_columns) * dtype.itemsize
@@ -321,7 +482,7 @@ def iter_execution_feature_chunks(  # noqa: C901
             )
         else:
             first = np.asarray(
-                read_file_backed_execution_sample(layout, dataset_id, sources[0], str(samples[0].sample_label)),
+                read_file_backed_execution_sample(layout, dataset_id, first_source, str(samples[0].sample_label)),
                 dtype=dtype,
                 order="C",
             )
@@ -353,10 +514,7 @@ def iter_execution_feature_chunks(  # noqa: C901
 
             batches = _file_batches()
 
-        for batch in batches:
-            raw = memoryview(batch).cast("B")
-            for offset in range(0, len(raw), max_chunk_bytes):
-                yield raw[offset : offset + max_chunk_bytes]
+        yield from batches
 
     return _stream()
 
@@ -423,28 +581,7 @@ def prepare_execution_inputs(
 
     Node usage scope: Worker - Prepares lazy fold input streams on the worker host.
     """
-    training = tuple(samples[sample_id] for sample_id in fold.training_sample_ids)
-    testing = tuple(samples[sample_id] for sample_id in fold.testing_sample_ids)
-    if not training or not testing:
-        raise ValueError("An execution fold requires training and testing samples.")
-
-    training = tuple(training[index] for index in rng.permutation(len(training)))
-    train_targets = tuple(sample.target for sample in training)
-    test_targets = tuple(sample.target for sample in testing)
-    train_y: NDArray[np.float64] | tuple[ScalarLabel, ...]
-    test_y: NDArray[np.float64] | tuple[ScalarLabel, ...]
-
-    # Preserve label scalars for classification and use float64 for regression.
-    if task_kind is TaskKind.CLASSIFICATION:
-        train_y = tuple(target for target in train_targets if isinstance(target, str))
-        test_y = tuple(target for target in test_targets if isinstance(target, str))
-        if len(train_y) != len(training) or len(test_y) != len(testing):
-            raise ValueError("Classification targets must be string labels.")
-    else:
-        if not all(isinstance(target, (float, np.floating)) for target in (*train_targets, *test_targets)):
-            raise ValueError("Regression targets must be floating-point values.")
-        train_y = np.asarray(train_targets, dtype=np.float64)
-        test_y = np.asarray(test_targets, dtype=np.float64)
+    (training, train_y), (testing, test_y) = _prepare_execution_fold_targets(fold, samples, task_kind, rng)
 
     train_x = iter_execution_feature_chunks(
         layout,
@@ -463,6 +600,112 @@ def prepare_execution_inputs(
         feature_columns=feature_columns,
     )
     return (train_x, train_y), (test_x, test_y)
+
+
+@validate_args
+def prepare_execution_fold_populations(
+    layout: WorkerStorageLayout,
+    dataset_id: DatasetId,
+    fold: FoldRecord,
+    samples: Mapping[SampleId, SampleRecord],
+    *,
+    task_kind: TaskKind,
+    floating_precision: FloatingPrecision,
+    max_chunk_bytes: int,
+    rng: np.random.Generator,
+    feature_columns: tuple[str, ...] = (),
+) -> tuple[_DeferredExecutionPopulation, _DeferredExecutionPopulation]:
+    """Prepare aligned fold targets and deferred feature population openers.
+
+    Parameters
+    ----------
+    layout : WorkerStorageLayout
+        Worker storage layout containing the synchronized dataset.
+    dataset_id : DatasetId
+        Identifier of the dataset containing the fold's samples.
+    fold : FoldRecord
+        Saved training and testing memberships.
+    samples : mapping of SampleId to SampleRecord
+        Worker records indexed by sample identity.
+    task_kind : TaskKind
+        Regression or classification target representation.
+    floating_precision : FloatingPrecision
+        Precision used to read both feature populations.
+    max_chunk_bytes : int
+        Positive byte upper bound for each emitted chunk.
+    rng : numpy.random.Generator
+        Caller-owned generator advanced by the training shuffle.
+    feature_columns : tuple of str, optional
+        Ordered inline Parquet columns. Empty selects file-backed samples.
+
+    Returns
+    -------
+    tuple
+        Training and testing populations. Each contains a callable that opens
+        its shape and byte iterator, and the targets in the corresponding order.
+
+    Raises
+    ------
+    TypeError
+        If an argument has an incorrect runtime type.
+    KeyError
+        If a saved sample identity has no worker record.
+    ValueError
+        If a population is empty, the chunk limit is invalid, or the target
+        type disagrees with the task.
+
+    Notes
+    -----
+    Feature source validation and the first batch read occur when the
+    corresponding opener is called. Consume training before opening testing.
+
+    Node usage scope: Worker - Prepares independently opened fold populations on the worker host.
+    """
+    if max_chunk_bytes < 1:
+        raise ValueError("max_chunk_bytes must be positive.")
+    (training, train_y), (testing, test_y) = _prepare_execution_fold_targets(fold, samples, task_kind, rng)
+    open_population = partial(
+        open_execution_feature_population,
+        layout,
+        dataset_id,
+        floating_precision=floating_precision,
+        max_chunk_bytes=max_chunk_bytes,
+        feature_columns=feature_columns,
+    )
+    return (partial(open_population, training), train_y), (partial(open_population, testing), test_y)
+
+
+def _prepare_execution_fold_targets(
+    fold: FoldRecord,
+    samples: Mapping[SampleId, SampleRecord],
+    task_kind: TaskKind,
+    rng: np.random.Generator,
+) -> tuple[tuple[tuple[SampleRecord, ...], _ExecutionTargets], tuple[tuple[SampleRecord, ...], _ExecutionTargets]]:
+    """Select ordered fold records and prepare their aligned targets."""
+    training = tuple(samples[sample_id] for sample_id in fold.training_sample_ids)
+    testing = tuple(samples[sample_id] for sample_id in fold.testing_sample_ids)
+    if not training or not testing:
+        raise ValueError("An execution fold requires training and testing samples.")
+
+    training = tuple(training[index] for index in rng.permutation(len(training)))
+    train_targets = tuple(sample.target for sample in training)
+    test_targets = tuple(sample.target for sample in testing)
+    train_y: _ExecutionTargets
+    test_y: _ExecutionTargets
+
+    # Preserve label scalars for classification and use float64 for regression.
+    if task_kind is TaskKind.CLASSIFICATION:
+        train_y = tuple(target for target in train_targets if isinstance(target, str))
+        test_y = tuple(target for target in test_targets if isinstance(target, str))
+        if len(train_y) != len(training) or len(test_y) != len(testing):
+            raise ValueError("Classification targets must be string labels.")
+    else:
+        if not all(isinstance(target, (float, np.floating)) for target in (*train_targets, *test_targets)):
+            raise ValueError("Regression targets must be floating-point values.")
+        train_y = np.asarray(train_targets, dtype=np.float64)
+        test_y = np.asarray(test_targets, dtype=np.float64)
+
+    return (training, train_y), (testing, test_y)
 
 
 @validate_args
@@ -670,3 +913,981 @@ def build_execution_failure_record(
     )
     validate_failure_record(record)
     return record, status
+
+
+async def upload_execution_buffer(
+    invoke: Callable[[bytes], Awaitable[bytes]],
+    chunks: Iterator[memoryview],
+    *,
+    total_bytes: int,
+    max_header_bytes: int,
+    max_payload_bytes: int,
+) -> str:
+    """Upload one staged input buffer to an isolated execution session.
+
+    Parameters
+    ----------
+    invoke : callable
+        Operation on the attempt's started boundary that returns a framed reply.
+    chunks : iterator of memoryview
+        Nonempty input chunks in byte order. Each encoded request must fit
+        within the configured message bounds.
+    total_bytes : int
+        Positive byte length of the complete staged buffer.
+    max_header_bytes : int
+        Maximum JSON header length in bytes.
+    max_payload_bytes : int
+        Maximum complete request or reply payload length in bytes.
+
+    Returns
+    -------
+    str
+        Session buffer handle after the worker acknowledges every byte.
+
+    Raises
+    ------
+    TypeError
+        If an argument or frame field has an incorrect runtime type.
+    ValueError
+        If a size is invalid, an upload is incomplete, or a reply
+        contradicts the request.
+
+    Notes
+    -----
+    The caller serializes boundary operations. Chunk reads run off the
+    event loop. After cancellation, the current read may still finish,
+    so discard the iterator. Partial buffers remain owned by the session,
+    so an upload error must end the attempt and close it.
+
+    Node usage scope: Worker - Streams a host-side input buffer to the isolated session.
+    """
+    # Keep the iterator lazy. The message codec validates each bounded frame.
+    validate_declared_types(chunks, expected_type=Iterator, field="chunks")
+    validate_declared_types(total_bytes, expected_type=int, field="total_bytes")
+    if total_bytes < 1:
+        raise ValueError("total_bytes must be positive.")
+
+    async def exchange(metadata: dict[str, _JsonValue], buffers: tuple[memoryview, ...]) -> dict[str, object]:
+        """Send a bounded request and decode its metadata-only acknowledgement."""
+        request = encode_execution_message(metadata, buffers, max_header_bytes, max_payload_bytes)
+        reply = await invoke(request)
+        if len(reply) > max_payload_bytes:
+            raise ValueError("Staged buffer reply exceeds max_payload_bytes.")
+        reply_metadata, reply_buffers = decode_execution_message(reply, max_header_bytes)
+        if reply_buffers:
+            raise ValueError("Staged buffer acknowledgement must not contain buffers.")
+        return reply_metadata
+
+    started = await exchange({"operation": "begin_buffer", "total_bytes": total_bytes}, ())
+    handle = started.get("buffer_handle")
+    received = started.get("received_bytes")
+    if not isinstance(handle, str) or not handle or type(received) is not int or received != 0:
+        raise ValueError("Invalid staged buffer allocation acknowledgement.")
+
+    # Read each chunk off the event loop after the previous write is acknowledged.
+    offset = 0
+    while next_chunks := await to_thread(tuple, islice(chunks, 1)):
+        (chunk,) = next_chunks
+        validate_declared_types(chunk, expected_type=memoryview, field="chunk")
+        end = offset + chunk.nbytes
+        if end == offset or end > total_bytes:
+            raise ValueError("Staged buffer chunk must be nonempty and fit within total_bytes.")
+        metadata = await exchange(
+            {"operation": "append_buffer_chunk", "buffer_handle": handle, "offset": offset}, (chunk,)
+        )
+        received = metadata.get("received_bytes")
+        if type(received) is not int or received != end:
+            raise ValueError("Staged buffer acknowledgement does not match the uploaded byte count.")
+        offset = end
+
+    if offset != total_bytes:
+        raise ValueError("Staged buffer upload ended before total_bytes.")
+    return handle
+
+
+@validate_args
+async def invoke_execution_fold_fit(
+    invoke: Callable[[bytes], Awaitable[bytes]],
+    model_handle: str,
+    feature_shape: tuple[int, ...],
+    *,
+    max_header_bytes: int,
+    max_payload_bytes: int,
+    buffers: tuple[memoryview, ...] = (),
+    buffer_handles: tuple[str, ...] = (),
+    labels: tuple[str, ...] | None = None,
+) -> str:
+    """Send training inputs to the configured isolated fold fit operation.
+
+    Parameters
+    ----------
+    invoke : callable
+        Operation on the attempt's started execution boundary.
+    model_handle : str
+        Pristine model handle returned by the same execution session.
+    feature_shape : tuple of int
+        Shape of the training features, including the sample dimension.
+    max_header_bytes : int
+        Maximum JSON header length in bytes.
+    max_payload_bytes : int
+        Maximum complete request or reply payload length in bytes.
+    buffers : tuple of memoryview, optional
+        Inline training feature and optional regression target buffers.
+    buffer_handles : tuple of str, optional
+        Handles for completed staged buffers in the same order as inline buffers.
+    labels : tuple of str or None, optional
+        Classification labels in training row order. Regression uses a binary target buffer.
+
+    Returns
+    -------
+    str
+        Fitted model handle for the subsequent prediction request.
+
+    Raises
+    ------
+    TypeError
+        If an argument or frame field has an incorrect runtime type.
+    ValueError
+        If buffers are missing or ambiguous, a frame is invalid, or the
+        configured fit reply does not contain only a fitted handle.
+
+    Notes
+    -----
+    Select the inline or staged form before calling. The caller serializes
+    boundary operations. The isolated session owns the fitted model.
+
+    Node usage scope: Worker - Sends one fold's training inputs from the host to the isolated session.
+    """
+    if bool(buffers) == bool(buffer_handles):
+        raise ValueError("Fit requires either inline buffers or staged buffer handles.")
+
+    metadata = _execution_fit_metadata(model_handle, feature_shape, labels, buffer_handles)
+
+    request = encode_execution_message(metadata, buffers, max_header_bytes, max_payload_bytes)
+    reply = await invoke(request)
+    if len(reply) > max_payload_bytes:
+        raise ValueError("Fit reply exceeds max_payload_bytes.")
+    reply_metadata, reply_buffers = decode_execution_message(reply, max_header_bytes)
+    fit_handle = reply_metadata.get("fit_handle")
+    if reply_metadata.keys() != {"fit_handle"} or reply_buffers or not isinstance(fit_handle, str) or not fit_handle:
+        raise ValueError("Configured fit reply must contain only a fitted handle.")
+    return fit_handle
+
+
+def _execution_fit_metadata(
+    model_handle: str,
+    feature_shape: tuple[int, ...],
+    labels: tuple[str, ...] | None,
+    buffer_handles: tuple[str, ...] = (),
+) -> dict[str, _JsonValue]:
+    """Build the fit metadata shared by frame sizing and sending."""
+    metadata: dict[str, _JsonValue] = {
+        "operation": "fit",
+        "handle": model_handle,
+        "feature_shape": list(feature_shape),
+    }
+    if buffer_handles:
+        metadata["buffer_handles"] = list(buffer_handles)
+    if labels is not None:
+        metadata["targets"] = list(labels)
+    return metadata
+
+
+@validate_args
+async def invoke_execution_fold_predict(
+    invoke: Callable[[bytes], Awaitable[bytes]],
+    fit_handle: str,
+    feature_shape: tuple[int, ...],
+    *,
+    max_header_bytes: int,
+    max_payload_bytes: int,
+    buffer: memoryview | None = None,
+    buffer_handle: str | None = None,
+) -> tuple[dict[str, object], tuple[memoryview, ...]]:
+    """Send testing features to the configured isolated fold prediction.
+
+    Parameters
+    ----------
+    invoke : callable
+        Operation on the attempt's started execution boundary.
+    fit_handle : str
+        Fitted model handle returned by the same execution session.
+    feature_shape : tuple of int
+        Shape of the testing features, including the sample dimension.
+    max_header_bytes : int
+        Maximum JSON header length in bytes.
+    max_payload_bytes : int
+        Maximum complete request or reply payload length in bytes.
+    buffer : memoryview or None, optional
+        Inline testing feature buffer.
+    buffer_handle : str or None, optional
+        Handle of the completed staged testing feature buffer.
+
+    Returns
+    -------
+    tuple
+        Decoded prediction metadata and binary buffers for host-side validation.
+
+    Raises
+    ------
+    TypeError
+        If an argument or frame field has an incorrect runtime type.
+    ValueError
+        If the input buffer selection or a request or reply frame is invalid.
+
+    Notes
+    -----
+    Select the inline or staged form before calling. The caller serializes
+    boundary operations and keeps testing targets for local evaluation.
+
+    Node usage scope: Worker - Sends testing inputs and receives data-only predictions on the host.
+    """
+    if (buffer is None) == (buffer_handle is None):
+        raise ValueError("Prediction requires either an inline buffer or a staged buffer handle.")
+
+    metadata = _execution_predict_metadata(fit_handle, feature_shape)
+    buffers = () if buffer is None else (buffer,)
+    if buffer_handle is not None:
+        metadata["buffer_handles"] = [buffer_handle]
+
+    request = encode_execution_message(metadata, buffers, max_header_bytes, max_payload_bytes)
+    reply = await invoke(request)
+    if len(reply) > max_payload_bytes:
+        raise ValueError("Prediction reply exceeds max_payload_bytes.")
+    return decode_execution_message(reply, max_header_bytes)
+
+
+def _execution_predict_metadata(fit_handle: str, feature_shape: tuple[int, ...]) -> dict[str, _JsonValue]:
+    """Build the prediction metadata shared by frame sizing and sending."""
+    return {"operation": "predict", "fit_handle": fit_handle, "feature_shape": list(feature_shape)}
+
+
+@validate_args
+def decode_regression_execution_reply(
+    metadata: dict[str, object],
+    buffers: tuple[memoryview, ...],
+    *,
+    fold: FoldRecord,
+) -> RegressionPredictions:
+    """Decode and validate predictions from an isolated regression fold.
+
+    Parameters
+    ----------
+    metadata : dict
+        Decoded prediction metadata declaring the floating_precision of
+        the returned vector.
+    buffers : tuple of memoryview
+        One contiguous buffer containing predictions in testing row order.
+    fold : FoldRecord
+        Saved fold supplying the testing sample identities and order.
+
+    Returns
+    -------
+    RegressionPredictions
+        Standardized predictions in the saved testing order with their
+        supplied floating-point precision preserved.
+
+    Raises
+    ------
+    TypeError
+        If an argument or decoded value has an incorrect runtime type.
+    ValueError
+        If the reply is malformed or the values violate the regression
+        prediction contract.
+
+    Notes
+    -----
+    Prediction adapters return values in testing row order. Test sample
+    identities come from the host fold rather than the isolated reply.
+
+    Node usage scope: Worker - Converts regression reply bytes into validated host-side predictions.
+    """
+    precision = metadata.get("floating_precision")
+    if not isinstance(precision, str) or precision not in ("float16", "float32", "float64"):
+        raise ValueError("Regression reply requires a supported floating_precision.")
+    if len(buffers) != 1 or not buffers[0].c_contiguous:
+        raise ValueError("Regression reply requires one contiguous prediction buffer.")
+
+    values = np.frombuffer(buffers[0], dtype=np.dtype(precision))
+    return validate_regression_execution_outputs(values, fold.testing_sample_ids, fold=fold)
+
+
+@validate_args
+def decode_classification_execution_reply(
+    metadata: dict[str, object],
+    buffers: tuple[memoryview, ...],
+    *,
+    fold: FoldRecord,
+    class_labels: tuple[ScalarLabel, ...],
+) -> ClassificationPredictions:
+    """Decode and validate predictions from an isolated classification fold.
+
+    Parameters
+    ----------
+    metadata : dict
+        Decoded prediction metadata declaring floating_precision,
+        predicted_labels in testing row order, and class_labels in
+        probability column order.
+    buffers : tuple of memoryview
+        One contiguous buffer containing the row-major probability matrix.
+    fold : FoldRecord
+        Saved fold supplying the testing sample identities and order.
+    class_labels : tuple of ScalarLabel
+        Authoritative class vocabulary in the required column order.
+
+    Returns
+    -------
+    ClassificationPredictions
+        Standardized predictions in saved sample and class order with
+        their supplied probability precision preserved.
+
+    Raises
+    ------
+    TypeError
+        If an argument or decoded value has an incorrect runtime type.
+    ValueError
+        If the reply is malformed or the labels or probabilities violate
+        the classification prediction contract.
+
+    Notes
+    -----
+    Prediction adapters return rows in testing order. The reply identifies
+    probability columns so their order can be checked against the vocabulary.
+
+    Node usage scope: Worker - Converts classification reply bytes into validated host-side predictions.
+    """
+    precision = metadata.get("floating_precision")
+    if not isinstance(precision, str) or precision not in ("float16", "float32", "float64"):
+        raise ValueError("Classification reply requires a supported floating_precision.")
+    predicted_labels = metadata.get("predicted_labels")
+    reply_classes = metadata.get("class_labels")
+    if not isinstance(predicted_labels, list) or not isinstance(reply_classes, list):
+        raise ValueError("Classification reply requires predicted_labels and class_labels arrays.")
+    if len(buffers) != 1 or not buffers[0].c_contiguous:
+        raise ValueError("Classification reply requires one contiguous probability buffer.")
+
+    shape = (len(fold.testing_sample_ids), len(class_labels))
+    probabilities = np.frombuffer(buffers[0], dtype=np.dtype(precision)).reshape(shape)
+    return validate_classification_execution_outputs(
+        tuple(predicted_labels),
+        probabilities,
+        fold.testing_sample_ids,
+        tuple(reply_classes),
+        fold=fold,
+        class_labels=class_labels,
+    )
+
+
+async def prepare_execution_input_buffers(
+    invoke: Callable[[bytes], Awaitable[bytes]],
+    sources: tuple[tuple[int, Iterator[memoryview]], ...],
+    *,
+    inline_budget_bytes: int,
+    max_header_bytes: int,
+    max_payload_bytes: int,
+) -> tuple[tuple[memoryview, ...], tuple[str, ...]]:
+    """Prepare a population's input buffers in one transport form.
+
+    Parameters
+    ----------
+    invoke : callable
+        Operation on the attempt's started execution boundary.
+    sources : tuple
+        Ordered pairs of positive byte lengths and lazy chunk iterators.
+        Supply the feature buffer first, followed by any binary targets.
+    inline_budget_bytes : int
+        Maximum combined raw buffer length after reserving space for the
+        inline request metadata and framing. Zero forces staged upload.
+    max_header_bytes : int
+        Maximum JSON header length in bytes for staged requests and replies.
+    max_payload_bytes : int
+        Maximum complete request or reply payload length in bytes.
+
+    Returns
+    -------
+    tuple
+        Inline buffers and staged handles. Exactly one tuple is populated.
+
+    Raises
+    ------
+    TypeError
+        If an argument or chunk has an incorrect runtime type.
+    ValueError
+        If a size is invalid or a stream differs from its declared length.
+
+    Notes
+    -----
+    The caller computes the inline budget for the operation. Only a
+    population that fits that budget is collected into host memory, off
+    the event loop. Inline collection may finish after cancellation, so
+    discard the iterators. The caller closes the session if a staged
+    upload fails.
+
+    Node usage scope: Worker - Selects inline or staged transport for one host-side input population.
+    """
+    validate_declared_types(sources, expected_type=tuple[tuple[int, Iterator], ...], field="sources")
+    validate_declared_types(inline_budget_bytes, expected_type=int, field="inline_budget_bytes")
+    validate_declared_types(max_payload_bytes, expected_type=int, field="max_payload_bytes")
+    if not sources or any(length < 1 for length, _ in sources):
+        raise ValueError("Execution input buffers require positive byte lengths.")
+    if not 0 <= inline_budget_bytes < max_payload_bytes:
+        raise ValueError("inline_budget_bytes must be nonnegative and below max_payload_bytes.")
+
+    # Use one transport form for the entire invocation, including any targets.
+    if sum(length for length, _ in sources) > inline_budget_bytes:
+        handles: list[str] = []
+        for length, chunks in sources:
+            handle = await upload_execution_buffer(
+                invoke,
+                chunks,
+                total_bytes=length,
+                max_header_bytes=max_header_bytes,
+                max_payload_bytes=max_payload_bytes,
+            )
+            handles.append(handle)
+        return (), tuple(handles)
+
+    def collect_inline_buffers() -> tuple[memoryview, ...]:
+        """Collect the bounded inline population off the event loop."""
+        buffers: list[memoryview] = []
+        for length, chunks in sources:
+            data = bytearray()
+            for chunk in chunks:
+                validate_declared_types(chunk, expected_type=memoryview, field="chunk")
+                if not chunk.nbytes or len(data) + chunk.nbytes > length:
+                    raise ValueError("Inline chunk must be nonempty and fit within its declared byte length.")
+                data.extend(chunk.cast("B"))
+            if len(data) != length:
+                raise ValueError("Inline buffer ended before its declared byte length.")
+            buffers.append(memoryview(data).toreadonly())
+        return tuple(buffers)
+
+    return await to_thread(collect_inline_buffers), ()
+
+
+async def predict_prepared_execution_fold(
+    invoke: Callable[[bytes], Awaitable[bytes]],
+    fit_handle: str,
+    feature_shape: tuple[int, ...],
+    feature_chunks: Iterator[memoryview],
+    *,
+    floating_precision: FloatingPrecision,
+    inline_budget_bytes: int | None = None,
+    max_header_bytes: int,
+    max_payload_bytes: int,
+) -> tuple[dict[str, object], tuple[memoryview, ...]]:
+    """Send a prepared testing feature stream and receive the prediction reply.
+
+    Parameters
+    ----------
+    invoke : callable
+        Operation on the attempt's started execution boundary.
+    fit_handle : str
+        Handle of the fitted fold model in the same execution session.
+    feature_shape : tuple of int
+        Shape of the testing feature population, including its sample dimension.
+    feature_chunks : iterator of memoryview
+        Lazy contiguous feature chunks in testing row order.
+    floating_precision : FloatingPrecision
+        Precision used to produce the streamed feature bytes.
+    inline_budget_bytes : int or None, optional
+        Explicit raw feature budget. With None, derive it from the encoded
+        prediction header and payload limits.
+    max_header_bytes : int
+        Maximum JSON header length in bytes.
+    max_payload_bytes : int
+        Maximum complete request or reply payload length in bytes.
+
+    Returns
+    -------
+    tuple
+        Decoded prediction metadata and buffers for host-side validation.
+
+    Raises
+    ------
+    TypeError
+        If an argument or frame field has an incorrect runtime type.
+    ValueError
+        If a size, feature shape, input stream, or reply frame is invalid.
+
+    Notes
+    -----
+    The caller supplies the population shape. The feature stream is
+    consumed once. Testing targets stay with the host.
+
+    Node usage scope: Worker - Sends a prepared testing population for isolated prediction.
+    """
+    validate_declared_types(feature_shape, expected_type=tuple[int, ...], field="feature_shape")
+    validate_declared_types(floating_precision, expected_type=FloatingPrecision, field="floating_precision")
+    if not feature_shape or any(dimension < 1 for dimension in feature_shape):
+        raise ValueError("Prediction feature_shape requires positive dimensions.")
+
+    feature_bytes = prod(feature_shape) * np.dtype(floating_precision).itemsize
+    if inline_budget_bytes is None:
+        inline_budget_bytes = execution_inline_buffer_budget(
+            _execution_predict_metadata(fit_handle, feature_shape),
+            (feature_bytes,),
+            max_header_bytes,
+            max_payload_bytes,
+        )
+    buffers, handles = await prepare_execution_input_buffers(
+        invoke,
+        ((feature_bytes, feature_chunks),),
+        inline_budget_bytes=inline_budget_bytes,
+        max_header_bytes=max_header_bytes,
+        max_payload_bytes=max_payload_bytes,
+    )
+    return await invoke_execution_fold_predict(
+        invoke,
+        fit_handle,
+        feature_shape,
+        max_header_bytes=max_header_bytes,
+        max_payload_bytes=max_payload_bytes,
+        buffer=buffers[0] if buffers else None,
+        buffer_handle=handles[0] if handles else None,
+    )
+
+
+async def fit_prepared_execution_fold(
+    invoke: Callable[[bytes], Awaitable[bytes]],
+    model_handle: str,
+    feature_shape: tuple[int, ...],
+    feature_chunks: Iterator[memoryview],
+    training_targets: NDArray[np.float64] | tuple[ScalarLabel, ...],
+    *,
+    floating_precision: FloatingPrecision,
+    max_chunk_bytes: int,
+    inline_budget_bytes: int | None = None,
+    max_header_bytes: int,
+    max_payload_bytes: int,
+) -> str:
+    """Send a prepared training population and return its fitted handle.
+
+    Parameters
+    ----------
+    invoke : callable
+        Operation on the attempt's started execution boundary.
+    model_handle : str
+        Pristine model handle from the same execution session.
+    feature_shape : tuple of int
+        Shape of the training features, including their sample dimension.
+    feature_chunks : iterator of memoryview
+        Lazy contiguous feature chunks in training row order.
+    training_targets : numpy.ndarray or tuple of ScalarLabel
+        Contiguous one-dimensional float64 regression values or classification
+        labels in the same row order as the training features.
+    floating_precision : FloatingPrecision
+        Precision used to produce the streamed feature bytes.
+    max_chunk_bytes : int
+        Positive byte upper bound for a staged regression target chunk.
+    inline_budget_bytes : int or None, optional
+        Explicit raw input budget. With None, derive it from the encoded
+        fit header and payload limits.
+    max_header_bytes : int
+        Maximum JSON header length in bytes.
+    max_payload_bytes : int
+        Maximum complete request or reply payload length in bytes.
+
+    Returns
+    -------
+    str
+        Fitted fold handle for a subsequent prediction request.
+
+    Raises
+    ------
+    TypeError
+        If an argument or frame field has an incorrect runtime type.
+    ValueError
+        If the shapes, sizes, target layout, or protocol reply are invalid.
+
+    Notes
+    -----
+    The caller supplies the population shape. Feature chunks must fit the
+    staged frame bounds. Only training data is sent.
+
+    Node usage scope: Worker - Sends a prepared training population for isolated fitting.
+    """
+    validate_declared_types(feature_shape, expected_type=tuple[int, ...], field="feature_shape")
+    validate_declared_types(floating_precision, expected_type=FloatingPrecision, field="floating_precision")
+    validate_declared_types(
+        training_targets, expected_type=NDArray[np.float64] | tuple[ScalarLabel, ...], field="training_targets"
+    )
+    validate_declared_types(max_chunk_bytes, expected_type=int, field="max_chunk_bytes")
+    if not feature_shape or any(dimension < 1 for dimension in feature_shape):
+        raise ValueError("Fit feature_shape requires positive dimensions.")
+    if max_chunk_bytes < 1:
+        raise ValueError("max_chunk_bytes must be positive.")
+
+    feature_bytes = prod(feature_shape) * np.dtype(floating_precision).itemsize
+    sources: tuple[tuple[int, Iterator[memoryview]], ...] = ((feature_bytes, feature_chunks),)
+    labels = None
+    if isinstance(training_targets, np.ndarray):
+        if training_targets.ndim != 1 or not training_targets.flags.c_contiguous:
+            raise ValueError("Regression targets must be one-dimensional and C-contiguous.")
+        raw = memoryview(training_targets).cast("B")
+        target_chunks = (raw[offset : offset + max_chunk_bytes] for offset in range(0, raw.nbytes, max_chunk_bytes))
+        sources += ((raw.nbytes, target_chunks),)
+    else:
+        labels = training_targets
+    if len(training_targets) != feature_shape[0]:
+        raise ValueError("Training targets must match the feature row count.")
+
+    if inline_budget_bytes is None:
+        inline_budget_bytes = execution_inline_buffer_budget(
+            _execution_fit_metadata(model_handle, feature_shape, labels),
+            tuple(length for length, _ in sources),
+            max_header_bytes,
+            max_payload_bytes,
+        )
+
+    buffers, handles = await prepare_execution_input_buffers(
+        invoke,
+        sources,
+        inline_budget_bytes=inline_budget_bytes,
+        max_header_bytes=max_header_bytes,
+        max_payload_bytes=max_payload_bytes,
+    )
+    return await invoke_execution_fold_fit(
+        invoke,
+        model_handle,
+        feature_shape,
+        max_header_bytes=max_header_bytes,
+        max_payload_bytes=max_payload_bytes,
+        buffers=buffers,
+        buffer_handles=handles,
+        labels=labels,
+    )
+
+
+@validate_args
+async def execute_prepared_fold(
+    invoke: Callable[[bytes], Awaitable[bytes]],
+    model_handle: str,
+    fold: FoldRecord,
+    training: _DeferredExecutionPopulation,
+    open_test: Callable[[], tuple[tuple[int, ...], Iterator[memoryview]]],
+    *,
+    task_kind: TaskKind,
+    floating_precision: FloatingPrecision,
+    max_chunk_bytes: int,
+    max_header_bytes: int,
+    max_payload_bytes: int,
+    class_labels: tuple[ScalarLabel, ...] = (),
+) -> RegressionPredictions | ClassificationPredictions:
+    """Fit and predict one prepared fold in the same execution session.
+
+    Parameters
+    ----------
+    invoke : callable
+        Operation on the attempt's started execution boundary.
+    model_handle : str
+        Pristine model handle retained by that session.
+    fold : FoldRecord
+        Saved fold supplying the testing sample identities and order.
+    training : tuple
+        Deferred training feature opener and its aligned targets.
+    open_test : callable
+        Deferred testing feature opener. Testing targets stay with the caller.
+    task_kind : TaskKind
+        Registered prediction task kind.
+    floating_precision : FloatingPrecision
+        Precision of both prepared feature streams.
+    max_chunk_bytes : int
+        Positive byte limit for staged regression target chunks.
+    max_header_bytes : int
+        Maximum JSON header length in bytes.
+    max_payload_bytes : int
+        Maximum complete request or reply payload length in bytes.
+    class_labels : tuple of ScalarLabel, optional
+        Authoritative class order, required for classification.
+
+    Returns
+    -------
+    RegressionPredictions or ClassificationPredictions
+        Validated predictions in the saved testing order.
+
+    Raises
+    ------
+    TypeError
+        If an argument or frame field has an incorrect runtime type.
+    ValueError
+        If a classification vocabulary is missing or input or reply validation fails.
+
+    Notes
+    -----
+    Open each population off the event loop, and finish fitting before
+    opening testing features. An in-progress open may finish after
+    cancellation. The caller owns the session lifetime and handles errors
+    from the boundary or feature readers.
+
+    Node usage scope: Worker - Executes a prepared fold and validates its predictions on the host.
+    """
+    if task_kind is TaskKind.CLASSIFICATION and not class_labels:
+        raise ValueError("Classification fold execution requires class_labels.")
+
+    open_train, training_targets = training
+    train_shape, train_chunks = await to_thread(open_train)
+    fit_handle = await fit_prepared_execution_fold(
+        invoke,
+        model_handle,
+        train_shape,
+        train_chunks,
+        training_targets,
+        floating_precision=floating_precision,
+        max_chunk_bytes=max_chunk_bytes,
+        max_header_bytes=max_header_bytes,
+        max_payload_bytes=max_payload_bytes,
+    )
+    test_shape, test_chunks = await to_thread(open_test)
+    metadata, buffers = await predict_prepared_execution_fold(
+        invoke,
+        fit_handle,
+        test_shape,
+        test_chunks,
+        floating_precision=floating_precision,
+        max_header_bytes=max_header_bytes,
+        max_payload_bytes=max_payload_bytes,
+    )
+    if task_kind is TaskKind.CLASSIFICATION:
+        return decode_classification_execution_reply(metadata, buffers, fold=fold, class_labels=class_labels)
+    return decode_regression_execution_reply(metadata, buffers, fold=fold)
+
+
+@validate_args
+async def invoke_execution_model_load(
+    invoke: Callable[[bytes], Awaitable[bytes]],
+    metadata: dict[str, _JsonValue],
+    buffers: tuple[memoryview, ...],
+    *,
+    max_header_bytes: int,
+    max_payload_bytes: int,
+) -> str:
+    """Send a model load request to a started execution session.
+
+    Parameters
+    ----------
+    invoke : callable
+        Operation on the attempt's started execution boundary.
+    metadata : dict
+        Model family and extension for an executable artifact, or model
+        family and specification for a declarative envelope.
+    buffers : tuple of memoryview
+        Artifact or data buffers that fit in one request frame.
+    max_header_bytes : int
+        Maximum JSON header length in bytes.
+    max_payload_bytes : int
+        Maximum complete request or reply payload length in bytes.
+
+    Returns
+    -------
+    str
+        Model handle owned by the execution session.
+
+    Raises
+    ------
+    TypeError
+        If an argument or frame field has an incorrect runtime type.
+    ValueError
+        If the input contains reserved fields, a frame is invalid, or the
+        reply does not contain only a model handle.
+
+    Notes
+    -----
+    The isolated worker owns admission and any artifact deserialization.
+    Use the returned handle only with the session that issued it.
+
+    Node usage scope: Worker - Sends model inputs from the host to the isolated session.
+    """
+    if "operation" in metadata or "trust_mode" in metadata:
+        raise ValueError("Model load metadata cannot supply operation or trust_mode.")
+
+    request = encode_execution_message(
+        {"operation": "load_model", **metadata}, buffers, max_header_bytes, max_payload_bytes
+    )
+    reply = await invoke(request)
+    if len(reply) > max_payload_bytes:
+        raise ValueError("Model load reply exceeds max_payload_bytes.")
+    reply_metadata, reply_buffers = decode_execution_message(reply, max_header_bytes)
+    handle = reply_metadata.get("handle")
+    if reply_metadata.keys() != {"handle"} or reply_buffers or not isinstance(handle, str) or not handle:
+        raise ValueError("Model load reply must contain only a model handle.")
+    return handle
+
+
+@validate_args
+async def invoke_trusted_worker_model_load(
+    invoke: Callable[[bytes], Awaitable[bytes]],
+    layout: WorkerStorageLayout,
+    parent_id: ParentId,
+    model_id: ModelId,
+    family: ModelFamily,
+    extension: str,
+    *,
+    max_header_bytes: int,
+    max_payload_bytes: int,
+) -> str:
+    """Load a managed private model artifact in an isolated session.
+
+    Parameters
+    ----------
+    invoke : callable
+        Operation on the attempt's started private execution boundary.
+    layout : WorkerStorageLayout
+        Worker layout containing the synchronized model.
+    parent_id : ParentId
+        Parent owning the managed artifact.
+    model_id : ModelId
+        Identifier of the model within that parent.
+    family : ModelFamily
+        Registered model family.
+    extension : str
+        Selected artifact extension, including the leading dot.
+    max_header_bytes : int
+        Maximum JSON header length in bytes.
+    max_payload_bytes : int
+        Positive limit on the complete request or reply payload in bytes.
+
+    Returns
+    -------
+    str
+        Model handle owned by the execution session.
+
+    Raises
+    ------
+    TypeError
+        If an argument or frame field has an incorrect runtime type.
+    ValueError
+        If the selected path or frame size is invalid.
+    StorageError
+        If the managed path cannot be physically resolved.
+    OSError
+        If the artifact cannot be opened or read.
+
+    Notes
+    -----
+    Read opaque bytes off the event loop. The isolated worker owns private
+    admission, family-specific loading, and the lifetime of the model.
+
+    Node usage scope: Worker - Sends a bounded managed artifact to the private execution session.
+    """
+    if max_payload_bytes < 1:
+        raise ValueError("max_payload_bytes must be positive.")
+
+    def read_artifact() -> bytes:
+        """Read at most the frame limit from the selected managed path."""
+        path = worker_trusted_model_path(layout, parent_id, model_id, extension)
+        with path.open("rb") as stream:
+            return stream.read(max_payload_bytes)
+
+    artifact = await to_thread(read_artifact)
+    if len(artifact) >= max_payload_bytes:
+        raise ValueError("Trusted model artifact cannot fit within max_payload_bytes.")
+
+    return await invoke_execution_model_load(
+        invoke,
+        {"family": family.value, "extension": extension},
+        (memoryview(artifact),),
+        max_header_bytes=max_header_bytes,
+        max_payload_bytes=max_payload_bytes,
+    )
+
+
+@validate_args
+async def execute_worker_fold(
+    invoke: Callable[[bytes], Awaitable[bytes]],
+    model_handle: str,
+    layout: WorkerStorageLayout,
+    dataset_id: DatasetId,
+    fold: FoldRecord,
+    samples: Mapping[SampleId, SampleRecord],
+    *,
+    task_kind: TaskKind,
+    floating_precision: FloatingPrecision,
+    max_chunk_bytes: int,
+    max_header_bytes: int,
+    max_payload_bytes: int,
+    rng: np.random.Generator,
+    feature_columns: tuple[str, ...] = (),
+    class_labels: tuple[ScalarLabel, ...] = (),
+) -> tuple[RegressionPredictions | ClassificationPredictions, _ExecutionTargets]:
+    """Evaluate one synchronized fold in an already started session.
+
+    Parameters
+    ----------
+    invoke : callable
+        Operation on the attempt's started execution boundary.
+    model_handle : str
+        Pristine model handle retained by that session.
+    layout : WorkerStorageLayout
+        Worker layout containing the synchronized dataset.
+    dataset_id : DatasetId
+        Identifier of the dataset containing the fold's samples.
+    fold : FoldRecord
+        Saved training and testing memberships.
+    samples : mapping of SampleId to SampleRecord
+        Worker sample records indexed by identity.
+    task_kind : TaskKind
+        Registered prediction task kind.
+    floating_precision : FloatingPrecision
+        Precision used to read both feature populations.
+    max_chunk_bytes : int
+        Positive byte limit for staged feature and regression target chunks.
+    max_header_bytes : int
+        Maximum JSON header length in bytes.
+    max_payload_bytes : int
+        Maximum complete request or reply payload length in bytes.
+    rng : numpy.random.Generator
+        Caller-owned generator advanced by the training shuffle.
+    feature_columns : tuple of str, optional
+        Ordered inline Parquet columns. Empty selects file-backed samples.
+    class_labels : tuple of ScalarLabel, optional
+        Authoritative class order, required for classification.
+
+    Returns
+    -------
+    tuple
+        Validated predictions and testing targets in the saved testing order.
+
+    Raises
+    ------
+    TypeError
+        If an argument or frame field has an incorrect runtime type.
+    KeyError
+        If a saved sample identity has no worker record.
+    ValueError
+        If the input, reply, or fold does not satisfy the execution contract.
+    OSError
+        If a synchronized feature file cannot be opened or read.
+
+    Notes
+    -----
+    Fit before opening testing features. Testing targets stay on the host
+    for scientific evaluation. The caller owns the session lifetime.
+
+    Node usage scope: Worker - Connects synchronized fold preparation to isolated fit and prediction.
+    """
+    training, (open_test, testing_targets) = prepare_execution_fold_populations(
+        layout,
+        dataset_id,
+        fold,
+        samples,
+        task_kind=task_kind,
+        floating_precision=floating_precision,
+        max_chunk_bytes=max_chunk_bytes,
+        rng=rng,
+        feature_columns=feature_columns,
+    )
+    predictions = await execute_prepared_fold(
+        invoke,
+        model_handle,
+        fold,
+        training,
+        open_test,
+        task_kind=task_kind,
+        floating_precision=floating_precision,
+        max_chunk_bytes=max_chunk_bytes,
+        max_header_bytes=max_header_bytes,
+        max_payload_bytes=max_payload_bytes,
+        class_labels=class_labels,
+    )
+    return predictions, testing_targets
