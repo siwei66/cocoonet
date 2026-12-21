@@ -351,8 +351,9 @@ def test_supervise_attempt_resources_handles_exhaustion_or_completion(reply_read
 def test_run_supervised_attempt_returns_reply_or_exhausted_resources(reply_ready: bool) -> None:
     """Return a completed frame or report the reserves that ended the attempt."""
     directory = Path(__file__).resolve().parent
+    reserve_pct = 1.0 if reply_ready else 100.0
     monitor = _worker_resources.WorkerResourceMonitor(
-        disk_path=directory, memory_reserve_pct=100.0, disk_reserve_pct=100.0
+        disk_path=directory, memory_reserve_pct=reserve_pct, disk_reserve_pct=reserve_pct
     )
     backend = _oci.OCIContainerBackend(
         runtime=directory / "docker",

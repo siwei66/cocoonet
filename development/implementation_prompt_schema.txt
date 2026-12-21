@@ -150,7 +150,8 @@ Then continue with the next unit. Propose only. The requirements are same:
 ## For phase end implementation verification:
 
 ```text
-Verify the currently implementated units of the implemented phases in the perspective of the entire module, especially as a light-weight scientific python module.
+Verify the currently implementated units of phase 5 and the used implemented phases units in the perspective of the entire module, especially as a light-weight scientific python module.
+
 Verify the `contracts.md` and `roadmap.md` requirements in the perspective of the entire module too, analyze the over-engineering and over-complicating risk based on the basic demand, do not treat every demand as ground truth and verify the demand compliance and the risk level.
 
 The verification is not asking for rejecting every demand, but simply a compliance and implementation risk level analysis, and an implementation and phase design review.

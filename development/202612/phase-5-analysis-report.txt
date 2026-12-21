@@ -1,0 +1,187 @@
+Below is an inspection-only verification of the implemented **Phase 5** units, the **Phases 1–4** units they depend on, and the overall **`contracts.md`** / **`roadmap.md`** design from the perspective of a **lightweight scientific Python module**. No files were modified.
+
+---
+
+## 1. Verification Snapshot & Codebase Scale
+
+### Automated checks run (read-only in the `cocoonet` env, Python 3.14.7)
+- **Ruff (`src`, `tests`)**: Passed (`0` issues).
+- **Mypy (`src`, `tests`)**: Passed (`0` issues across 67 files).
+- **Black (`--check src tests`)**: Passed (`67 files would be left unchanged`).
+- **Pytest (`-p no:cacheprovider`)**: **1 failed, 2,204 passed, 18 skipped** (46.7s).
+  - Failure: `tests/test_worker_control.py` L350–386 (`test_run_supervised_attempt_returns_reply_or_exhausted_resources[True]`) — `AssertionError: assert (None, ('memory', 'disk')) == (b'reply', ())` (real concurrency race; analyzed below).
+
+### Codebase size at Phase 5 of 21 (before any model execution, metrics, or networking)
+
+#### Entire repo (`src` / `tests`)
+- **Source lines**: **23,639** (33 files)
+- **Test lines**: **26,787** (34 files)
+- **Notes**: **50,426 lines total** at 5/21 phases
+
+#### Phase 5 (`_oci`, `_execution_*`, `_worker_*`)
+- **Source lines**: **6,795** (7 files)
+- **Test lines**: **5,749** (7 files)
+- **Notes**: `_execution_data.py` (2,017), `_oci.py` (1,722), `_execution_worker.py` (1,304)
+
+#### Phase 1 (`_contracts/`)
+- **Source lines**: **5,210** (9 files)
+- **Test lines**: —
+- **Notes**: `result.py` (1,388), `state.py` (1,374), `execution.py` (768)
+
+#### Phases 2 & 4 (`_storage/`)
+- **Source lines**: **5,567** (10 files)
+- **Test lines**: —
+- **Notes**: `paths.py` (1,160), `logging.py` (943), `dataset_reference.py` (865)
+
+#### Phases 3 & 4 (`evaluation_task.py`)
+- **Source lines**: **2,657** (1 file)
+- **Test lines**: —
+- **Notes**: Prospective CRUD + cloning only; `run()` not yet implemented
+
+#### Cross-cutting (`_type_validation.py`)
+- **Source lines**: **1,890** (1 file)
+- **Test lines**: ~1,042
+- **Notes**: Custom runtime generic type validator
+
+---
+
+## 2. Implementation Verification: Phase 5 & Used Phases 1–4 Units
+
+### Critical / High Defects & Cross-Phase Contract Violations
+
+#### 1. [CRITICAL] Root vs. Worker Training Sample Order Contradiction
+- **Root (`evaluation_task.py` L1514–1519, `EvaluationTask.get_sample_order`)**: `get_sample_order(fold_id)` shuffles only when `schedule.configuration.shuffle` is `True`, using stdlib `random.Random(seed).shuffle(sample_ids)` (MT19937).
+- **Worker (`_execution_data.py` L682–694, `_prepare_execution_fold_targets`)**: `_prepare_execution_fold_targets` **always** shuffles unconditionally (no `shuffle: bool` toggle) using `rng.permutation(len(training))` where `rng: np.random.Generator` (PCG64).
+- **Impact**: Even with the same integer seed, `get_sample_order` on root and `prepare_execution_inputs` / `execute_worker_fold` on worker produce completely different training orders, and `shuffle=False` cannot be honored. This directly violates the determinism contract in `contracts.md` L211 (§1.1, Partition configuration notes).
+
+#### 2. [CRITICAL] Seccomp Violation vs. Crash vs. Model Exception Misclassification in `_oci.py` / `_execution_worker.py`
+- **Default seccomp mismatch**: `_oci.py` L38–40 (`_DEFAULT_DOCKER_SECCOMP_BYTES`) sets `"action":"SCMP_ACT_ERRNO"` for `["socket", "socketpair"]`. `SCMP_ACT_ERRNO` returns `EPERM` (`PermissionError`), **not** `SIGSYS` (exit status 159). Yet `_oci.py` L1680–1685 (`OCIContainerBackend.invoke`) only classifies `exit_code == b"159"` as `"sandbox_violation"` and maps every other nonzero exit code to `"boundary_crash"`. Under Cocoonet's own bundled profile, a forbidden `socket()` call exits with code `1` and is misclassified as an operational `boundary_crash` (`ATTEMPT_FAILED`) rather than `sandbox_violation` (`FIT_PREDICTION`).
+- **Ordinary model exceptions crash the container**: `_execution_worker.py` L152–166 (`serve_execution_session`) lets handler/model exceptions propagate uncaught out of the process, `_oci.py` L1216 (`start_docker_container`) sends container `stderr` to `DEVNULL`, and host callers (`_execution_data.py` L1185–1188, `invoke_execution_fold_fit`) expect only success replies. Consequently, an ordinary scientific model error (e.g., singular matrix, `ValueError` in `fit`) terminates the container with exit `1`, drops the traceback, and is misclassified as an operational `boundary_crash`.
+- **Side effect of blocking `socketpair`**: Standard Python `multiprocessing` / `joblib` (`loky`) / `asyncio` / PyTorch worker primitives rely on `socketpair` / Unix domain sockets; denying `socketpair` breaks multi-CPU scikit-learn (`n_jobs > 1`) inside the container.
+
+#### 3. [HIGH] Verified Race Condition in Resource Watchdog Supervision (`_worker_control.py` / `_worker_resources.py`)
+- In `_worker_control.py` L640–645 (`run_supervised_attempt`) and `_worker_resources.py` L321–333 (`watch_worker_resource_reserves`), `attempt = create_task(execute())` races immediately against `await asyncio.to_thread(monitor.sample)`. If the worker thread returns before `attempt` finishes and fires its `done_callback`, `watch_worker_resource_reserves` cancels `attempt` and returns exhaustion — even when the attempt had already-ready data. This caused the live test failure in `tests/test_worker_control.py` L384 (`test_run_supervised_attempt_returns_reply_or_exhausted_resources`).
+
+#### 4. [HIGH] Inline Dataset Tensor Reshaping (`shape`) Missing on the Worker Data Path
+- `contracts.md` L177 (§1.1, Sample data storage notes) and `contracts.md` L263 (§1.2, `EvaluationTask.load_dataset`) require inline datasets with a configured `shape` (`prod(shape) == len(feature_columns)`) to be reshaped to `(n_samples, *shape)`.
+- `_execution_data.py` L189–255 (`read_execution_feature_matrix`) and `_execution_data.py` L457–523 (`_iter_execution_feature_batches`) accept `feature_columns` but never accept or apply `shape`, always yielding 2D `(n_samples, n_features)`.
+
+#### 5. [HIGH] Unmet Roadmap Phase 5 Promises vs. Implemented Scope
+Comparing `roadmap.md` L139–153 (Phase 5: Technically enforced model execution boundary, Technical route & Unit component map) against code:
+- **Podman**: `_oci.py` L45 (`resolve_oci_runtime`) accepts `"podman"`, but every downstream function (`build_docker_run_command`, `inspect_docker_image`, `create_docker_container`, `OCIContainerBackend`, etc.) hard-rejects anything other than `docker` / `docker.exe`.
+- **OS resource containment**: No `--memory` or `--pids-limit` is passed to `docker run` in `_oci.py` L333–351 (`build_docker_run_command`) (leaving fork-bombs and fast RAM spikes uncontained between watchdog polls), and there are no Windows Job Objects, Linux cgroups, or CPU affinity pinning despite the roadmap text.
+- **Boundary respawn after crash**: Roadmap promises "one boundary reused across folds (respawned after a crash)", whereas `OCIContainerBackend` is single-use and `_worker_evaluation.py` L131–150 (`run_worker_evaluation_attempt`) immediately transitions to `ATTEMPT_FAILED` and aborts. *(Note: aborting on crash is actually cleaner and safer than respawning mid-attempt — the roadmap text should likely be simplified to match.)*
+- **State persistence gap on reserve exhaustion**: In `_worker_evaluation.py` L151–152 (`run_worker_evaluation_attempt`), watchdog-induced termination logs to `sys_logs/` and returns `(None, exhausted)`, leaving `execution_state.csv` stuck in `RUNNING` (unlike `boundary_crash`, which updates it to `ATTEMPT_FAILED`).
+
+#### 6. [MEDIUM] Single-Frame Model Upload Ceiling & Cross-Phase ID Validation Drift
+- `_execution_data.py` L1900–1916 (`invoke_trusted_worker_model_load`) sends the entire model artifact in one inline frame (`len(artifact) >= max_payload_bytes` fails) and cannot reuse the `begin_buffer`/`append_buffer_chunk` staging protocol built for features. Small/moderate PyTorch checkpoints (50–500 MB) will easily exceed bounded frame limits.
+- ID format enforcement drifts across Phases 2–5: `configuration.py` L191 (`validate_worker_configuration`) enforces `[a-z0-9]{6}` for `WorkerId`, whereas `_storage/execution_state.py` L138–156 (`validate_execution_state_records`) only checks non-empty strings for `worker_id` and `attempt_id` (allowing `AttemptId("attempt")` in tests despite `contracts.md` L602–603, §2.4 Path and format variants, requiring positive decimal text for `AttemptId` and 6-char alphanumeric for `WorkerId`).
+- `_execution_data.py` L172–185 (`read_inline_execution_samples`) materializes Parquet shards via `table.to_pylist()` (Python dicts + per-cell `isinstance` loops + re-packing into NumPy) instead of zero-copy/columnar Arrow-to-NumPy reads.
+
+---
+
+## 3. `contracts.md` and `roadmap.md` Consistency & Compliance Audit
+
+### Security contradiction: `.dill` visualization files from worker to root
+- **Location**: `contracts.md` L558–561 (§2.2, Worker working directory) and L777–779 (§2.5.4, Logs and visualization files — `roc_curve.dill`, `scatter_plot.dill`, `residual_plot.dill`)
+- **Severity**: **Critical**
+- **Details**: Phase 5 invests ~6,800 lines in OCI/seccomp/non-executable IPC to prevent `pickle`/`dill` deserialization on the host/root, yet workers persist `roc_curve.dill`, `scatter_plot.dill`, and `residual_plot.dill` for the root to load and render. Loading `.dill` from an online/public worker on the root is direct arbitrary code execution, defeating the entire sandbox model. Plot data is numeric/tabular and should be Parquet or JSON.
+
+### Missing `fold_id` in classification `validation_result.parquet`
+- **Location**: `contracts.md` L747–748 (§2.5.3, Result Parquet and CSV tables — `validation_result.parquet`)
+- **Severity**: **Medium**
+- **Details**: Regression includes `fold_id` (`sample_id, sample_label, fold_id, y_true, y_pred`), while classification omits `fold_id` (`sample_id, sample_label, y_true, y_pred, <class>_probability`), losing fold traceability in classification outputs.
+
+### User source directory mutation (`dataset_for_transfer/`)
+- **Location**: `contracts.md` L575–587 (§2.3, Dataset transfer preparation beside source data) vs. `roadmap.md` L116 (Phase 4: Dataset normalization and authoritative realized partitions, Intention)
+- **Severity**: **Medium**
+- **Details**: Writing `dataset_for_transfer/` inside `<source_dataset_root_dir>` contradicts user-source non-ownership and fails on read-only dataset directories (common on shared lab servers/HPC).
+
+### Public vs. internal type export mismatch
+- **Location**: `contracts.md` L24–25 (§1.1, Declaration set), L229 (§1.2, `EvaluationTask.state`), L364 (§1.2, `EvaluationTask.snapshot`) vs. `types.py` L1–27 (`__all__`)
+- **Severity**: **Low–Med**
+- **Details**: `EvaluationTask.state -> ConsolidationState`, `snapshot() -> ModelingSnapshot`, and `get_sample_order(fold_id: FoldId)` expose private types not exported from `cocoonet` or `cocoonet.types` (and `roadmap.md` Phase 3 explicitly designates lifecycle enums as internal).
+
+### Heavy mandatory dependencies in `pyproject.toml`
+- **Location**: `pyproject.toml` L34–44 (`[project].dependencies`) vs. `contracts.md` L896–912 (§3.2, External dependency methods)
+- **Severity**: **Medium**
+- **Details**: `torch` (multi-GB) and `openpyxl` are mandatory core dependencies even for pure tabular scikit-learn users, while `scipy` and `scikit-learn` (required by `contracts.md` §3.2 and Phases 6/8) are absent. Also very tight major/minor floors (`numpy>=2.5.3`, `pandas>=3.0.6`, `torch>=2.14.1`) hurt installability across standard scientific Python environments.
+
+### Unconventional entropy override
+- **Location**: `contracts.md` L838 (§3.1.4, Normalized Shannon entropy of absolute residuals)
+- **Severity**: **Low**
+- **Details**: Setting normalized Shannon entropy `H_norm_i = 1.0` when all residuals are `0` conflates perfect prediction with maximally uniform error. Documented intentionally, but worth confirming scientifically.
+
+---
+
+## 4. Over-Engineering & Over-Complication Risk Analysis (Against the Basic Demand)
+
+**Basic demand (`AGENTS.md` L5–11, §1 Project purpose & §2 Development philosophy; `README.md` L5, Overview)**: *"a lightweight scientific Python module for evaluating machine learning models through independently configured local and online workers... designed for academic and applied research involving small- to moderate-scale models."*
+
+Evaluating each demand and design layer objectively (not rejecting valid requirements, only scoring risk relative to this mission):
+
+### Core scientific contracts (CV split integrity, group/mask separation, deterministic order, exact residual/metric/influence formulas, `NaN`/`Inf`/`NA` distinction)
+- **Scientific / Practical Value**: **Very High**
+- **Over-Engineering Risk**: **Low**
+- **Assessment**: **Keep.** This is Cocoonet's true differentiator and aligns tightly with scientific auditability and reproducibility.
+
+### Managed transparent storage (CSV/Parquet layout, atomic `.partial`/`.staging` publication, protected-path checks)
+- **Scientific / Practical Value**: **High**
+- **Over-Engineering Risk**: **Low–Medium**
+- **Assessment**: **Keep, simplify metadata glue.** Storing CSV metadata inside `attempt_metadata.parquet` footers (`csv/<file>/<field>`) and maintaining 11+ files per model directory adds unnecessary schema coupling.
+
+### Mandatory fail-closed OCI/Docker sandbox for `root-local` workers (Phase 5)
+- **Scientific / Practical Value**: **Low for `root-local`**, **High for public multi-tenant**
+- **Over-Engineering Risk**: **CRITICAL**
+- **Assessment**: **Reassess scope.** Requiring Docker Desktop + WSL2 + custom image build + seccomp for a researcher running their own local models breaks HPC/Colab/institutional use, prevents deserializing user-defined local `sklearn-like`/`torch` classes (unless rebuilt into the container image), and forces a complex stdin/stdout chunked-streaming protocol even for local files (and per-mini-batch pipe streaming in Phase 10). Reserve OCI containers for **untrusted/public** workers; use a clean isolated subprocess (with optional resource limits) for trusted `root-local` / private workers, or allow `:ro` dataset bind-mounts when OCI is used.
+
+### Custom 1,890-line runtime type-checker (`_type_validation.py`) applied to private helpers
+- **Scientific / Practical Value**: **Medium at public API**, **Low internally**
+- **Over-Engineering Risk**: **High**
+- **Assessment**: **Simplify.** With strict `mypy` already enforced on `src` and `tests`, validating every internal helper argument via a 1,890-line reflection engine adds substantial maintenance weight and per-call overhead (including inside chunk-streaming loops). Restrict runtime validation to public APIs and untrusted wire/file boundaries.
+
+### Upfront 21-phase hyper-decomposition & speculative Phase 1 contracts
+- **Scientific / Practical Value**: **Low–Medium**
+- **Over-Engineering Risk**: **High**
+- **Assessment**: **Reassess phasing.** 15 of 21 phases are distributed-systems/security infrastructure; 50k+ LOC exist before a single `fit()`/`predict()` or metric runs. Phase 1 defines 8 orthogonal state enums and 5,210 lines of contracts for Phases 12–20 before real execution experience has validated them — high risk of contract rework when Phases 6–13 actually integrate.
+
+### Callback-layered micro-wrappers in Phase 5 (`_execution_data.py`, `_worker_control.py`)
+- **Scientific / Practical Value**: **Low**
+- **Over-Engineering Risk**: **High**
+- **Assessment**: **Simplify.** 12 chained functions to stream one fold and 9 nested callback layers in `_worker_control.py` make control flow harder to audit and debug (as demonstrated by the watchdog race and missing state-update path) — working against `AGENTS.md`'s human-interpretability goal.
+
+### Speculative duplicate attempts & custom TLS/tiling/auth protocol (Phases 16–18)
+- **Scientific / Practical Value**: **Low for small/moderate research models**
+- **Over-Engineering Risk**: **High**
+- **Assessment**: **Defer / simplify.** Re-implementing a custom TLS framing/auth/heartbeat/tiling protocol plus speculative late-duplicate racing & publication arbitration turns a lightweight scientific library into a bespoke distributed orchestrator. Standard HTTPS/REST (or a simple async worker protocol) without duplicate-attempt racing meets academic multi-machine needs at a fraction of the complexity.
+
+### Multi-tenant public-worker cloud service integration (Phase 20)
+- **Scientific / Practical Value**: **Low for core module**
+- **Over-Engineering Risk**: **CRITICAL**
+- **Assessment**: **Decouple completely.** Designing for hostile multi-tenant public clouds has already forced heavy architectural compromises backward into Phases 1, 5, 6, and 10 (`declarative`-only models, mandatory OCI, no host filesystem, chunked pipe streaming). Treat multi-tenant public workers as a separate optional plugin/extension boundary rather than shaping the entire local scientific core around it.
+
+### Heavy `EvaluationTask` CRUD surface (`add/list/remove` singular+plural+regex+DataFrame+limit+clone)
+- **Scientific / Practical Value**: **Medium**
+- **Over-Engineering Risk**: **Medium**
+- **Assessment**: **Acceptable, monitor growth.** Already 2,657 lines before `run()`, `interrupt()`, or result inspection exist; keep future public methods minimal and composable so `EvaluationTask` does not grow into a 6,000+ line monolith.
+
+---
+
+## 5. Phase Design Review & Pragmatic Recommendations
+
+### 1. Deliver vertical scientific value next (re-prioritize Phases 6–9 & minimal local Phase 13 before expanding infrastructure)
+- Right now, Cocoonet has a massive foundation with zero end-to-end model evaluation. Getting a real `EvaluationTask.run()` working end-to-end on a **local worker** for scikit-learn + custom models + validation + reports (Phases 6 → 7 → 8 → minimal 12/13) will immediately stress-test all Phase 1–5 contracts against real ML workloads and expose any remaining mismatches early.
+
+### 2. Decouple the trust/isolation tiers cleanly
+- **Trusted `root-local` (and private lab workers)**: Run model evaluation in a clean local worker subprocess (sharing the researcher's Python/CUDA environment so custom classes and `n_jobs > 1` work out of the box, with host-side watchdog/timeout supervision).
+- **Untrusted / public online workers**: Keep `OCIContainerBackend` + `ExecutionTrustMode.DECLARATIVE` as an explicit, opt-in/public-worker enforcement backend — and fix the seccomp (`SCMP_ACT_KILL` vs `SCMP_ACT_ERRNO`), structured in-container exception envelope, `--memory`/`--pids-limit`, and `.dill` visualization vulnerabilities before relying on it as a security boundary.
+
+### 3. Fix the 4 verified Phase 5 correctness gaps before building Phase 6 on top of them
+- Unify root (`get_sample_order`) and worker (`_prepare_execution_fold_targets`) shuffle logic and honor `shuffle=False`.
+- Distinguish structured model/handler exceptions from container crashes and fix seccomp `SCMP_ACT_ERRNO` vs. exit-code `159` classification.
+- Eliminate the `run_supervised_attempt` startup race with `watch_worker_resource_reserves` (fixing the failing test).
+- Support configured `shape` reshaping for inline datasets in `_execution_data.py` and allow chunked upload for large model artifacts.
+
+### 4. Slim dependencies and contracts before Phase 6/8
+- Make `torch`, `openpyxl`, etc. optional extras (`cocoonet[torch]`, `cocoonet[excel]`) while declaring `scikit-learn` and `scipy` appropriately, keeping base installation truly lightweight.
+- Replace `.dill` visualization payloads in `contracts.md` §2.5.4 with non-executable Parquet/JSON, add `fold_id` to classification `validation_result.parquet`, and avoid writing `dataset_for_transfer/` into user-owned source directories by default.
