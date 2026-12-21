@@ -1,5 +1,6 @@
 """Worker-side orchestration for one evaluation attempt."""
 
+import errno
 from asyncio import to_thread
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
@@ -19,7 +20,7 @@ from cocoonet._storage.paths import (
     build_worker_parent_storage_layout,
     worker_bundle_publication_paths,
 )
-from cocoonet._type_validation import validate_args
+from cocoonet._storage.publication import StorageError
 from cocoonet._worker_control import (
     WorkerAttemptStoppedError,
     WorkerControl,
@@ -30,7 +31,17 @@ from cocoonet._worker_control import (
 from cocoonet._worker_resources import WorkerResourceMonitor
 
 
-@validate_args
+async def _persist_attempt_status(
+    state_csv: Path,
+    state: ExecutionStateRecord,
+    status: AttemptStatus,
+) -> None:
+    """Atomically transition one current execution-state row to a new status."""
+    rows = await load_execution_state(state_csv)
+    revised = tuple(replace(state, attempt_status=status) if row == state else row for row in rows)
+    await replace_execution_state(state_csv, revised, expected_records=(state,))
+
+
 async def run_worker_evaluation_attempt[Result](
     layout: WorkerStorageLayout,
     state: ExecutionStateRecord,
@@ -144,12 +155,17 @@ async def run_worker_evaluation_attempt[Result](
             ),
         )
         if status is not None:
-            rows = await load_execution_state(parent.execution_state_csv)
-            revised = tuple(replace(state, attempt_status=status) if row == state else row for row in rows)
-            await replace_execution_state(parent.execution_state_csv, revised, expected_records=(state,))
+            await _persist_attempt_status(parent.execution_state_csv, state, status)
         raise
     if exhausted:
         await log_worker_resource_exhaustion(layout, state.worker_id, exhausted)
+        # Keep disk-full fallback intact if persisting the terminal status fails with ENOSPC.
+        try:
+            await _persist_attempt_status(parent.execution_state_csv, state, AttemptStatus.ATTEMPT_FAILED)
+        except (OSError, StorageError) as state_error:
+            cause = state_error.__cause__ if isinstance(state_error, StorageError) else state_error
+            if not (isinstance(cause, OSError) and cause.errno == errno.ENOSPC):
+                raise
     else:
         await log_worker_attempt_lifecycle(layout, state.worker_id, "attempt_finished")
     return result, exhausted

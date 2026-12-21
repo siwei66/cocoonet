@@ -19,7 +19,7 @@ from cocoonet._contracts.identity import (
     validate_identifier,
     validate_label,
 )
-from cocoonet._type_validation import validate_args, validate_declared_types
+from cocoonet._type_validation import validate_declared_types
 
 
 class TaskKind(StrEnum):
@@ -157,7 +157,6 @@ class ConfirmedBoundaryFaultError(RuntimeError):
     Node usage scope: Worker - Carries explicit fault evidence to evaluation supervision.
     """
 
-    @validate_args
     def __init__(
         self,
         kind: Literal["sandbox_violation", "boundary_crash"],

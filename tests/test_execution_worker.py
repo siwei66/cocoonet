@@ -77,6 +77,44 @@ def test_handle_execution_message_rejects_oversized_request() -> None:
         )
 
 
+def test_handle_execution_message_encodes_handler_error_and_keeps_session_alive() -> None:
+    """Return a structured error reply on handler failure so subsequent requests still succeed."""
+
+    def failing_then_ok(
+        trust_mode: ExecutionTrustMode,
+        metadata: dict[str, object],
+        buffers: tuple[memoryview, ...],
+    ) -> tuple[dict[str, _execution_codec._JsonValue], tuple[memoryview, ...]]:
+        """Fail on bad_fit and succeed on echo."""
+        if metadata.get("operation") == "bad_fit":
+            raise ValueError("Singular matrix in fold fit.")
+        return {"mode": trust_mode.value}, buffers
+
+    first = _execution_codec.encode_execution_message({"operation": "bad_fit"}, (), 1024, 2048)
+    second = _execution_codec.encode_execution_message({"operation": "echo"}, (b"ok",), 1024, 2048)
+    reader = BytesIO(len(first).to_bytes(4, "big") + first + len(second).to_bytes(4, "big") + second)
+    writer = BytesIO()
+
+    _execution_worker.serve_execution_session(
+        reader, writer, ExecutionTrustMode.DECLARATIVE, failing_then_ok, max_header_bytes=1024, max_payload_bytes=2048
+    )
+
+    writer.seek(0)
+    assert writer.read(22) == b'\x00\x00\x00\x12{"status":"ready"}'
+    err_size = int.from_bytes(writer.read(4), "big")
+    err_meta, err_buffers = _execution_codec.decode_execution_message(writer.read(err_size), 1024)
+    assert err_buffers == ()
+    with pytest.raises(_execution_data.ExecutionOperationError, match="ValueError: Singular matrix") as caught:
+        _execution_data._raise_if_execution_error(err_meta)
+    assert caught.value.exception_type == "ValueError"
+    assert "Singular matrix in fold fit." in caught.value.remote_traceback
+
+    ok_size = int.from_bytes(writer.read(4), "big")
+    ok_meta, ok_buffers = _execution_codec.decode_execution_message(writer.read(ok_size), 1024)
+    assert ok_meta == {"mode": "declarative"}
+    assert tuple(bytes(buf) for buf in ok_buffers) == (b"ok",)
+
+
 def test_serve_execution_session_writes_readiness_and_ordered_replies() -> None:
     """Serve two framed requests and return when the input ends between frames."""
     first = _execution_codec.encode_execution_message({"operation": "echo"}, (b"first",), 256, 512)
@@ -1613,7 +1651,8 @@ def test_execute_worker_fold_keeps_testing_targets_in_saved_order(tmp_path: Path
             max_chunk_bytes=16,
             max_header_bytes=256,
             max_payload_bytes=512,
-            rng=np.random.default_rng(42),
+            shuffle=True,
+            random_state=42,
         )
     )
 

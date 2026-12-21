@@ -179,7 +179,6 @@ def _encode_execution_message_header(metadata: dict[str, _JsonValue], sizes: tup
     ).encode("utf-8")
 
 
-@validate_args
 def execution_inline_buffer_budget(
     metadata: dict[str, _JsonValue],
     buffer_sizes: tuple[int, ...],

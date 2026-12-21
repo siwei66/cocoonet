@@ -13,10 +13,8 @@ from typing import Literal
 from psutil import Process, virtual_memory
 
 from cocoonet._contracts.identity import AttemptId
-from cocoonet._type_validation import validate_args
 
 
-@validate_args
 def available_bytes_above_reserve(total_bytes: int, available_bytes: int, reserve_pct: float) -> int:
     """Calculate usable RAM or disk bytes above a worker reserve.
 
@@ -58,7 +56,6 @@ def available_bytes_above_reserve(total_bytes: int, available_bytes: int, reserv
     return max(0, available_bytes - reserve_bytes)
 
 
-@validate_args
 def read_worker_disk_headroom(path: Path, reserve_pct: float) -> tuple[int, int, int]:
     """Measure disk headroom on the filesystem backing a worker path.
 
@@ -96,7 +93,6 @@ def read_worker_disk_headroom(path: Path, reserve_pct: float) -> tuple[int, int,
     return usage.total, usage.free, headroom
 
 
-@validate_args
 def read_worker_memory_headroom(reserve_pct: float) -> tuple[int, int, int]:
     """Measure host RAM headroom for the worker.
 
@@ -221,7 +217,6 @@ class WorkerResourceMonitor:
         return cpu, memory, disk
 
 
-@validate_args
 def check_worker_resource_headroom(
     *,
     cpu_capacity: int,
@@ -273,7 +268,6 @@ def check_worker_resource_headroom(
         raise RuntimeError("Worker disk reserve leaves no headroom for a new attempt.")
 
 
-@validate_args
 async def watch_worker_resource_reserves(
     monitor: WorkerResourceMonitor,
     finished: asyncio.Event,
@@ -339,7 +333,6 @@ async def watch_worker_resource_reserves(
     return ()
 
 
-@validate_args
 async def enforce_worker_resource_limits(
     monitor: WorkerResourceMonitor,
     finished: asyncio.Event,
@@ -387,7 +380,6 @@ async def enforce_worker_resource_limits(
     return exhausted
 
 
-@validate_args
 async def start_worker_attempt(
     monitor: WorkerResourceMonitor,
     start_attempt: Callable[[int], Awaitable[None]],
@@ -435,7 +427,6 @@ async def start_worker_attempt(
     await start_attempt(requested_cpus)
 
 
-@validate_args
 def reserve_worker_attempt_cpus(
     reservations: dict[AttemptId, int],
     attempt_id: AttemptId,

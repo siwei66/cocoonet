@@ -91,17 +91,14 @@ def docker_worker_environment() -> Iterator[_DockerWorkerEnvironment]:
         )
 
 
-@pytest.mark.parametrize("runtime", ["docker", "podman"])
-def test_resolve_oci_runtime_finds_selected_executable(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, runtime: Literal["docker", "podman"]
-) -> None:
-    """Resolve the selected name using the host's filename and access rules."""
-    filename = f"{runtime}.exe" if os.name == "nt" else runtime
+def test_resolve_oci_runtime_finds_selected_executable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Resolve Docker using the host's filename and access rules."""
+    filename = "docker.exe" if os.name == "nt" else "docker"
     executable = tmp_path / filename
     executable.touch(mode=0o700)
     monkeypatch.setenv("PATH", str(tmp_path))
 
-    assert _oci.resolve_oci_runtime(runtime) == executable
+    assert _oci.resolve_oci_runtime("docker") == executable
 
 
 def test_resolve_oci_runtime_ignores_relative_entries_and_other_engines(
@@ -332,6 +329,30 @@ def test_build_docker_run_command_declares_cpu_isolation_options(
     )
 
 
+@pytest.mark.parametrize(("memory_bytes", "pids_limit"), [(67108864, 128), (None, 64), (67108864, None)])
+def test_build_docker_run_command_declares_memory_and_pids_limits(
+    memory_bytes: int | None,
+    pids_limit: int | None,
+) -> None:
+    """Emit --memory and --pids-limit flags when configured."""
+    runtime = Path.cwd() / "docker"
+    profile = Path.cwd() / "seccomp.json"
+
+    command = _oci.build_docker_run_command(
+        runtime,
+        image="cocoonet-worker:local",
+        container_name="cocoonet-test",
+        seccomp_profile=profile,
+        scratch_bytes=8192,
+        shm_bytes=4096,
+        memory_bytes=memory_bytes,
+        pids_limit=pids_limit,
+    )
+
+    assert (f"--memory={memory_bytes}b" in command) is (memory_bytes is not None)
+    assert (f"--pids-limit={pids_limit}" in command) is (pids_limit is not None)
+
+
 @pytest.mark.parametrize(
     ("field", "value"),
     [
@@ -346,6 +367,10 @@ def test_build_docker_run_command_declares_cpu_isolation_options(
         ("shm_bytes", 0),
         ("cpu_limit", 0),
         ("cpu_limit", -1),
+        ("memory_bytes", 0),
+        ("memory_bytes", -1),
+        ("pids_limit", 0),
+        ("pids_limit", -1),
         ("gpu_request", ""),
         ("gpu_request", "--privileged"),
         ("gpu_request", "device=0 --privileged"),
@@ -562,12 +587,17 @@ def test_inspect_docker_image_returns_the_id_of_a_local_worker_image(
 
 
 def test_default_docker_seccomp_profile_matches_integrity_check(tmp_path: Path) -> None:
-    """Return canonical seccomp JSON denying network sockets with a matching SHA-256."""
+    """Return canonical seccomp JSON killing network-family sockets with a matching SHA-256."""
     profile_bytes, expected_sha256 = _oci.default_docker_seccomp_profile()
     parsed = json.loads(profile_bytes.decode("utf-8"))
 
     assert parsed["defaultAction"] == "SCMP_ACT_ALLOW"
-    assert parsed["syscalls"] == [{"names": ["socket", "socketpair"], "action": "SCMP_ACT_ERRNO"}]
+    assert parsed["syscalls"] == [
+        {"names": ["socket"], "action": "SCMP_ACT_KILL", "args": [{"index": 0, "value": 2, "op": "SCMP_CMP_EQ"}]},
+        {"names": ["socket"], "action": "SCMP_ACT_KILL", "args": [{"index": 0, "value": 10, "op": "SCMP_CMP_EQ"}]},
+        {"names": ["socket"], "action": "SCMP_ACT_KILL", "args": [{"index": 0, "value": 16, "op": "SCMP_CMP_EQ"}]},
+        {"names": ["socket"], "action": "SCMP_ACT_KILL", "args": [{"index": 0, "value": 17, "op": "SCMP_CMP_EQ"}]},
+    ]
     assert re.fullmatch(r"[0-9a-f]{64}", expected_sha256) is not None
 
     profile_path = tmp_path / "seccomp.json"

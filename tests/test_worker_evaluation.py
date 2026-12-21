@@ -226,3 +226,5 @@ def test_run_worker_evaluation_attempt_logs_worker_system_events(  # noqa: C901
         assert error_record.channel is LogChannel.ERROR
         assert error_record.event == "worker_resource_exhausted"
         assert error_record.attributes == (("memory_exhausted", True), ("disk_exhausted", False))
+        (stored_state,) = asyncio.run(load_execution_state(parent.execution_state_csv))
+        assert stored_state.attempt_status is AttemptStatus.ATTEMPT_FAILED

@@ -22,7 +22,6 @@ from cocoonet._contracts.identity import DatasetId, FoldId, PartitionId, SampleI
 from cocoonet._partition import _decode_partition_configuration, validate_realized_partition_schedule
 from cocoonet._storage.metadata import current_compatibility_metadata
 from cocoonet._storage.publication import discard_staged_file, publish_staged_file, staged_file_path
-from cocoonet._type_validation import validate_declared_types
 
 _PARTITION_ID_PATTERN = r"[a-z0-9]{8}|[1-9][0-9]*"
 
@@ -325,7 +324,6 @@ def persist_partition_schedule(
 
     Node usage scope: Root - Publishes a validated partition schedule.
     """
-    validate_declared_types(replace, expected_type=bool, field="replace")
     if path.suffix.casefold() != ".parquet":
         raise ValueError("Partition schedule paths must use the '.parquet' suffix.")
     if path.is_symlink() or (path.exists() and not replace):

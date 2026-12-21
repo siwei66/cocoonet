@@ -474,7 +474,6 @@ def _validate_npz_sample_shapes(
                 )
 
 
-@validate_args
 def prepare_dataset_reference(
     table: pd.DataFrame,
     schema: InlineDatasetSchema | FileDatasetSchema,
@@ -545,7 +544,6 @@ def prepare_dataset_reference(
     return references
 
 
-@validate_args
 def validate_dataset_association(
     configuration: DatasetConfiguration,
     physical_sources: dict[SampleId, Path],

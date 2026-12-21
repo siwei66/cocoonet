@@ -495,14 +495,11 @@ def realize_partition_schedule(
     configured shuffling when consuming the selected populations.
     Node usage scope: Root - Realizes authoritative fold memberships before persistence.
     """
-    validate_declared_types(random_state_split, expected_type=int | None, field="random_state_split")
     if random_state_split is not None and random_state_split < 0:
         raise ValueError("random_state_split must be nonnegative.")
-    validate_declared_types(search_limit, expected_type=int, field="search_limit")
     if search_limit < 0:
         raise ValueError("search_limit must be nonnegative.")
     validate_partition_configuration(configuration)
-    validate_declared_types(samples, expected_type=tuple, field="samples")
     method = configuration.method
     grouped = method in ("group-train-test-split", "group-k-fold", "stratified-group-k-fold", "leave-one-group-out")
 

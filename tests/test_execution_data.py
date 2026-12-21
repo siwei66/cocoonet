@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
+from random import Random
 from typing import Literal
 
 import numpy as np
@@ -265,8 +266,9 @@ def test_iter_execution_feature_chunks_validates_inputs_eagerly_and_checks_shape
 
 
 @pytest.mark.parametrize("task_kind", [TaskKind.REGRESSION, TaskKind.CLASSIFICATION])
-def test_prepare_execution_inputs_shuffles_only_training(tmp_path: Path, task_kind: TaskKind) -> None:
-    """Keep streamed features and targets aligned while preserving the saved test order."""
+@pytest.mark.parametrize("shuffle", [False, True])
+def test_prepare_execution_inputs_shuffles_only_training(tmp_path: Path, task_kind: TaskKind, shuffle: bool) -> None:
+    """Match EvaluationTask.get_sample_order when shuffling and preserve saved order when unshuffled."""
     layout = build_worker_storage_layout(tmp_path / "worker")
     dataset_id = DatasetId("0123456789ab")
     dataset = worker_dataset_directory(layout, dataset_id)
@@ -292,7 +294,8 @@ def test_prepare_execution_inputs_shuffles_only_training(tmp_path: Path, task_ki
         task_kind=task_kind,
         floating_precision="float32",
         max_chunk_bytes=8,
-        rng=np.random.default_rng(42),
+        shuffle=shuffle,
+        random_state=42 if shuffle else None,
     )
 
     train_parts = list(train_chunks)
@@ -300,17 +303,48 @@ def test_prepare_execution_inputs_shuffles_only_training(tmp_path: Path, task_ki
     assert all(1 <= len(chunk) <= 8 for chunk in (*train_parts, *test_parts))
     train_x = np.frombuffer(b"".join(train_parts), dtype=np.float32)
     test_x = np.frombuffer(b"".join(test_parts), dtype=np.float32)
-    train_values = np.arange(1, 4)[np.random.default_rng(42).permutation(3)]
-    np.testing.assert_array_equal(train_x, train_values)
+    expected_train = [1, 2, 3]
+    if shuffle:
+        Random(42).shuffle(expected_train)
+    np.testing.assert_array_equal(train_x, expected_train)
     np.testing.assert_array_equal(test_x, [5, 4])
     if task_kind is TaskKind.CLASSIFICATION:
-        assert train_y == tuple(f"label_{value}" for value in train_values)
+        assert train_y == tuple(f"label_{value}" for value in expected_train)
         assert test_y == ("label_5", "label_4")
     else:
         assert isinstance(train_y, np.ndarray) and isinstance(test_y, np.ndarray)
         assert train_y.dtype == test_y.dtype == np.dtype("float64")
-        np.testing.assert_array_equal(train_y, train_values * 10)
+        np.testing.assert_array_equal(train_y, [value * 10.0 for value in expected_train])
         np.testing.assert_array_equal(test_y, [50.0, 40.0])
+
+
+def test_prepare_execution_inputs_rejects_invalid_shuffle_seed(tmp_path: Path) -> None:
+    """Require a nonnegative integer seed whenever training shuffling is requested."""
+    layout = build_worker_storage_layout(tmp_path / "worker")
+    dataset_id = DatasetId("0123456789ab")
+    records = {
+        SampleId("1"): _worker_sample("1", "train.npy"),
+        SampleId("2"): _worker_sample("2", "test.npy"),
+    }
+    fold = FoldRecord(
+        fold_id=FoldId("1"),
+        training_sample_ids=(SampleId("1"),),
+        testing_sample_ids=(SampleId("2"),),
+    )
+
+    for shuffle, seed in ((True, None), (True, -1), (False, -1)):
+        with pytest.raises(ValueError, match="random_state"):
+            _execution_data.prepare_execution_inputs(
+                layout,
+                dataset_id,
+                fold,
+                records,
+                task_kind=TaskKind.REGRESSION,
+                floating_precision="float32",
+                max_chunk_bytes=16,
+                shuffle=shuffle,
+                random_state=seed,
+            )
 
 
 def test_prepare_execution_inputs_defers_feature_reads_until_consumed(tmp_path: Path) -> None:
@@ -338,7 +372,8 @@ def test_prepare_execution_inputs_defers_feature_reads_until_consumed(tmp_path: 
         task_kind=TaskKind.REGRESSION,
         floating_precision="float32",
         max_chunk_bytes=16,
-        rng=np.random.default_rng(0),
+        shuffle=True,
+        random_state=0,
     )
 
     np.testing.assert_array_equal(np.frombuffer(b"".join(train_chunks), dtype=np.float32), [1.0])
@@ -673,6 +708,53 @@ def test_open_execution_feature_population_keeps_later_files_lazy(tmp_path: Path
     assert b"".join((initial, *remainder)) == first.tobytes() + second.tobytes()
 
 
+def test_open_execution_feature_population_reshapes_inline_features_to_configured_shape(tmp_path: Path) -> None:
+    """Reshape inline Parquet features to configured tensor dimensions and reject mismatches."""
+    layout = build_worker_storage_layout(tmp_path / "worker")
+    dataset_id = DatasetId("0123456789ab")
+    dataset = worker_dataset_directory(layout, dataset_id)
+    dataset.mkdir(parents=True)
+    pq.write_table(
+        pa.table(
+            {
+                "sample_id": ["1", "2"],
+                "x1": [1.0, 5.0],
+                "x2": [2.0, 6.0],
+                "x3": [3.0, 7.0],
+                "x4": [4.0, 8.0],
+            }
+        ),
+        dataset / "shard.parquet",
+    )
+    records = (_worker_sample("1", "shard.parquet"), _worker_sample("2", "shard.parquet"))
+    columns = ("x1", "x2", "x3", "x4")
+
+    pop_shape, chunks = _execution_data.open_execution_feature_population(
+        layout,
+        dataset_id,
+        records,
+        floating_precision="float32",
+        max_chunk_bytes=16,
+        feature_columns=columns,
+        shape=(2, 2),
+    )
+
+    assert pop_shape == (2, 2, 2)
+    restored = np.frombuffer(b"".join(chunks), dtype=np.float32).reshape(pop_shape)
+    np.testing.assert_array_equal(restored, [[[1.0, 2.0], [3.0, 4.0]], [[5.0, 6.0], [7.0, 8.0]]])
+
+    with pytest.raises(ValueError, match="Product of configured shape"):
+        _execution_data.open_execution_feature_population(
+            layout,
+            dataset_id,
+            records,
+            floating_precision="float32",
+            max_chunk_bytes=16,
+            feature_columns=columns,
+            shape=(3, 2),
+        )
+
+
 def test_prepare_execution_fold_populations_opens_training_and_testing_separately(tmp_path: Path) -> None:
     """Open each feature shape on demand and preserve feature-target alignment."""
     layout = build_worker_storage_layout(tmp_path / "worker")
@@ -697,16 +779,18 @@ def test_prepare_execution_fold_populations_opens_training_and_testing_separatel
         task_kind=TaskKind.REGRESSION,
         floating_precision="float32",
         max_chunk_bytes=4,
-        rng=np.random.default_rng(42),
+        shuffle=True,
+        random_state=42,
     )
 
     np.save(dataset / "one.npy", np.array([1.0], dtype=np.float32))
     np.save(dataset / "two.npy", np.array([2.0], dtype=np.float32))
     train_shape, train_chunks = open_train()
-    train_values = np.array([1.0, 2.0])[np.random.default_rng(42).permutation(2)]
+    train_values = [1.0, 2.0]
+    Random(42).shuffle(train_values)
     assert train_shape == (2, 1)
     np.testing.assert_array_equal(np.frombuffer(b"".join(train_chunks), dtype=np.float32), train_values)
-    np.testing.assert_array_equal(train_y, train_values * 10)
+    np.testing.assert_array_equal(train_y, [value * 10.0 for value in train_values])
 
     np.save(dataset / "three.npy", np.array([3.0], dtype=np.float32))
     test_shape, test_chunks = open_test()

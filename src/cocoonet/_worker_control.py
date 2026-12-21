@@ -1,6 +1,6 @@
 """Worker-local supervision of execution attempts."""
 
-from asyncio import FIRST_COMPLETED, Event, Task, create_task, gather, wait
+from asyncio import FIRST_COMPLETED, Event, Task, create_task, gather, sleep, wait
 from collections.abc import Awaitable, Callable
 from functools import partial
 from math import isfinite
@@ -13,7 +13,6 @@ from cocoonet._contracts.state import StopDisposition, StopReason, StopStatus
 from cocoonet._storage.logging import LogChannel, StructuredLogRecord, append_worker_log
 from cocoonet._storage.metadata import NodeRole
 from cocoonet._storage.paths import WorkerStorageLayout
-from cocoonet._type_validation import validate_args
 from cocoonet._worker_resources import (
     WorkerResourceMonitor,
     enforce_worker_resource_limits,
@@ -64,7 +63,6 @@ class WorkerControl:
         """
         return self._stop
 
-    @validate_args
     def request_stop(self, reason: StopReason) -> None:
         """Record the first cooperative stop request for the attempt.
 
@@ -110,7 +108,6 @@ class WorkerControl:
         if self._stop.status is StopStatus.REQUESTED:
             self._stop = StopDisposition(status=StopStatus.OBSERVED, reason=reason)
 
-    @validate_args
     async def invoke_boundary(self, invoke: Callable[[bytes], Awaitable[bytes]], request: bytes, /) -> bytes:
         """Invoke a boundary operation when the attempt can continue.
 
@@ -145,7 +142,6 @@ class WorkerControl:
             raise RuntimeError("Worker attempt has a cooperative stop request.")
         return await invoke(request)
 
-    @validate_args
     async def apply_pending_stop(self, close_boundary: Callable[[], Awaitable[None]], /) -> bool:
         """Apply and acknowledge a pending cooperative stop.
 
@@ -198,7 +194,6 @@ class WorkerControl:
         await self._stop_requested.wait()
         return self._stop
 
-    @validate_args
     async def apply_stop_after_grace(
         self,
         invocation: Task,
@@ -249,7 +244,6 @@ class WorkerControl:
             await gather(invocation, return_exceptions=True)
         return await self.apply_pending_stop(close_boundary)
 
-    @validate_args
     async def invoke_until_stop(
         self,
         invoke: Callable[[bytes], Awaitable[bytes]],
@@ -310,7 +304,6 @@ class WorkerControl:
                     task.cancel()
             await gather(invocation, stop, return_exceptions=True)
 
-    @validate_args
     async def invoke_session_request(
         self,
         invoke: Callable[[bytes], Awaitable[bytes]],
@@ -359,7 +352,6 @@ class WorkerControl:
             raise WorkerAttemptStoppedError("Worker attempt observed a cooperative stop.")
         return reply
 
-    @validate_args
     async def log_observed_stop(self, layout: WorkerStorageLayout, worker_id: WorkerId, /) -> bytes | None:
         """Append the observed stop as a worker-wide lifecycle event.
 
@@ -411,7 +403,6 @@ class WorkerControl:
         return await append_worker_log(layout, record)
 
 
-@validate_args
 async def log_worker_resource_exhaustion(
     layout: WorkerStorageLayout,
     worker_id: WorkerId,
@@ -469,7 +460,6 @@ async def log_worker_resource_exhaustion(
     return await append_worker_log(layout, record)
 
 
-@validate_args
 async def log_worker_attempt_lifecycle(
     layout: WorkerStorageLayout,
     worker_id: WorkerId,
@@ -527,7 +517,6 @@ async def log_worker_attempt_lifecycle(
     return await append_worker_log(layout, record)
 
 
-@validate_args
 async def supervise_attempt_resources(
     attempt: Task,
     monitor: WorkerResourceMonitor,
@@ -572,6 +561,7 @@ async def supervise_attempt_resources(
     finished = Event()
     if attempt.done():
         finished.set()
+    cancelled_for_exhaustion = False
 
     def mark_finished(_: Task) -> None:
         """Wake the watchdog when the attempt ends."""
@@ -579,18 +569,24 @@ async def supervise_attempt_resources(
 
     async def stop_attempt() -> None:
         """End the attempt's use of the boundary before closing it."""
+        nonlocal cancelled_for_exhaustion
+        if attempt.done():
+            return
+        cancelled_for_exhaustion = True
         attempt.cancel()
         await gather(attempt, return_exceptions=True)
         await close_boundary()
 
     attempt.add_done_callback(mark_finished)
     try:
-        return await enforce_worker_resource_limits(monitor, finished, stop_attempt, poll_interval_s=poll_interval_s)
+        exhausted = await enforce_worker_resource_limits(
+            monitor, finished, stop_attempt, poll_interval_s=poll_interval_s
+        )
+        return exhausted if cancelled_for_exhaustion else ()
     finally:
         attempt.remove_done_callback(mark_finished)
 
 
-@validate_args
 async def run_supervised_attempt[Result](
     run_attempt: Callable[[], Awaitable[Result]],
     monitor: WorkerResourceMonitor,
@@ -639,6 +635,8 @@ async def run_supervised_attempt[Result](
 
     attempt = create_task(execute())
     try:
+        # Let an already-ready attempt take its initial step before watchdog sampling starts.
+        await sleep(0)
         exhausted = await supervise_attempt_resources(attempt, monitor, close_boundary, poll_interval_s=poll_interval_s)
         if exhausted:
             return None, exhausted
@@ -649,7 +647,6 @@ async def run_supervised_attempt[Result](
         await gather(attempt, return_exceptions=True)
 
 
-@validate_args
 async def run_worker_attempt[Result](
     monitor: WorkerResourceMonitor,
     start_attempt: Callable[[int], Awaitable[None]],
@@ -745,7 +742,6 @@ async def run_worker_attempt[Result](
     return result, exhausted
 
 
-@validate_args
 async def run_worker_session_attempt[Result](
     control: WorkerControl,
     monitor: WorkerResourceMonitor,
@@ -834,7 +830,6 @@ async def run_worker_session_attempt[Result](
     )
 
 
-@validate_args
 async def reconcile_worker_attempt_shutdown(
     reservations: dict[AttemptId, int],
     attempt_id: AttemptId,

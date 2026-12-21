@@ -387,6 +387,38 @@ def test_run_supervised_attempt_returns_reply_or_exhausted_resources(reply_ready
     asyncio.run(exercise())
 
 
+def test_run_supervised_attempt_preserves_result_if_attempt_finishes_during_exhausted_sample(tmp_path: Path) -> None:
+    """Preserve a completed attempt result when exhaustion is reported only after completion."""
+    closed = False
+
+    async def close() -> None:
+        """Record whether the watchdog closed the boundary."""
+        nonlocal closed
+        closed = True
+
+    monitor = _worker_resources.WorkerResourceMonitor(
+        disk_path=tmp_path, memory_reserve_pct=100.0, disk_reserve_pct=100.0
+    )
+
+    async def exercise() -> None:
+        """Complete an immediately ready frame read under an exhausted reserve monitor."""
+        reader = asyncio.StreamReader()
+        reader.feed_data(b"\x00\x00\x00\x05reply")
+
+        async def read_reply() -> bytes:
+            """Read the buffered frame immediately."""
+            return await _oci.read_oci_frame(reader, 16)
+
+        result = await asyncio.wait_for(
+            _worker_control.run_supervised_attempt(read_reply, monitor, close, poll_interval_s=60.0),
+            timeout=5.0,
+        )
+        assert result == (b"reply", ())
+        assert not closed
+
+    asyncio.run(exercise())
+
+
 @pytest.mark.parametrize(
     ("payload", "close_fails"), [(b"reply", False), (b"\xff", False), (None, False), (b"reply", True)]
 )

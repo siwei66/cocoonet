@@ -6,6 +6,7 @@ from functools import partial
 from itertools import chain, islice
 from math import prod
 from pathlib import Path
+from random import Random
 from time import time_ns
 from traceback import format_exception
 from typing import Literal
@@ -36,14 +37,73 @@ from cocoonet._execution_codec import (
 from cocoonet._storage.logging import LogChannel, StructuredLogRecord, append_worker_attempt_error
 from cocoonet._storage.metadata import NodeRole
 from cocoonet._storage.paths import WorkerStorageLayout, resolve_worker_dataset_source, worker_trusted_model_path
-from cocoonet._type_validation import validate_args, validate_declared_types
+from cocoonet._type_validation import validate_args
 
 type _ExecutionTargets = NDArray[np.float64] | tuple[ScalarLabel, ...]
 type _ExecutionPopulation = tuple[Iterator[memoryview], _ExecutionTargets]
 type _DeferredExecutionPopulation = tuple[Callable[[], tuple[tuple[int, ...], Iterator[memoryview]]], _ExecutionTargets]
 
 
-@validate_args
+class ExecutionOperationError(RuntimeError):
+    """Carry a structured operation exception returned by the isolated boundary.
+
+    Parameters
+    ----------
+    exception_type : str
+        Remote exception class name reported by the isolated session.
+    message : str
+        Remote exception message reported by the isolated session.
+    remote_traceback : str, default=""
+        Formatted traceback captured inside the isolated session, when available.
+
+    Notes
+    -----
+    Distinguishes structured model or operation errors inside a live session
+    from confirmed container crashes and sandbox violations.
+
+    Node usage scope: Worker - Surfaces in-boundary operation failures on the host.
+    """
+
+    def __init__(self, exception_type: str, message: str, remote_traceback: str = "") -> None:
+        """Store structured remote exception diagnostics."""
+        super().__init__(f"{exception_type}: {message}")
+        self.exception_type = exception_type
+        self.remote_message = message
+        self.remote_traceback = remote_traceback
+
+
+def _raise_if_execution_error(metadata: dict[str, object]) -> None:
+    """Raise ExecutionOperationError if a boundary reply carries a structured error."""
+    if set(metadata) != {"error"}:
+        return
+    detail = metadata["error"]
+    if not isinstance(detail, dict):
+        raise ValueError("Execution error reply must contain an error object.")
+    exception_type = detail.get("exception_type")
+    message = detail.get("message", exception_type)
+    remote_traceback = detail.get("traceback", "")
+    if (
+        not isinstance(exception_type, str)
+        or not exception_type
+        or not isinstance(message, str)
+        or not isinstance(remote_traceback, str)
+    ):
+        raise ValueError("Execution error reply fields must be strings.")
+    raise ExecutionOperationError(exception_type, message, remote_traceback)
+
+
+def _validate_execution_feature_shape(feature_columns: tuple[str, ...], shape: tuple[int, ...] | None) -> None:
+    """Validate an optional per-sample feature shape against inline columns."""
+    if shape is None:
+        return
+    if not shape or any(dimension < 1 for dimension in shape):
+        raise ValueError("Execution feature shape must be a nonempty tuple of positive dimensions.")
+    if feature_columns and prod(shape) != len(feature_columns):
+        raise ValueError(
+            f"Product of configured shape {shape!r} must equal feature_columns length {len(feature_columns)}."
+        )
+
+
 def read_file_backed_execution_sample(
     layout: WorkerStorageLayout,
     dataset_id: DatasetId,
@@ -111,7 +171,6 @@ def read_file_backed_execution_sample(
     raise ValueError(f"Expected a NumPy {suffix} sample: {source!r}.")
 
 
-@validate_args
 def read_inline_execution_samples(
     layout: WorkerStorageLayout,
     dataset_id: DatasetId,
@@ -185,7 +244,6 @@ def read_inline_execution_samples(
     return tuple(features_by_id[sample_id] for sample_id in sample_ids)
 
 
-@validate_args
 def read_execution_feature_matrix(
     layout: WorkerStorageLayout,
     dataset_id: DatasetId,
@@ -193,6 +251,7 @@ def read_execution_feature_matrix(
     *,
     floating_precision: FloatingPrecision,
     feature_columns: tuple[str, ...] = (),
+    shape: tuple[int, ...] | None = None,
 ) -> NDArray[np.floating]:
     """Read one ordered population into a contiguous execution feature array.
 
@@ -209,6 +268,9 @@ def read_execution_feature_matrix(
     feature_columns : tuple of str, default=()
         Ordered feature columns for inline Parquet samples. An empty tuple
         selects file-backed NumPy samples.
+    shape : tuple of int or None, default=None
+        Target per-sample shape. Reshapes inline feature rows when supplied
+        and verifies file-backed sample shapes.
 
     Returns
     -------
@@ -217,11 +279,10 @@ def read_execution_feature_matrix(
 
     Raises
     ------
-    TypeError
-        If an argument has an incorrect runtime type.
     ValueError
-        If samples are empty, a source is not a synchronized file reference,
-        or features cannot be stacked at the requested precision.
+        If samples are empty, ``shape`` is invalid or mismatched, a source is
+        not a synchronized file reference, or features cannot be stacked at
+        the requested precision.
 
     Notes
     -----
@@ -233,6 +294,7 @@ def read_execution_feature_matrix(
     """
     if not samples:
         raise ValueError("An execution feature population must contain samples.")
+    _validate_execution_feature_shape(feature_columns, shape)
 
     rows: dict[int, NDArray[np.generic] | tuple[float, ...]] = {}
     shards: dict[str, list[tuple[int, SampleId]]] = {}
@@ -252,10 +314,15 @@ def read_execution_feature_matrix(
         for (index, _), row in zip(members, shard_rows, strict=True):
             rows[index] = row
 
-    return np.asarray([rows[index] for index in range(len(samples))], dtype=floating_precision, order="C")
+    matrix = np.asarray([rows[index] for index in range(len(samples))], dtype=floating_precision, order="C")
+    if shape is not None:
+        if feature_columns:
+            return matrix.reshape((len(samples), *shape))
+        if matrix.shape[1:] != shape:
+            raise ValueError(f"Execution sample shapes {matrix.shape[1:]!r} do not match configured shape {shape!r}.")
+    return matrix
 
 
-@validate_args
 def iter_execution_feature_chunks(
     layout: WorkerStorageLayout,
     dataset_id: DatasetId,
@@ -264,6 +331,7 @@ def iter_execution_feature_chunks(
     floating_precision: FloatingPrecision,
     max_chunk_bytes: int,
     feature_columns: tuple[str, ...] = (),
+    shape: tuple[int, ...] | None = None,
 ) -> Iterator[memoryview]:
     """Lazily yield byte-bounded contiguous feature chunks for one population.
 
@@ -282,6 +350,9 @@ def iter_execution_feature_chunks(
     feature_columns : tuple of str, default=()
         Ordered feature columns for inline Parquet samples. An empty tuple
         selects file-backed NumPy samples.
+    shape : tuple of int or None, default=None
+        Target per-sample shape. Reshapes inline feature rows when supplied
+        and verifies file-backed sample shapes.
 
     Returns
     -------
@@ -291,11 +362,10 @@ def iter_execution_feature_chunks(
 
     Raises
     ------
-    TypeError
-        If an argument has an incorrect runtime type.
     ValueError
-        If samples are empty, ``max_chunk_bytes`` is nonpositive, a source is
-        not a synchronized file reference, or sample shapes disagree.
+        If samples are empty, ``max_chunk_bytes`` is nonpositive, ``shape``
+        is invalid, a source is not a synchronized file reference, or sample
+        shapes disagree.
 
     Notes
     -----
@@ -313,6 +383,7 @@ def iter_execution_feature_chunks(
         floating_precision=floating_precision,
         max_chunk_bytes=max_chunk_bytes,
         feature_columns=feature_columns,
+        shape=shape,
     )
     return _chunk_execution_feature_batches(batches, max_chunk_bytes)
 
@@ -365,9 +436,6 @@ def open_execution_feature_chunks(
 
     Node usage scope: Worker - Supplies the shape and byte stream needed for host-side execution transport.
     """
-    validate_declared_types(batches, expected_type=Iterator, field="batches")
-    validate_declared_types(sample_count, expected_type=int, field="sample_count")
-    validate_declared_types(max_chunk_bytes, expected_type=int, field="max_chunk_bytes")
     if sample_count < 1 or max_chunk_bytes < 1:
         raise ValueError("sample_count and max_chunk_bytes must be positive.")
 
@@ -379,7 +447,6 @@ def open_execution_feature_chunks(
     return shape, _chunk_execution_feature_batches(chain((first,), batches), max_chunk_bytes)
 
 
-@validate_args
 def open_execution_feature_population(
     layout: WorkerStorageLayout,
     dataset_id: DatasetId,
@@ -388,6 +455,7 @@ def open_execution_feature_population(
     floating_precision: FloatingPrecision,
     max_chunk_bytes: int,
     feature_columns: tuple[str, ...] = (),
+    shape: tuple[int, ...] | None = None,
 ) -> tuple[tuple[int, ...], Iterator[memoryview]]:
     """Open one synchronized feature population for execution transport.
 
@@ -405,6 +473,9 @@ def open_execution_feature_population(
         Positive byte upper bound for each emitted chunk.
     feature_columns : tuple of str, optional
         Ordered inline Parquet columns. Empty selects file-backed samples.
+    shape : tuple of int or None, default=None
+        Target per-sample shape. Reshapes inline feature rows when supplied
+        and verifies file-backed sample shapes.
 
     Returns
     -------
@@ -413,11 +484,9 @@ def open_execution_feature_population(
 
     Raises
     ------
-    TypeError
-        If an argument has an incorrect runtime type.
     ValueError
-        If the population is empty, the chunk limit is invalid, or the
-        sample references or shapes are invalid.
+        If the population is empty, the chunk limit or shape is invalid, or
+        the sample references or shapes are invalid.
 
     Notes
     -----
@@ -434,6 +503,7 @@ def open_execution_feature_population(
         floating_precision=floating_precision,
         max_chunk_bytes=max_chunk_bytes,
         feature_columns=feature_columns,
+        shape=shape,
     )
     return open_execution_feature_chunks(batches, sample_count=len(samples), max_chunk_bytes=max_chunk_bytes)
 
@@ -462,10 +532,11 @@ def _iter_execution_feature_batches(
     floating_precision: FloatingPrecision,
     max_chunk_bytes: int,
     feature_columns: tuple[str, ...],
+    shape: tuple[int, ...] | None = None,
 ) -> Iterator[NDArray[np.floating]]:
     """Read ordered feature batches lazily while preserving their sample dimensions."""
-
     first_source = _execution_feature_first_source(samples, max_chunk_bytes)
+    _validate_execution_feature_shape(feature_columns, shape)
 
     # Size batches by byte budget while keeping every sample intact.
     def _stream() -> Iterator[NDArray[np.floating]]:
@@ -481,6 +552,7 @@ def _iter_execution_feature_batches(
                     samples[start : start + samples_per_chunk],
                     floating_precision=floating_precision,
                     feature_columns=feature_columns,
+                    shape=shape,
                 )
                 for start in range(0, len(samples), samples_per_chunk)
             )
@@ -490,6 +562,8 @@ def _iter_execution_feature_batches(
                 dtype=dtype,
                 order="C",
             )
+            if shape is not None and first.shape != shape:
+                raise ValueError(f"Execution sample shapes {first.shape!r} do not match configured shape {shape!r}.")
             samples_per_chunk = max(1, max_chunk_bytes // max(1, first.nbytes))
 
             def _file_batches() -> Iterator[NDArray[np.floating]]:
@@ -497,7 +571,7 @@ def _iter_execution_feature_batches(
                 tail_samples = samples[1:samples_per_chunk]
                 if tail_samples:
                     tail = read_execution_feature_matrix(
-                        layout, dataset_id, tail_samples, floating_precision=floating_precision
+                        layout, dataset_id, tail_samples, floating_precision=floating_precision, shape=shape
                     )
                     if tail.shape[1:] != first.shape:
                         raise ValueError("Execution sample shapes must match across the population.")
@@ -511,6 +585,7 @@ def _iter_execution_feature_batches(
                         dataset_id,
                         samples[start : start + samples_per_chunk],
                         floating_precision=floating_precision,
+                        shape=shape,
                     )
                     if batch.shape[1:] != first.shape:
                         raise ValueError("Execution sample shapes must match across the population.")
@@ -523,7 +598,6 @@ def _iter_execution_feature_batches(
     return _stream()
 
 
-@validate_args
 def prepare_execution_inputs(
     layout: WorkerStorageLayout,
     dataset_id: DatasetId,
@@ -533,8 +607,10 @@ def prepare_execution_inputs(
     task_kind: TaskKind,
     floating_precision: FloatingPrecision,
     max_chunk_bytes: int,
-    rng: np.random.Generator,
+    shuffle: bool = False,
+    random_state: int | None = None,
     feature_columns: tuple[str, ...] = (),
+    shape: tuple[int, ...] | None = None,
 ) -> tuple[_ExecutionPopulation, _ExecutionPopulation]:
     """Prepare aligned training and testing streams for one fold.
 
@@ -554,10 +630,15 @@ def prepare_execution_inputs(
         Floating-point dtype for both streamed feature populations.
     max_chunk_bytes : int
         Positive byte upper bound for each yielded feature chunk.
-    rng : numpy.random.Generator
-        Caller-owned generator advanced by the training shuffle.
+    shuffle : bool, default=False
+        Whether to deterministically shuffle training sample order.
+    random_state : int or None, default=None
+        Nonnegative seed for training order when ``shuffle`` is True.
     feature_columns : tuple of str, default=()
         Ordered columns for inline Parquet samples. Empty selects NumPy files.
+    shape : tuple of int or None, default=None
+        Target per-sample feature shape. Reshapes inline rows when supplied
+        and verifies file-backed sample shapes.
 
     Returns
     -------
@@ -568,24 +649,26 @@ def prepare_execution_inputs(
 
     Raises
     ------
-    TypeError
-        If an argument has an incorrect runtime type.
     KeyError
         If a saved sample identity has no worker record.
     ValueError
-        If a population is empty, ``max_chunk_bytes`` is nonpositive, a
-        target type disagrees with the task, or a source reference is invalid.
+        If a population is empty, ``max_chunk_bytes`` is nonpositive, shuffle
+        seed settings are invalid, a target type disagrees with the task,
+        ``shape`` is incompatible, or a source reference is invalid.
 
     Notes
     -----
     Use the same ordered records for features and targets. Only training
-    membership is shuffled. Feature files are read lazily as each population's
-    iterator is consumed so training and testing arrays are not materialized
-    simultaneously on the host.
+    membership is shuffled, using the same ``random.Random(random_state)``
+    order as ``EvaluationTask.get_sample_order``. Feature files are read
+    lazily as each population's iterator is consumed so training and testing
+    arrays are not materialized simultaneously on the host.
 
     Node usage scope: Worker - Prepares lazy fold input streams on the worker host.
     """
-    (training, train_y), (testing, test_y) = _prepare_execution_fold_targets(fold, samples, task_kind, rng)
+    (training, train_y), (testing, test_y) = _prepare_execution_fold_targets(
+        fold, samples, task_kind, shuffle=shuffle, random_state=random_state
+    )
 
     train_x = iter_execution_feature_chunks(
         layout,
@@ -594,6 +677,7 @@ def prepare_execution_inputs(
         floating_precision=floating_precision,
         max_chunk_bytes=max_chunk_bytes,
         feature_columns=feature_columns,
+        shape=shape,
     )
     test_x = iter_execution_feature_chunks(
         layout,
@@ -602,11 +686,11 @@ def prepare_execution_inputs(
         floating_precision=floating_precision,
         max_chunk_bytes=max_chunk_bytes,
         feature_columns=feature_columns,
+        shape=shape,
     )
     return (train_x, train_y), (test_x, test_y)
 
 
-@validate_args
 def prepare_execution_fold_populations(
     layout: WorkerStorageLayout,
     dataset_id: DatasetId,
@@ -616,8 +700,10 @@ def prepare_execution_fold_populations(
     task_kind: TaskKind,
     floating_precision: FloatingPrecision,
     max_chunk_bytes: int,
-    rng: np.random.Generator,
+    shuffle: bool = False,
+    random_state: int | None = None,
     feature_columns: tuple[str, ...] = (),
+    shape: tuple[int, ...] | None = None,
 ) -> tuple[_DeferredExecutionPopulation, _DeferredExecutionPopulation]:
     """Prepare aligned fold targets and deferred feature population openers.
 
@@ -637,10 +723,15 @@ def prepare_execution_fold_populations(
         Precision used to read both feature populations.
     max_chunk_bytes : int
         Positive byte upper bound for each emitted chunk.
-    rng : numpy.random.Generator
-        Caller-owned generator advanced by the training shuffle.
+    shuffle : bool, default=False
+        Whether to deterministically shuffle training sample order.
+    random_state : int or None, default=None
+        Nonnegative seed for training order when ``shuffle`` is True.
     feature_columns : tuple of str, optional
         Ordered inline Parquet columns. Empty selects file-backed samples.
+    shape : tuple of int or None, default=None
+        Target per-sample feature shape. Reshapes inline rows when supplied
+        and verifies file-backed sample shapes.
 
     Returns
     -------
@@ -650,13 +741,11 @@ def prepare_execution_fold_populations(
 
     Raises
     ------
-    TypeError
-        If an argument has an incorrect runtime type.
     KeyError
         If a saved sample identity has no worker record.
     ValueError
-        If a population is empty, the chunk limit is invalid, or the target
-        type disagrees with the task.
+        If a population is empty, the chunk limit or shuffle seed is invalid,
+        ``shape`` is incompatible, or the target type disagrees with the task.
 
     Notes
     -----
@@ -667,7 +756,10 @@ def prepare_execution_fold_populations(
     """
     if max_chunk_bytes < 1:
         raise ValueError("max_chunk_bytes must be positive.")
-    (training, train_y), (testing, test_y) = _prepare_execution_fold_targets(fold, samples, task_kind, rng)
+    _validate_execution_feature_shape(feature_columns, shape)
+    (training, train_y), (testing, test_y) = _prepare_execution_fold_targets(
+        fold, samples, task_kind, shuffle=shuffle, random_state=random_state
+    )
     open_population = partial(
         open_execution_feature_population,
         layout,
@@ -675,6 +767,7 @@ def prepare_execution_fold_populations(
         floating_precision=floating_precision,
         max_chunk_bytes=max_chunk_bytes,
         feature_columns=feature_columns,
+        shape=shape,
     )
     return (partial(open_population, training), train_y), (partial(open_population, testing), test_y)
 
@@ -683,15 +776,25 @@ def _prepare_execution_fold_targets(
     fold: FoldRecord,
     samples: Mapping[SampleId, SampleRecord],
     task_kind: TaskKind,
-    rng: np.random.Generator,
+    *,
+    shuffle: bool,
+    random_state: int | None,
 ) -> tuple[tuple[tuple[SampleRecord, ...], _ExecutionTargets], tuple[tuple[SampleRecord, ...], _ExecutionTargets]]:
     """Select ordered fold records and prepare their aligned targets."""
-    training = tuple(samples[sample_id] for sample_id in fold.training_sample_ids)
+    training_list = [samples[sample_id] for sample_id in fold.training_sample_ids]
     testing = tuple(samples[sample_id] for sample_id in fold.testing_sample_ids)
-    if not training or not testing:
+    if not training_list or not testing:
         raise ValueError("An execution fold requires training and testing samples.")
 
-    training = tuple(training[index] for index in rng.permutation(len(training)))
+    # Match EvaluationTask.get_sample_order so root and worker training order agree identically.
+    if shuffle:
+        if random_state is None or random_state < 0:
+            raise ValueError("Shuffled fold execution requires a nonnegative random_state.")
+        Random(random_state).shuffle(training_list)
+    elif random_state is not None and random_state < 0:
+        raise ValueError("random_state must be nonnegative.")
+
+    training = tuple(training_list)
     train_targets = tuple(sample.target for sample in training)
     test_targets = tuple(sample.target for sample in testing)
     train_y: _ExecutionTargets
@@ -826,7 +929,6 @@ def validate_classification_execution_outputs(
     return predictions
 
 
-@validate_args
 def classify_execution_failure(
     kind: Literal["sandbox_violation", "boundary_crash"],
 ) -> tuple[FailureScope, AttemptStatus | None]:
@@ -860,7 +962,6 @@ def classify_execution_failure(
     return FailureScope.WORKER_PROCESS, AttemptStatus.ATTEMPT_FAILED
 
 
-@validate_args
 def build_execution_failure_record(
     kind: Literal["sandbox_violation", "boundary_crash"],
     *,
@@ -919,7 +1020,6 @@ def build_execution_failure_record(
     return record, status
 
 
-@validate_args
 def capture_execution_failure_record(
     kind: Literal["sandbox_violation", "boundary_crash"],
     error: Exception,
@@ -970,7 +1070,6 @@ def capture_execution_failure_record(
     )
 
 
-@validate_args
 async def log_execution_failure(
     bundle_directory: Path,
     kind: Literal["sandbox_violation", "boundary_crash"],
@@ -1076,9 +1175,6 @@ async def upload_execution_buffer(
 
     Node usage scope: Worker - Streams a host-side input buffer to the isolated session.
     """
-    # Keep the iterator lazy. The message codec validates each bounded frame.
-    validate_declared_types(chunks, expected_type=Iterator, field="chunks")
-    validate_declared_types(total_bytes, expected_type=int, field="total_bytes")
     if total_bytes < 1:
         raise ValueError("total_bytes must be positive.")
 
@@ -1091,6 +1187,7 @@ async def upload_execution_buffer(
         reply_metadata, reply_buffers = decode_execution_message(reply, max_header_bytes)
         if reply_buffers:
             raise ValueError("Staged buffer acknowledgement must not contain buffers.")
+        _raise_if_execution_error(reply_metadata)
         return reply_metadata
 
     started = await exchange({"operation": "begin_buffer", "total_bytes": total_bytes}, ())
@@ -1103,7 +1200,6 @@ async def upload_execution_buffer(
     offset = 0
     while next_chunks := await to_thread(tuple, islice(chunks, 1)):
         (chunk,) = next_chunks
-        validate_declared_types(chunk, expected_type=memoryview, field="chunk")
         end = offset + chunk.nbytes
         if end == offset or end > total_bytes:
             raise ValueError("Staged buffer chunk must be nonempty and fit within total_bytes.")
@@ -1120,7 +1216,6 @@ async def upload_execution_buffer(
     return handle
 
 
-@validate_args
 async def invoke_execution_fold_fit(
     invoke: Callable[[bytes], Awaitable[bytes]],
     model_handle: str,
@@ -1183,6 +1278,7 @@ async def invoke_execution_fold_fit(
     if len(reply) > max_payload_bytes:
         raise ValueError("Fit reply exceeds max_payload_bytes.")
     reply_metadata, reply_buffers = decode_execution_message(reply, max_header_bytes)
+    _raise_if_execution_error(reply_metadata)
     fit_handle = reply_metadata.get("fit_handle")
     if reply_metadata.keys() != {"fit_handle"} or reply_buffers or not isinstance(fit_handle, str) or not fit_handle:
         raise ValueError("Configured fit reply must contain only a fitted handle.")
@@ -1208,7 +1304,6 @@ def _execution_fit_metadata(
     return metadata
 
 
-@validate_args
 async def invoke_execution_fold_predict(
     invoke: Callable[[bytes], Awaitable[bytes]],
     fit_handle: str,
@@ -1269,7 +1364,9 @@ async def invoke_execution_fold_predict(
     reply = await invoke(request)
     if len(reply) > max_payload_bytes:
         raise ValueError("Prediction reply exceeds max_payload_bytes.")
-    return decode_execution_message(reply, max_header_bytes)
+    reply_metadata, reply_buffers = decode_execution_message(reply, max_header_bytes)
+    _raise_if_execution_error(reply_metadata)
+    return reply_metadata, reply_buffers
 
 
 def _execution_predict_metadata(fit_handle: str, feature_shape: tuple[int, ...]) -> dict[str, _JsonValue]:
@@ -1440,9 +1537,6 @@ async def prepare_execution_input_buffers(
 
     Node usage scope: Worker - Selects inline or staged transport for one host-side input population.
     """
-    validate_declared_types(sources, expected_type=tuple[tuple[int, Iterator], ...], field="sources")
-    validate_declared_types(inline_budget_bytes, expected_type=int, field="inline_budget_bytes")
-    validate_declared_types(max_payload_bytes, expected_type=int, field="max_payload_bytes")
     if not sources or any(length < 1 for length, _ in sources):
         raise ValueError("Execution input buffers require positive byte lengths.")
     if not 0 <= inline_budget_bytes < max_payload_bytes:
@@ -1468,7 +1562,6 @@ async def prepare_execution_input_buffers(
         for length, chunks in sources:
             data = bytearray()
             for chunk in chunks:
-                validate_declared_types(chunk, expected_type=memoryview, field="chunk")
                 if not chunk.nbytes or len(data) + chunk.nbytes > length:
                     raise ValueError("Inline chunk must be nonempty and fit within its declared byte length.")
                 data.extend(chunk.cast("B"))
@@ -1532,8 +1625,6 @@ async def predict_prepared_execution_fold(
 
     Node usage scope: Worker - Sends a prepared testing population for isolated prediction.
     """
-    validate_declared_types(feature_shape, expected_type=tuple[int, ...], field="feature_shape")
-    validate_declared_types(floating_precision, expected_type=FloatingPrecision, field="floating_precision")
     if not feature_shape or any(dimension < 1 for dimension in feature_shape):
         raise ValueError("Prediction feature_shape requires positive dimensions.")
 
@@ -1622,12 +1713,6 @@ async def fit_prepared_execution_fold(
 
     Node usage scope: Worker - Sends a prepared training population for isolated fitting.
     """
-    validate_declared_types(feature_shape, expected_type=tuple[int, ...], field="feature_shape")
-    validate_declared_types(floating_precision, expected_type=FloatingPrecision, field="floating_precision")
-    validate_declared_types(
-        training_targets, expected_type=NDArray[np.float64] | tuple[ScalarLabel, ...], field="training_targets"
-    )
-    validate_declared_types(max_chunk_bytes, expected_type=int, field="max_chunk_bytes")
     if not feature_shape or any(dimension < 1 for dimension in feature_shape):
         raise ValueError("Fit feature_shape requires positive dimensions.")
     if max_chunk_bytes < 1:
@@ -1674,7 +1759,6 @@ async def fit_prepared_execution_fold(
     )
 
 
-@validate_args
 async def execute_prepared_fold(
     invoke: Callable[[bytes], Awaitable[bytes]],
     model_handle: str,
@@ -1777,7 +1861,6 @@ async def execute_prepared_fold(
     return decode_regression_execution_reply(metadata, buffers, fold=fold)
 
 
-@validate_args
 async def invoke_execution_model_load(
     invoke: Callable[[bytes], Awaitable[bytes]],
     metadata: dict[str, _JsonValue],
@@ -1832,13 +1915,13 @@ async def invoke_execution_model_load(
     if len(reply) > max_payload_bytes:
         raise ValueError("Model load reply exceeds max_payload_bytes.")
     reply_metadata, reply_buffers = decode_execution_message(reply, max_header_bytes)
+    _raise_if_execution_error(reply_metadata)
     handle = reply_metadata.get("handle")
     if reply_metadata.keys() != {"handle"} or reply_buffers or not isinstance(handle, str) or not handle:
         raise ValueError("Model load reply must contain only a model handle.")
     return handle
 
 
-@validate_args
 async def invoke_trusted_worker_model_load(
     invoke: Callable[[bytes], Awaitable[bytes]],
     layout: WorkerStorageLayout,
@@ -1916,7 +1999,6 @@ async def invoke_trusted_worker_model_load(
     )
 
 
-@validate_args
 async def execute_worker_fold(
     invoke: Callable[[bytes], Awaitable[bytes]],
     model_handle: str,
@@ -1930,8 +2012,10 @@ async def execute_worker_fold(
     max_chunk_bytes: int,
     max_header_bytes: int,
     max_payload_bytes: int,
-    rng: np.random.Generator,
+    shuffle: bool = False,
+    random_state: int | None = None,
     feature_columns: tuple[str, ...] = (),
+    shape: tuple[int, ...] | None = None,
     class_labels: tuple[ScalarLabel, ...] = (),
 ) -> tuple[RegressionPredictions | ClassificationPredictions, _ExecutionTargets]:
     """Evaluate one synchronized fold in an already started session.
@@ -1960,10 +2044,15 @@ async def execute_worker_fold(
         Maximum JSON header length in bytes.
     max_payload_bytes : int
         Maximum complete request or reply payload length in bytes.
-    rng : numpy.random.Generator
-        Caller-owned generator advanced by the training shuffle.
+    shuffle : bool, default=False
+        Whether to deterministically shuffle training sample order.
+    random_state : int or None, default=None
+        Nonnegative seed for training order when ``shuffle`` is True.
     feature_columns : tuple of str, optional
         Ordered inline Parquet columns. Empty selects file-backed samples.
+    shape : tuple of int or None, default=None
+        Target per-sample feature shape. Reshapes inline rows when supplied
+        and verifies file-backed sample shapes.
     class_labels : tuple of ScalarLabel, optional
         Authoritative class order, required for classification.
 
@@ -1974,8 +2063,6 @@ async def execute_worker_fold(
 
     Raises
     ------
-    TypeError
-        If an argument or frame field has an incorrect runtime type.
     KeyError
         If a saved sample identity has no worker record.
     ValueError
@@ -1998,8 +2085,10 @@ async def execute_worker_fold(
         task_kind=task_kind,
         floating_precision=floating_precision,
         max_chunk_bytes=max_chunk_bytes,
-        rng=rng,
+        shuffle=shuffle,
+        random_state=random_state,
         feature_columns=feature_columns,
+        shape=shape,
     )
     predictions = await execute_prepared_fold(
         invoke,

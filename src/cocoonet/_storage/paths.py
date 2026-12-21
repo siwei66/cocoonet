@@ -703,7 +703,6 @@ def build_worker_storage_layout(work_dir: PathInput, /) -> WorkerStorageLayout:
     )
 
 
-@validate_args
 def build_worker_parent_storage_layout(
     layout: WorkerStorageLayout,
     parent_id: ParentId,
@@ -763,7 +762,6 @@ def build_worker_parent_storage_layout(
     )
 
 
-@validate_args
 def root_trusted_model_dill_path(
     layout: RootStorageLayout,
     model_id: ModelId,
@@ -816,7 +814,6 @@ def root_trusted_model_dill_path(
     return canonical_models / f"model_{model_id}.dill"
 
 
-@validate_args
 def worker_dataset_directory(
     layout: WorkerStorageLayout,
     dataset_id: DatasetId,
@@ -920,7 +917,6 @@ def resolve_worker_dataset_source(
     return candidate
 
 
-@validate_args
 def worker_trusted_model_dill_path(
     layout: WorkerStorageLayout,
     parent_id: ParentId,
@@ -977,7 +973,6 @@ def worker_trusted_model_dill_path(
     return canonical_models / f"parent_{parent_id}" / f"model_{model_id}.dill"
 
 
-@validate_args
 def worker_trusted_model_path(
     layout: WorkerStorageLayout,
     parent_id: ParentId,
@@ -1041,7 +1036,6 @@ def worker_trusted_model_path(
     return path
 
 
-@validate_args
 def root_bundle_publication_paths(
     layout: RootStorageLayout,
     model_id: ModelId,
@@ -1099,7 +1093,6 @@ def root_bundle_publication_paths(
     )
 
 
-@validate_args
 def worker_bundle_publication_paths(
     parent_layout: WorkerParentStorageLayout,
     model_id: ModelId,

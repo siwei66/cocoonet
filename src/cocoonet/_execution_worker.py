@@ -6,6 +6,7 @@ from functools import partial
 from io import BufferedIOBase, BytesIO
 from math import prod
 from os import dup, dup2
+from traceback import format_exception
 from types import MappingProxyType
 from typing import Literal
 from uuid import uuid4
@@ -34,7 +35,25 @@ type _PredictInvocation = Callable[
 ]
 
 
-@validate_args
+def _encode_execution_error_reply(error: Exception, max_header_bytes: int, max_payload_bytes: int) -> bytes:
+    """Encode a bounded data-only error reply when a session handler raises."""
+    exception_type = type(error).__name__
+    message = str(error) or exception_type
+    traceback_text = "".join(format_exception(error))
+    candidates: tuple[dict[str, _JsonValue], ...] = (
+        {"error": {"exception_type": exception_type, "message": message, "traceback": traceback_text}},
+        {"error": {"exception_type": exception_type, "message": message, "traceback": ""}},
+        {"error": {"exception_type": exception_type, "message": exception_type, "traceback": ""}},
+        {"error": {"exception_type": exception_type}},
+    )
+    for payload in candidates:
+        try:
+            return encode_execution_message(payload, (), max_header_bytes, max_payload_bytes)
+        except ValueError:
+            continue
+    return encode_execution_message({"error": {"exception_type": "Exception"}}, (), max_header_bytes, max_payload_bytes)
+
+
 def handle_execution_message(
     request: bytes,
     trust_mode: ExecutionTrustMode,
@@ -67,15 +86,15 @@ def handle_execution_message(
 
     Raises
     ------
-    TypeError
-        If input arguments or reply values have incorrect runtime types.
     ValueError
-        If a size limit, message, or reserved trust_mode field is invalid.
+        If a size limit, message, reserved trust_mode field, or reserved
+        reply error key is invalid.
 
     Notes
     -----
-    The handler owns operation-specific validation and admission. Its
-    exceptions propagate to the session driver.
+    Protocol and trust-mode violations propagate to the session driver.
+    Exceptions raised inside the operation handler are encoded as bounded
+    data-only error replies so the session can remain alive for later folds.
 
     Node usage scope: Worker - Dispatches one message inside the execution boundary.
     """
@@ -84,11 +103,15 @@ def handle_execution_message(
     metadata, buffers = decode_execution_message(request, max_header_bytes)
     if "trust_mode" in metadata:
         raise ValueError("Execution request metadata cannot supply the worker-owned trust_mode.")
-    reply_metadata, reply_buffers = handler(trust_mode, metadata, buffers)
+    try:
+        reply_metadata, reply_buffers = handler(trust_mode, metadata, buffers)
+    except Exception as error:
+        return _encode_execution_error_reply(error, max_header_bytes, max_payload_bytes)
+    if "error" in reply_metadata:
+        raise ValueError("Execution reply metadata must not set reserved key 'error'.")
     return encode_execution_message(reply_metadata, reply_buffers, max_header_bytes, max_payload_bytes)
 
 
-@validate_args
 def serve_execution_session(
     reader: BufferedIOBase,
     writer: BufferedIOBase,
@@ -166,7 +189,6 @@ def serve_execution_session(
         writer.flush()
 
 
-@validate_args
 def serve_execution_stdio(
     trust_mode: ExecutionTrustMode,
     handler: _ExecutionMessageHandler,
@@ -224,7 +246,6 @@ def serve_execution_stdio(
         )
 
 
-@validate_args
 def validate_executable_model_format(
     trust_mode: ExecutionTrustMode,
     family: ModelFamily,
@@ -267,7 +288,6 @@ def validate_executable_model_format(
         raise ValueError(f"Executable model extension {extension!r} is unsupported for family {family.value!r}.")
 
 
-@validate_args
 def load_executable_model_in_boundary(
     trust_mode: ExecutionTrustMode,
     family: ModelFamily,
@@ -316,7 +336,6 @@ def load_executable_model_in_boundary(
     return loader(payload)
 
 
-@validate_args
 def load_private_pytorch_artifact(payload: memoryview) -> object:
     """Load an admitted private PyTorch artifact from the boundary buffer.
 
@@ -350,7 +369,6 @@ def load_private_pytorch_artifact(payload: memoryview) -> object:
         return torch.load(stream, map_location="cpu", weights_only=False)
 
 
-@validate_args
 def load_private_joblib_artifact(payload: memoryview) -> object:
     """Load an admitted private Joblib artifact from the boundary buffer.
 
@@ -394,7 +412,6 @@ _PRIVATE_MODEL_LOADERS: Mapping[str, Callable[[memoryview], object]] = MappingPr
 )
 
 
-@validate_args
 def admit_declarative_model_envelope(
     metadata: dict[str, object],
     buffers: tuple[memoryview, ...],
@@ -440,7 +457,6 @@ def admit_declarative_model_envelope(
     return ModelFamily(family_name), specification, buffers
 
 
-@validate_args
 def load_model_in_boundary(
     trust_mode: ExecutionTrustMode,
     metadata: dict[str, object],
@@ -503,7 +519,6 @@ def load_model_in_boundary(
     return handle
 
 
-@validate_args
 def begin_staged_buffer(
     metadata: dict[str, object],
     buffers: tuple[memoryview, ...],
@@ -563,7 +578,6 @@ def begin_staged_buffer(
     return handle, received
 
 
-@validate_args
 def append_staged_buffer_chunk(
     metadata: dict[str, object],
     buffers: tuple[memoryview, ...],
@@ -654,7 +668,6 @@ def _resolve_invocation_buffers(
     return arguments, tuple(resolved), tuple(consumed)
 
 
-@validate_args
 def fit_model_in_boundary(
     handle: str,
     fold: dict[str, object],
@@ -717,7 +730,6 @@ def fit_model_in_boundary(
     return fit_handle, reply_metadata, reply_buffers
 
 
-@validate_args
 def predict_model_in_boundary(
     fit_handle: str,
     fold: dict[str, object],
@@ -774,7 +786,6 @@ def predict_model_in_boundary(
             staged_buffers.pop(buffer_handle, None)
 
 
-@validate_args
 def dispatch_execution_operation(
     trust_mode: ExecutionTrustMode,
     metadata: dict[str, object],
@@ -856,7 +867,6 @@ def dispatch_execution_operation(
     raise ValueError(f"Unsupported execution operation {operation!r}.")
 
 
-@validate_args
 def run_execution_worker(
     trust_mode: ExecutionTrustMode,
     fit: _FitInvocation,
@@ -1016,7 +1026,6 @@ def decode_execution_training_targets(
     return tuple(targets)
 
 
-@validate_args
 def decode_execution_fit_inputs(
     fold: dict[str, object],
     buffers: tuple[memoryview, ...],
@@ -1079,7 +1088,6 @@ def decode_execution_fit_inputs(
     return features, decode_execution_training_targets(task_kind, targets, features.shape[0])
 
 
-@validate_args
 def decode_execution_predict_inputs(
     fold: dict[str, object],
     buffers: tuple[memoryview, ...],
@@ -1126,7 +1134,6 @@ def decode_execution_predict_inputs(
     return decode_execution_feature_array(buffers[0], tuple(shape), floating_precision)
 
 
-@validate_args
 def fit_configured_execution_fold(
     model: object,
     fold: dict[str, object],
@@ -1180,7 +1187,6 @@ def fit_configured_execution_fold(
     return fit_model(model, features, targets), {}, ()
 
 
-@validate_args
 def predict_configured_execution_fold(
     fitted_model: object,
     fold: dict[str, object],
@@ -1231,7 +1237,6 @@ def predict_configured_execution_fold(
     return predict_model(fitted_model, features)
 
 
-@validate_args
 def run_configured_execution_worker(
     trust_mode: ExecutionTrustMode,
     task_kind: TaskKind,

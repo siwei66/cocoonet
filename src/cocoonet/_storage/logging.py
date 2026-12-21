@@ -35,7 +35,7 @@ from cocoonet._contracts.identity import (
 from cocoonet._storage.metadata import NodeRole
 from cocoonet._storage.paths import RootStorageLayout, WorkerStorageLayout
 from cocoonet._storage.publication import StorageError
-from cocoonet._type_validation import validate_args, validate_declared_types
+from cocoonet._type_validation import validate_declared_types
 
 
 class LogChannel(StrEnum):
@@ -811,11 +811,6 @@ async def append_root_log(
 
     Node usage scope: Root - Used only for root running and error logs.
     """
-    validate_declared_types(
-        layout,
-        expected_type=RootStorageLayout,
-        field="layout",
-    )
     encoded = encode_structured_log_record(record)
 
     if record.node_role is not NodeRole.ROOT:
@@ -875,7 +870,6 @@ async def append_worker_log(
 
     Node usage scope: Worker - Records worker-wide system events.
     """
-    validate_declared_types(layout, expected_type=WorkerStorageLayout, field="layout")
     encoded = encode_structured_log_record(record)
     if record.node_role is not NodeRole.WORKER:
         raise ValueError("append_worker_log requires record.node_role='worker'.")
@@ -900,7 +894,6 @@ async def append_worker_log(
     return None
 
 
-@validate_args
 async def append_worker_attempt_error(bundle_directory: Path, record: StructuredLogRecord, /) -> None:
     """Append one structured failure to a worker attempt's error log.
 

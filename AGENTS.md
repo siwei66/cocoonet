@@ -31,6 +31,7 @@ The project values scientific auditability, human interpretability, transparency
 
 ### Type validation, code comments, over-engineering, tests and committing
 - Prefer decorator-form type validation over direct-form shared validator over inline manual checks, using a later option only when it clearly improves performance or interpretability over the preceding option.
+- Restrict runtime type validation to boundaries with uncertain or dynamic inputs: public APIs, readers/decoders of stored files, explicit contract record validators, and receivers of external, wire/IPC, or untrusted-adapter outputs. Do not add runtime type validators to internal-to-internal connections whose inputs have deterministic types already checked by static typing (`mypy`).
 - Place an intention comment immediately above every complex code block. Explain its purpose, reasoning, assumptions, or invariant rather than restating syntax.
 - Keep scientific procedures recognizable and source files cohesive. Decompose where it improves understanding or independent verification.
 - Use the repository's configured typing, formatting, linting, and test checks. Test real behavior with representative inputs. Test doubles are limited to necessary network-boundary simulations. Report unavailable checks accurately.

@@ -37,7 +37,6 @@ from cocoonet._dataset import (
 from cocoonet._storage.metadata import current_compatibility_metadata
 from cocoonet._storage.paths import PathInput, RootStorageLayout, _validate_dataset_id, resolve_physical_path
 from cocoonet._storage.publication import discard_staged_file, publish_staged_file, staged_file_path
-from cocoonet._type_validation import validate_declared_types
 
 
 def _encode_root_dataset_samples(
@@ -291,7 +290,6 @@ def _publish_root_dataset_reference(
     replace: bool = False,
 ) -> None:
     """Atomically publish or explicitly replace a root dataset reference as Parquet."""
-    validate_declared_types(replace, expected_type=bool, field="replace")
     if path.suffix.casefold() != ".parquet":
         raise ValueError("Root dataset reference paths must use the '.parquet' suffix.")
     if path.is_symlink() or (path.exists() and not replace):

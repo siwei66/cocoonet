@@ -512,9 +512,9 @@ Public worker-table return layout:
       sample_influence.parquet
       failures.csv
       visualizations/
-        roc_curve.dill
-        scatter_plot.dill
-        residual_plot.dill
+        roc_curve.parquet
+        scatter_plot.parquet
+        residual_plot.parquet
         rendered_plots/
       worker_error.log
   logs/
@@ -556,9 +556,9 @@ Each file is present only while its corresponding configuration is set.
           sample_influence.parquet
           failures.csv
           visualizations/
-            roc_curve.dill
-            scatter_plot.dill
-            residual_plot.dill
+            roc_curve.parquet
+            scatter_plot.parquet
+            residual_plot.parquet
           logs/
             worker_running.log
             worker_error.log
@@ -774,9 +774,9 @@ Regression performance contains one data row.
 | File family | Stored representation |
 | --- | --- |
 | Running and error `.log` files | UTF-8 JSON Lines; one structured event per line. |
-| `roc_curve.dill` | Standardized ROC/AUC rendering data; exact payload schema deferred. |
-| `scatter_plot.dill` | Standardized true/predicted-target rendering data; exact payload schema deferred. |
-| `residual_plot.dill` | Standardized prediction/residual rendering data; exact payload schema deferred. |
+| `roc_curve.parquet` | Standardized ROC/AUC rendering data; exact payload schema deferred. |
+| `scatter_plot.parquet` | Standardized true/predicted-target rendering data; exact payload schema deferred. |
+| `residual_plot.parquet` | Standardized prediction/residual rendering data; exact payload schema deferred. |
 | `rendered_plots/` | Requested root-rendered files; exact image names/formats deferred. |
 
 

@@ -30,24 +30,28 @@ from typing import Literal
 from uuid import uuid4
 
 from cocoonet._contracts.execution import BoundaryPolicy, ConfirmedBoundaryFaultError, ExecutionTrustMode
-from cocoonet._type_validation import validate_args, validate_declared_types
 
 _FRAME_HEADER_BYTES = 4
 _READY_PAYLOAD = b'{"status":"ready"}'
 _DOCKER_SESSION_LABEL = "org.cocoonet.session"
+# Kill network-family socket creation with SIGSYS (exit 159) while keeping AF_UNIX/socketpair for local IPC.
 _DEFAULT_DOCKER_SECCOMP_BYTES = (
-    b'{"defaultAction":"SCMP_ACT_ALLOW","syscalls":[{"names":["socket","socketpair"],"action":"SCMP_ACT_ERRNO"}]}\n'
+    b'{"defaultAction":"SCMP_ACT_ALLOW","syscalls":['
+    b'{"names":["socket"],"action":"SCMP_ACT_KILL","args":[{"index":0,"value":2,"op":"SCMP_CMP_EQ"}]},'
+    b'{"names":["socket"],"action":"SCMP_ACT_KILL","args":[{"index":0,"value":10,"op":"SCMP_CMP_EQ"}]},'
+    b'{"names":["socket"],"action":"SCMP_ACT_KILL","args":[{"index":0,"value":16,"op":"SCMP_CMP_EQ"}]},'
+    b'{"names":["socket"],"action":"SCMP_ACT_KILL","args":[{"index":0,"value":17,"op":"SCMP_CMP_EQ"}]}'
+    b"]}\n"
 )
 _DEFAULT_DOCKER_SECCOMP_SHA256 = sha256(_DEFAULT_DOCKER_SECCOMP_BYTES).hexdigest()
 
 
-@validate_args
-def resolve_oci_runtime(runtime: Literal["docker", "podman"], /) -> Path:
-    """Locate the worker-selected OCI executable on the host.
+def resolve_oci_runtime(runtime: Literal["docker"], /) -> Path:
+    """Locate the worker-selected Docker executable on the host.
 
     Parameters
     ----------
-    runtime : {"docker", "podman"}
+    runtime : {"docker"}
         Runtime selected by the worker configuration.
 
     Returns
@@ -58,8 +62,8 @@ def resolve_oci_runtime(runtime: Literal["docker", "podman"], /) -> Path:
 
     Raises
     ------
-    TypeError
-        If runtime is outside the supported literal values.
+    ValueError
+        If runtime is outside the supported Docker runtime name.
     FileNotFoundError
         If the selected executable cannot be found.
 
@@ -70,6 +74,8 @@ def resolve_oci_runtime(runtime: Literal["docker", "podman"], /) -> Path:
 
     Node usage scope: Worker - Locates the configured OCI executable.
     """
+    if runtime != "docker":
+        raise ValueError(f"Unsupported OCI runtime {runtime!r}; only 'docker' is supported.")
     filename = f"{runtime}.exe" if os.name == "nt" else runtime
 
     # Ignore working-directory-relative entries when resolving a worker tool.
@@ -116,8 +122,6 @@ async def read_oci_frame(reader: StreamReader, max_frame_bytes: int, /) -> bytes
 
     Node usage scope: Worker - Reads a bounded frame from the isolated session.
     """
-    validate_declared_types(reader, expected_type=StreamReader, field="reader")
-    validate_declared_types(max_frame_bytes, expected_type=int, field="max_frame_bytes")
     if max_frame_bytes < 1:
         raise ValueError("max_frame_bytes must be positive.")
 
@@ -159,9 +163,6 @@ async def write_oci_frame(writer: StreamWriter, payload: bytes, max_frame_bytes:
 
     Node usage scope: Worker - Sends one bounded frame to the isolated session.
     """
-    validate_declared_types(writer, expected_type=StreamWriter, field="writer")
-    validate_declared_types(payload, expected_type=bytes, field="payload")
-    validate_declared_types(max_frame_bytes, expected_type=int, field="max_frame_bytes")
     if max_frame_bytes < 1:
         raise ValueError("max_frame_bytes must be positive.")
 
@@ -176,7 +177,6 @@ async def write_oci_frame(writer: StreamWriter, payload: bytes, max_frame_bytes:
     await writer.drain()
 
 
-@validate_args
 def oci_execution_ready_payload(trust_mode: ExecutionTrustMode, /) -> bytes:
     """Encode the readiness marker for a configured OCI execution session.
 
@@ -237,7 +237,6 @@ async def await_oci_ready(
 
     Node usage scope: Worker - Waits for the isolated session to report readiness.
     """
-    validate_declared_types(deadline, expected_type=float, field="deadline")
     if not isfinite(deadline):
         raise ValueError("OCI startup deadline must be finite.")
     if deadline <= get_running_loop().time():
@@ -251,7 +250,12 @@ async def await_oci_ready(
         raise ValueError("Unexpected OCI readiness frame.")
 
 
-@validate_args
+def _validate_positive_optional(value: int | None, field: str) -> None:
+    """Reject a nonpositive optional integer container limit."""
+    if value is not None and value < 1:
+        raise ValueError(f"{field} must be positive.")
+
+
 def build_docker_run_command(
     runtime: Path,
     *,
@@ -261,6 +265,8 @@ def build_docker_run_command(
     scratch_bytes: int,
     shm_bytes: int,
     cpu_limit: int | None = None,
+    memory_bytes: int | None = None,
+    pids_limit: int | None = None,
     gpu_request: str | None = None,
 ) -> tuple[str, ...]:
     """Build the argument vector for a Linux execution container.
@@ -283,6 +289,10 @@ def build_docker_run_command(
         Positive byte limit for private shared memory at /dev/shm.
     cpu_limit : int or None, default=None
         Positive CPU quota in logical CPU units, when supplied.
+    memory_bytes : int or None, default=None
+        Positive container memory limit in bytes, when supplied.
+    pids_limit : int or None, default=None
+        Positive container process-count limit, when supplied.
     gpu_request : str or None, default=None
         Docker ``--gpus`` device specification for non-CPU workers (for
         example ``"device=0"`` or ``"all"``). ``None`` denies GPU devices.
@@ -294,12 +304,10 @@ def build_docker_run_command(
 
     Raises
     ------
-    TypeError
-        If an argument has an incorrect runtime type.
     ValueError
         If an executable or profile path is invalid, an image, container
         name, or GPU request is empty, contains whitespace, or is option-like,
-        or a size limit or CPU quota is nonpositive.
+        or a size limit, CPU quota, memory limit, or PID limit is nonpositive.
 
     Notes
     -----
@@ -321,14 +329,17 @@ def build_docker_run_command(
         raise ValueError("scratch_bytes must be positive.")
     if shm_bytes < 1:
         raise ValueError("shm_bytes must be positive.")
-    if cpu_limit is not None and cpu_limit < 1:
-        raise ValueError("cpu_limit must be positive.")
+    _validate_positive_optional(cpu_limit, "cpu_limit")
+    _validate_positive_optional(memory_bytes, "memory_bytes")
+    _validate_positive_optional(pids_limit, "pids_limit")
     if gpu_request is not None and (
         not gpu_request or gpu_request.startswith("-") or any(ch.isspace() for ch in gpu_request)
     ):
         raise ValueError("gpu_request must be nonempty without whitespace or a leading hyphen.")
 
     cpu_options = () if cpu_limit is None else (f"--cpus={cpu_limit}",)
+    memory_options = () if memory_bytes is None else (f"--memory={memory_bytes}b",)
+    pids_options = () if pids_limit is None else (f"--pids-limit={pids_limit}",)
     gpu_options = () if gpu_request is None else (f"--gpus={gpu_request}",)
     return (
         str(runtime),
@@ -344,6 +355,8 @@ def build_docker_run_command(
         "--user=65534:65534",
         "--ipc=private",
         *cpu_options,
+        *memory_options,
+        *pids_options,
         *gpu_options,
         f"--tmpfs=/tmp:rw,noexec,nosuid,nodev,mode=1777,size={scratch_bytes}",
         f"--shm-size={shm_bytes}b",
@@ -351,7 +364,6 @@ def build_docker_run_command(
     )
 
 
-@validate_args
 def validate_docker_image_inspection(output: bytes, /) -> str:
     """Validate metadata for one locally inspected Docker worker image.
 
@@ -444,8 +456,6 @@ async def run_oci_control_command(command: tuple[str, ...], deadline: float, /) 
 
     Node usage scope: Worker - Executes a short-lived OCI management command.
     """
-    validate_declared_types(command, expected_type=tuple[str, ...], field="command")
-    validate_declared_types(deadline, expected_type=float, field="deadline")
     if not command or not Path(command[0]).is_absolute():
         raise ValueError("OCI control command must start with an absolute executable path.")
     if not isfinite(deadline):
@@ -555,11 +565,6 @@ async def ensure_docker_runtime_ready(
 
     Node usage scope: Worker - Ensures the host Docker engine is ready before accepting work.
     """
-    validate_declared_types(runtime, expected_type=Path, field="runtime")
-    validate_declared_types(deadline, expected_type=float, field="deadline")
-    validate_declared_types(startup_command, expected_type=tuple[str, ...] | None, field="startup_command")
-    validate_declared_types(poll_interval_s, expected_type=float, field="poll_interval_s")
-
     if not runtime.is_absolute() or runtime.name not in ("docker", "docker.exe"):
         raise ValueError("runtime must be an absolute Docker executable path.")
     if not isfinite(poll_interval_s) or poll_interval_s <= 0.0:
@@ -628,8 +633,6 @@ async def inspect_docker_image(runtime: Path, image: str, deadline: float, /) ->
 
     Node usage scope: Worker - Inspects local Docker images before boundary startup.
     """
-    validate_declared_types(runtime, expected_type=Path, field="runtime")
-    validate_declared_types(image, expected_type=str, field="image")
     if not runtime.is_absolute() or runtime.name not in ("docker", "docker.exe"):
         raise ValueError("runtime must be an absolute Docker executable path.")
     if not image.strip() or image.startswith("-"):
@@ -660,7 +663,6 @@ def default_docker_seccomp_profile() -> tuple[bytes, str]:
     return _DEFAULT_DOCKER_SECCOMP_BYTES, _DEFAULT_DOCKER_SECCOMP_SHA256
 
 
-@validate_args
 def build_default_worker_dockerfile(
     base_image: str = "python:3.12-slim", /, *, entrypoint_module: str | None = None
 ) -> str:
@@ -768,12 +770,6 @@ async def ensure_docker_worker_image(
 
     Node usage scope: Worker - Provisions and validates the local Docker worker image.
     """
-    validate_declared_types(runtime, expected_type=Path, field="runtime")
-    validate_declared_types(tag, expected_type=str, field="tag")
-    validate_declared_types(dockerfile, expected_type=str, field="dockerfile")
-    validate_declared_types(deadline, expected_type=float, field="deadline")
-    validate_declared_types(rebuild, expected_type=bool, field="rebuild")
-
     if not runtime.is_absolute() or runtime.name not in ("docker", "docker.exe"):
         raise ValueError("runtime must be an absolute Docker executable path.")
     if not tag or tag.startswith("-") or any(ch.isspace() for ch in tag):
@@ -794,7 +790,6 @@ async def ensure_docker_worker_image(
     return await inspect_docker_image(runtime, tag, deadline)
 
 
-@validate_args
 def read_approved_docker_seccomp_profile(profile: Path, expected_sha256: str, /) -> bytes:
     """Read the exact bytes of a worker-approved Docker seccomp profile.
 
@@ -843,7 +838,6 @@ def read_approved_docker_seccomp_profile(profile: Path, expected_sha256: str, /)
 
 
 @contextmanager
-@validate_args
 def stage_docker_seccomp_profile(profile_bytes: bytes, staging_dir: Path, /) -> Iterator[Path]:
     """Stage verified profile bytes for Docker to read during launch.
 
@@ -923,8 +917,6 @@ async def remove_docker_container(runtime: Path, container_id: str, deadline: fl
 
     Node usage scope: Worker - Removes the Docker container owned by one attempt.
     """
-    validate_declared_types(runtime, expected_type=Path, field="runtime")
-    validate_declared_types(container_id, expected_type=str, field="container_id")
     if not runtime.is_absolute() or runtime.name not in ("docker", "docker.exe"):
         raise ValueError("runtime must be an absolute Docker executable path.")
     if re.fullmatch(r"[0-9a-f]{64}", container_id) is None:
@@ -983,8 +975,6 @@ async def find_docker_container_by_owner(runtime: Path, owner_token: str, deadli
 
     Node usage scope: Worker - Recovers the container ID for an owned launch.
     """
-    validate_declared_types(runtime, expected_type=Path, field="runtime")
-    validate_declared_types(owner_token, expected_type=str, field="owner_token")
     if not runtime.is_absolute() or runtime.name not in ("docker", "docker.exe"):
         raise ValueError("runtime must be an absolute Docker executable path.")
     if re.fullmatch(r"[0-9a-f]{32}", owner_token) is None:
@@ -1021,6 +1011,8 @@ async def create_docker_container(
     shm_bytes: int,
     deadline: float,
     cpu_limit: int | None = None,
+    memory_bytes: int | None = None,
+    pids_limit: int | None = None,
     gpu_request: str | None = None,
 ) -> str:
     """Create an owned Linux execution container without starting it.
@@ -1075,8 +1067,6 @@ async def create_docker_container(
 
     Node usage scope: Worker - Creates the owned container before attached startup.
     """
-    validate_declared_types(image_id, expected_type=str, field="image_id")
-    validate_declared_types(owner_token, expected_type=str, field="owner_token")
     if re.fullmatch(r"sha256:[0-9a-f]{64}", image_id) is None:
         raise ValueError("image_id must be a full lowercase SHA-256 image ID.")
     if re.fullmatch(r"[0-9a-f]{32}", owner_token) is None:
@@ -1090,6 +1080,8 @@ async def create_docker_container(
         scratch_bytes=scratch_bytes,
         shm_bytes=shm_bytes,
         cpu_limit=cpu_limit,
+        memory_bytes=memory_bytes,
+        pids_limit=pids_limit,
         gpu_request=gpu_request,
     )
     # Apply the launch options at creation so the owner label exists before startup.
@@ -1131,7 +1123,6 @@ async def close_docker_attachment(process: Process | None, /) -> None:
 
     Node usage scope: Worker - Releases the local CLI process and its pipes.
     """
-    validate_declared_types(process, expected_type=Process | None, field="process")
     if process is None:
         return
 
@@ -1195,7 +1186,6 @@ async def start_docker_container(
 
     Node usage scope: Worker - Starts the owned session and waits for readiness.
     """
-    validate_declared_types(container_id, expected_type=str, field="container_id")
     if re.fullmatch(r"[0-9a-f]{64}", container_id) is None:
         raise ValueError("container_id must be a full lowercase Docker container ID.")
     if await find_docker_container_by_owner(runtime, owner_token, deadline) != container_id:
@@ -1277,8 +1267,6 @@ async def invoke_docker_container(
 
     Node usage scope: Worker - Exchanges one request and reply inside the boundary.
     """
-    validate_declared_types(process, expected_type=Process, field="process")
-    validate_declared_types(policy, expected_type=BoundaryPolicy, field="policy")
     reader = process.stdout
     writer = process.stdin
     if process.returncode is not None or reader is None or writer is None:
@@ -1333,10 +1321,6 @@ async def close_docker_session(
 
     Node usage scope: Worker - Releases resources from one Docker execution session.
     """
-    validate_declared_types(owner_token, expected_type=str, field="owner_token")
-    validate_declared_types(container_id, expected_type=str | None, field="container_id")
-    validate_declared_types(attachment, expected_type=Process | None, field="attachment")
-
     try:
         if container_id is None:
             container_id = await find_docker_container_by_owner(runtime, owner_token, deadline)
@@ -1357,6 +1341,8 @@ async def open_docker_session(
     startup_deadline: float,
     cleanup_timeout_s: float,
     cpu_limit: int | None = None,
+    memory_bytes: int | None = None,
+    pids_limit: int | None = None,
     gpu_request: str | None = None,
     expected_trust_mode: ExecutionTrustMode | None = None,
 ) -> tuple[str, Process]:
@@ -1421,9 +1407,6 @@ async def open_docker_session(
 
     Node usage scope: Worker - Transfers a ready Docker session to its supervisor.
     """
-    validate_declared_types(owner_token, expected_type=str, field="owner_token")
-    validate_declared_types(startup_deadline, expected_type=float, field="startup_deadline")
-    validate_declared_types(cleanup_timeout_s, expected_type=float, field="cleanup_timeout_s")
     if re.fullmatch(r"[0-9a-f]{32}", owner_token) is None:
         raise ValueError("owner_token must contain exactly 32 lowercase hexadecimal characters.")
     if not isfinite(cleanup_timeout_s) or cleanup_timeout_s <= 0.0:
@@ -1447,6 +1430,8 @@ async def open_docker_session(
             shm_bytes=shm_bytes,
             deadline=startup_deadline,
             cpu_limit=cpu_limit,
+            memory_bytes=memory_bytes,
+            pids_limit=pids_limit,
             gpu_request=gpu_request,
         )
         attachment = await start_docker_container(
@@ -1512,7 +1497,6 @@ class OCIContainerBackend:
     Node usage scope: Worker - Owns the lifecycle and transport of one Docker execution session.
     """
 
-    @validate_args
     def __init__(
         self,
         *,
@@ -1526,6 +1510,8 @@ class OCIContainerBackend:
         max_frame_bytes: int,
         cleanup_timeout_s: float,
         cpu_limit: int | None = None,
+        memory_bytes: int | None = None,
+        pids_limit: int | None = None,
         gpu_request: str | None = None,
     ) -> None:
         """Store worker configuration and initialize empty session state."""
@@ -1533,8 +1519,9 @@ class OCIContainerBackend:
             raise ValueError("max_frame_bytes must be positive.")
         if not isfinite(cleanup_timeout_s) or cleanup_timeout_s <= 0.0:
             raise ValueError("cleanup_timeout_s must be positive and finite.")
-        if cpu_limit is not None and cpu_limit < 1:
-            raise ValueError("cpu_limit must be positive.")
+        _validate_positive_optional(cpu_limit, "cpu_limit")
+        _validate_positive_optional(memory_bytes, "memory_bytes")
+        _validate_positive_optional(pids_limit, "pids_limit")
         if gpu_request is not None and (
             not gpu_request or gpu_request.startswith("-") or any(ch.isspace() for ch in gpu_request)
         ):
@@ -1550,6 +1537,8 @@ class OCIContainerBackend:
         self._max_frame_bytes = max_frame_bytes
         self._cleanup_timeout_s = cleanup_timeout_s
         self._cpu_limit = cpu_limit
+        self._memory_bytes = memory_bytes
+        self._pids_limit = pids_limit
         self._gpu_request = gpu_request
         self._owner_token: str | None = None
         self._container_id: str | None = None
@@ -1589,7 +1578,6 @@ class OCIContainerBackend:
 
         Node usage scope: Worker - Starts the Docker session for this attempt.
         """
-        validate_declared_types(policy, expected_type=BoundaryPolicy, field="policy")
         if self._owner_token is not None:
             raise RuntimeError("This OCI backend already owns a Docker launch.")
 
@@ -1614,6 +1602,8 @@ class OCIContainerBackend:
                 startup_deadline=deadline,
                 cleanup_timeout_s=self._cleanup_timeout_s,
                 cpu_limit=self._cpu_limit,
+                memory_bytes=self._memory_bytes,
+                pids_limit=self._pids_limit,
                 gpu_request=self._gpu_request,
                 expected_trust_mode=policy.trust_mode,
             )
