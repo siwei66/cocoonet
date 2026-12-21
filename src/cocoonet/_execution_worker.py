@@ -462,6 +462,7 @@ def load_model_in_boundary(
     metadata: dict[str, object],
     buffers: tuple[memoryview, ...],
     models: dict[str, object],
+    staged_buffers: dict[str, _StagedBuffer] | None = None,
 ) -> str:
     """Load or admit one model and retain it under a session handle.
 
@@ -472,13 +473,16 @@ def load_model_in_boundary(
     metadata : dict of str to object
         Operation-specific JSON metadata from the execution codec. An
         executable request provides family and extension. A declarative
-        request provides family and specification.
+        request provides family and specification. Either form may reference
+        completed staged buffers via ``buffer_handles``.
     buffers : tuple of memoryview
         Ordered buffers from the decoded message. Executable requests
-        must contain exactly one artifact buffer.
+        must resolve to exactly one artifact buffer.
     models : dict of str to object
         Model table owned by the isolated session. A successful load adds
         one entry to this table.
+    staged_buffers : dict of str to _StagedBuffer or None, optional
+        Session-owned staged buffer table used when ``buffer_handles`` is supplied.
 
     Returns
     -------
@@ -490,29 +494,45 @@ def load_model_in_boundary(
     TypeError
         If an argument has an incorrect runtime type.
     ValueError
-        If the request shape or admission policy rejects the artifact.
+        If the request shape, staged buffer reference, or admission policy
+        rejects the artifact.
 
     Notes
     -----
     Call inside the enforced execution boundary. Executable loading
     requires private trust. Both trust modes can retain declarative data
-    for later reconstruction. Loader errors propagate to the caller.
+    for later reconstruction. Any consumed staged buffers are released
+    unconditionally once loading finishes or fails.
 
     Node usage scope: Worker - Retains admitted models inside the isolated session.
     """
-    # Keep executable artifacts on the path that enforces private admission.
-    if "extension" in metadata:
-        if metadata.keys() != {"family", "extension"} or len(buffers) != 1:
-            raise ValueError("Executable model load requires only family, extension, and one artifact buffer.")
-        family_name = metadata["family"]
-        extension = metadata["extension"]
-        if not isinstance(family_name, str) or not isinstance(extension, str):
-            raise ValueError("Executable model load requires a family string and an extension string.")
-        model = load_executable_model_in_boundary(
-            trust_mode, ModelFamily(family_name), extension, buffers[0], _PRIVATE_MODEL_LOADERS
-        )
+    consumed: tuple[str, ...] = ()
+    if "buffer_handles" in metadata:
+        if staged_buffers is None:
+            raise ValueError("Staged model load requires a session staged_buffers table.")
+        load_metadata, resolved_buffers, consumed = _resolve_invocation_buffers(metadata, buffers, staged_buffers)
     else:
-        model = admit_declarative_model_envelope(metadata, buffers)
+        load_metadata, resolved_buffers = metadata, buffers
+
+    # Release staged model artifact storage unconditionally once deserialization finishes or fails.
+    try:
+        # Keep executable artifacts on the path that enforces private admission.
+        if "extension" in load_metadata:
+            if load_metadata.keys() != {"family", "extension"} or len(resolved_buffers) != 1:
+                raise ValueError("Executable model load requires only family, extension, and one artifact buffer.")
+            family_name = load_metadata["family"]
+            extension = load_metadata["extension"]
+            if not isinstance(family_name, str) or not isinstance(extension, str):
+                raise ValueError("Executable model load requires a family string and an extension string.")
+            model = load_executable_model_in_boundary(
+                trust_mode, ModelFamily(family_name), extension, resolved_buffers[0], _PRIVATE_MODEL_LOADERS
+            )
+        else:
+            model = admit_declarative_model_envelope(load_metadata, resolved_buffers)
+    finally:
+        if staged_buffers is not None:
+            for buffer_handle in consumed:
+                staged_buffers.pop(buffer_handle, None)
 
     handle = uuid4().hex
     models[handle] = model
@@ -841,7 +861,7 @@ def dispatch_execution_operation(
     arguments = metadata.copy()
     operation = arguments.pop("operation", None)
     if operation == "load_model":
-        handle = load_model_in_boundary(trust_mode, arguments, buffers, models)
+        handle = load_model_in_boundary(trust_mode, arguments, buffers, models, staged_buffers=staged_buffers)
         return {"handle": handle}, ()
     if operation == "begin_buffer":
         buffer_handle, received = begin_staged_buffer(arguments, buffers, staged_buffers)

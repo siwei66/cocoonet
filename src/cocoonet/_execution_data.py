@@ -1,7 +1,7 @@
 """Host-side reads of synchronized data for model execution."""
 
 from asyncio import to_thread
-from collections.abc import Awaitable, Callable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Generator, Iterator, Mapping
 from functools import partial
 from itertools import chain, islice
 from math import prod
@@ -1225,7 +1225,7 @@ async def invoke_execution_fold_fit(
     max_payload_bytes: int,
     buffers: tuple[memoryview, ...] = (),
     buffer_handles: tuple[str, ...] = (),
-    labels: tuple[str, ...] | None = None,
+    labels: tuple[ScalarLabel, ...] | None = None,
 ) -> str:
     """Send training inputs to the configured isolated fold fit operation.
 
@@ -1245,7 +1245,7 @@ async def invoke_execution_fold_fit(
         Inline training feature and optional regression target buffers.
     buffer_handles : tuple of str, optional
         Handles for completed staged buffers in the same order as inline buffers.
-    labels : tuple of str or None, optional
+    labels : tuple of ScalarLabel or None, optional
         Classification labels in training row order. Regression uses a binary target buffer.
 
     Returns
@@ -1288,7 +1288,7 @@ async def invoke_execution_fold_fit(
 def _execution_fit_metadata(
     model_handle: str,
     feature_shape: tuple[int, ...],
-    labels: tuple[str, ...] | None,
+    labels: tuple[ScalarLabel, ...] | None,
     buffer_handles: tuple[str, ...] = (),
 ) -> dict[str, _JsonValue]:
     """Build the fit metadata shared by frame sizing and sending."""
@@ -1300,7 +1300,8 @@ def _execution_fit_metadata(
     if buffer_handles:
         metadata["buffer_handles"] = list(buffer_handles)
     if labels is not None:
-        metadata["targets"] = list(labels)
+        # Normalize NumPy scalar strings (np.str_) to plain str at the JSON boundary.
+        metadata["targets"] = [str(label) for label in labels]
     return metadata
 
 
@@ -1972,28 +1973,73 @@ async def invoke_trusted_worker_model_load(
 
     Notes
     -----
-    Read opaque bytes off the event loop. The isolated worker owns private
-    admission, family-specific loading, and the lifetime of the model.
+    Small artifacts are sent inline in one frame; artifacts exceeding the
+    inline frame budget are streamed lazily through the session's staged
+    buffer upload protocol so moderate checkpoints load without inflating
+    ``max_payload_bytes``. The isolated worker owns private admission,
+    family-specific loading, and the lifetime of the model.
 
-    Node usage scope: Worker - Sends a bounded managed artifact to the private execution session.
+    Node usage scope: Worker - Sends a managed artifact to the private execution session.
     """
     if max_payload_bytes < 1:
         raise ValueError("max_payload_bytes must be positive.")
 
-    def read_artifact() -> bytes:
-        """Read at most the frame limit from the selected managed path."""
-        path = worker_trusted_model_path(layout, parent_id, model_id, extension)
-        with path.open("rb") as stream:
-            return stream.read(max_payload_bytes)
+    def resolve_and_stat() -> tuple[Path, int]:
+        """Resolve the managed model path and inspect its byte size."""
+        artifact_path = worker_trusted_model_path(layout, parent_id, model_id, extension)
+        return artifact_path, artifact_path.stat().st_size
 
-    artifact = await to_thread(read_artifact)
-    if len(artifact) >= max_payload_bytes:
+    path, artifact_bytes = await to_thread(resolve_and_stat)
+    load_metadata: dict[str, _JsonValue] = {"family": family.value, "extension": extension}
+    inline_budget = execution_inline_buffer_budget(
+        {"operation": "load_model", **load_metadata},
+        (artifact_bytes,),
+        max_header_bytes,
+        max_payload_bytes,
+    )
+
+    if artifact_bytes <= inline_budget:
+        artifact = await to_thread(path.read_bytes)
+        return await invoke_execution_model_load(
+            invoke,
+            load_metadata,
+            (memoryview(artifact),),
+            max_header_bytes=max_header_bytes,
+            max_payload_bytes=max_payload_bytes,
+        )
+
+    # Stream oversized model artifacts through staged buffers when framing permits chunked upload.
+    chunk_budget = execution_inline_buffer_budget(
+        {"operation": "append_buffer_chunk", "buffer_handle": "0" * 32, "offset": artifact_bytes},
+        (artifact_bytes,),
+        max_header_bytes,
+        max_payload_bytes,
+    )
+    if chunk_budget < 1 or artifact_bytes < 1:
         raise ValueError("Trusted model artifact cannot fit within max_payload_bytes.")
+
+    def iter_artifact_chunks() -> Generator[memoryview, None, None]:
+        """Lazily yield bounded binary chunks from the managed model artifact."""
+        with path.open("rb") as stream:
+            while chunk := stream.read(chunk_budget):
+                yield memoryview(chunk)
+
+    chunks = iter_artifact_chunks()
+    try:
+        buffer_handle = await upload_execution_buffer(
+            invoke,
+            chunks,
+            total_bytes=artifact_bytes,
+            max_header_bytes=max_header_bytes,
+            max_payload_bytes=max_payload_bytes,
+        )
+    finally:
+        chunks.close()
 
     return await invoke_execution_model_load(
         invoke,
-        {"family": family.value, "extension": extension},
-        (memoryview(artifact),),
+        {**load_metadata, "buffer_handles": [buffer_handle]},
+        (),
         max_header_bytes=max_header_bytes,
         max_payload_bytes=max_payload_bytes,
     )

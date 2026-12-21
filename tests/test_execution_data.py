@@ -867,3 +867,36 @@ def test_log_execution_failure_records_confirmed_failure_in_attempt_bundle(
     assert record.failure == failure
     assert record.context == context
     assert record.attributes == (("failure_kind", kind),)
+
+
+def test_fit_prepared_execution_fold_accepts_numpy_str_classification_labels() -> None:
+    """Normalize np.str_ ScalarLabel targets to plain strings before JSON codec encoding."""
+    captured_targets: list[object] = []
+
+    async def exchange(request: bytes) -> bytes:
+        """Capture decoded classification targets from the encoded fit request."""
+        metadata, _ = _execution_codec.decode_execution_message(request, 256)
+        captured_targets.append(metadata["targets"])
+        return _execution_codec.encode_execution_message({"fit_handle": "fit-1"}, (), 256, 512)
+
+    features = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32)
+    labels = (np.str_("cat"), np.str_("dog"))
+    fit_handle = asyncio.run(
+        _execution_data.fit_prepared_execution_fold(
+            exchange,
+            "model-1",
+            features.shape,
+            iter((memoryview(features).cast("B"),)),
+            labels,
+            floating_precision="float32",
+            max_chunk_bytes=64,
+            max_header_bytes=256,
+            max_payload_bytes=512,
+        )
+    )
+
+    assert fit_handle == "fit-1"
+    assert captured_targets == [["cat", "dog"]]
+    first_targets = captured_targets[0]
+    assert isinstance(first_targets, list)
+    assert all(type(item) is str for item in first_targets)

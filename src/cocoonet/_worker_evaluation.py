@@ -1,23 +1,25 @@
 """Worker-side orchestration for one evaluation attempt."""
 
 import errno
-from asyncio import to_thread
+from asyncio import AbstractEventLoop, Lock, get_running_loop, to_thread
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import Literal
 from uuid import uuid4
+from weakref import WeakKeyDictionary
 
 from cocoonet._contracts.execution import ConfirmedBoundaryFaultError
 from cocoonet._contracts.failure import TraceContext
 from cocoonet._contracts.identity import AttemptId, FailureId
 from cocoonet._contracts.state import AttemptStatus
-from cocoonet._execution_data import log_execution_failure
+from cocoonet._execution_data import classify_execution_failure, log_execution_failure
 from cocoonet._storage.execution_state import ExecutionStateRecord, load_execution_state, replace_execution_state
 from cocoonet._storage.paths import (
     WorkerStorageLayout,
     build_worker_parent_storage_layout,
+    resolve_physical_path,
     worker_bundle_publication_paths,
 )
 from cocoonet._storage.publication import StorageError
@@ -30,16 +32,79 @@ from cocoonet._worker_control import (
 )
 from cocoonet._worker_resources import WorkerResourceMonitor
 
+_MAX_STATE_TRANSITION_ATTEMPTS = 8
+_STATE_TRANSITION_LOCKS: WeakKeyDictionary[AbstractEventLoop, dict[Path, Lock]] = WeakKeyDictionary()
+
+
+def _state_transition_lock(state_csv: Path) -> Lock:
+    """Return the event-loop-local lock serializing worker state transitions for one file."""
+    loop = get_running_loop()
+    locks = _STATE_TRANSITION_LOCKS.setdefault(loop, {})
+    key = resolve_physical_path(state_csv)
+    lock = locks.get(key)
+    if lock is None:
+        lock = Lock()
+        locks[key] = lock
+    return lock
+
 
 async def _persist_attempt_status(
     state_csv: Path,
     state: ExecutionStateRecord,
     status: AttemptStatus,
 ) -> None:
-    """Atomically transition one current execution-state row to a new status."""
-    rows = await load_execution_state(state_csv)
-    revised = tuple(replace(state, attempt_status=status) if row == state else row for row in rows)
-    await replace_execution_state(state_csv, revised, expected_records=(state,))
+    """Atomically transition one current execution-state row while tolerating concurrent sibling updates."""
+    async with _state_transition_lock(state_csv):
+        for attempt_number in range(_MAX_STATE_TRANSITION_ATTEMPTS):
+            rows = await load_execution_state(state_csv)
+            if state not in rows:
+                raise ValueError(f"Execution-state revision is stale for attempt {state.attempt_id!r}.")
+            revised = tuple(replace(state, attempt_status=status) if row == state else row for row in rows)
+            try:
+                await replace_execution_state(state_csv, revised, expected_records=(state,))
+                return
+            except ValueError:
+                # Retry only if a sibling row changed concurrently while our target row is still intact.
+                if attempt_number + 1 >= _MAX_STATE_TRANSITION_ATTEMPTS:
+                    raise
+                refreshed = await load_execution_state(state_csv)
+                if state not in refreshed:
+                    raise
+
+
+async def _record_confirmed_fault(
+    bundle: Path,
+    state_csv: Path,
+    state: ExecutionStateRecord,
+    fault: ConfirmedBoundaryFaultError,
+) -> None:
+    """Record a confirmed fault diagnostic and ensure any terminal attempt status is persisted."""
+    _, status = classify_execution_failure(fault.kind)
+    try:
+        await log_execution_failure(
+            bundle,
+            fault.kind,
+            fault.error,
+            failure_id=FailureId(uuid4().hex),
+            context=TraceContext(
+                stage=fault.stage,
+                parent_id=state.parent_id,
+                model_id=state.model_id,
+                attempt_id=state.attempt_id,
+                worker_id=state.worker_id,
+                fold_id=fault.fold_id,
+            ),
+        )
+    except (OSError, StorageError) as log_error:
+        # Persist terminal attempt status even if writing attempt diagnostics fails.
+        if status is not None:
+            try:
+                await _persist_attempt_status(state_csv, state, status)
+            except (OSError, StorageError) as state_error:
+                log_error.add_note(f"Failed to persist attempt status {status.value!r}: {state_error!r}")
+        raise
+    if status is not None:
+        await _persist_attempt_status(state_csv, state, status)
 
 
 async def run_worker_evaluation_attempt[Result](
@@ -140,22 +205,7 @@ async def run_worker_evaluation_attempt[Result](
         await control.log_observed_stop(layout, state.worker_id)
         raise
     except ConfirmedBoundaryFaultError as fault:
-        _, status = await log_execution_failure(
-            bundle,
-            fault.kind,
-            fault.error,
-            failure_id=FailureId(uuid4().hex),
-            context=TraceContext(
-                stage=fault.stage,
-                parent_id=state.parent_id,
-                model_id=state.model_id,
-                attempt_id=state.attempt_id,
-                worker_id=state.worker_id,
-                fold_id=fault.fold_id,
-            ),
-        )
-        if status is not None:
-            await _persist_attempt_status(parent.execution_state_csv, state, status)
+        await _record_confirmed_fault(bundle, parent.execution_state_csv, state, fault)
         raise
     if exhausted:
         await log_worker_resource_exhaustion(layout, state.worker_id, exhausted)

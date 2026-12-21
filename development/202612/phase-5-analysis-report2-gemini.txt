@@ -1,0 +1,200 @@
+Ran list workspace files · Exited with code 1
+Analyzed contracts.md:L1-800
+Analyzed roadmap.md:L1-465
+Analyzed pyproject.toml:L1-106
+Analyzed contracts.md:L801-913
+Analyzed roadmap.md:L1-465
+Analyzed README.md:L1-5
+Ran recent git history · Exited with code 1
+Ran count lines in source files
+Ran count lines in test files
+Analyzed _execution_codec.py:L1-234
+Analyzed _local_boundary.py:L1-349
+Analyzed _worker_evaluation.py:L1-171
+Analyzed _worker_resources.py:L1-474
+Analyzed _worker_control.py:L1-800
+Analyzed _worker_control.py:L801-874
+Analyzed _execution_worker.py:L1-800
+Analyzed _execution_worker.py:L801-1309
+Analyzed _oci.py:L1-800
+Analyzed _oci.py:L801-1600
+Analyzed _oci.py:L1601-1712
+Analyzed _execution_data.py:L1-800
+Analyzed _execution_data.py:L801-1600
+Analyzed _execution_data.py:L1601-2106
+Analyzed execution.py:L1-767
+Analyzed configuration.py:L1-232
+Analyzed __init__.py:L1-28
+Analyzed types.py:L1-27
+Analyzed paths.py:L1-800
+Analyzed paths.py:L801-1153
+Analyzed logging.py:L500-936
+Analyzed logging.py:L1-499
+Analyzed _type_validation.py:L1-400
+Ran check available test and lint tools
+Analyzed _dataset.py:L1-300
+Analyzed _partition.py:L1-300
+Analyzed dataset_reference.py:L1-300
+Analyzed transfer_preparation.py:L1-300
+Canceled run mypy and ruff checks
+Ran run full pytest suite · Exited with code 1
+Ran run pytest with PYTHONPATH=src · Exited with code 1
+Analyzed data.py:L1-436
+Analyzed failure.py:L1-423
+Analyzed prediction.py:L1-300
+Analyzed state.py:L1-300
+Checked task Run mypy and ruff checks
+Ran check Python environments · Exited with code 1
+Ran find conda environments · Exited with code 1
+Analyzed execution_state.py:L1-300
+Analyzed evaluation_task.py:L1-350
+Analyzed evaluation_task.py:L2300-2657
+Killed task Run mypy and ruff checks
+Ran run ruff and mypy in cocoonet env
+Ran run pytest in cocoonet env
+Analyzed identity.py:L1-118
+Analyzed partition_schedule.py:L1-347
+Analyzed test_local_boundary.py:L1-352
+Analyzed test_worker_evaluation.py:L1-230
+Analyzed publication.py:L1-300
+Checked task Run ruff and mypy in cocoonet env
+Checked task Run pytest in cocoonet env
+Analyzed result.py:L1-150
+Analyzed test_oci.py:L1-120
+Analyzed work_directory.py:L1-410
+Analyzed metadata.py:L1-335
+Analyzed compatibility.py:L1-183
+Analyzed evaluation_task.py:L1450-1750
+Analyzed evaluation_task.py:L1751-1950
+Checked task Run ruff and mypy in cocoonet env
+Checked task Run pytest in cocoonet env
+Analyzed evaluation_task.py:L1150-1450
+Checked task Run ruff and mypy in cocoonet env
+Checked task Run pytest in cocoonet env
+Analyzed evaluation_task.py:L850-1150
+Analyzed test_worker_control.py:L1-120
+Analyzed test_execution_data.py:L1-100
+Checked task Run pytest in cocoonet env
+Analyzed test_oci.py:L1450-1612
+Checked task Run pytest in cocoonet env
+Analyzed state.py:L1050-1374
+Ran verify PyArrow float16 and np.str_ codec edge cases
+Ran verify Windows stdio binary mode without -u · Exited with code 1
+Ran verify Windows stdio binary mode without -u · Exited with code 1
+Ran verify Windows stdio binary mode without -u · Exited with code 1
+Ran verify Windows stdio binary mode without -u
+Ran test Windows stdio binary mode with and without -u
+Ran compute codebase metrics and validation counts
+Ran check Phase 5 TypeError docstrings vs validators
+Ran measure docstring vs code line ratio in src
+
+### 1. Verification Snapshot (Read-Only Checks & Scale)
+
+All repository checks pass in the `cocoonet` environment (Python 3.14.7, no files modified):
+- **Ruff (`ruff check --no-cache`)**: passed (0 issues).
+- **Mypy (`mypy --no-incremental`)**: passed (0 issues across 69 files).
+- **Pytest (`pytest -p no:cacheprovider -q`)**: **2,228 passed, 18 skipped** (Windows symlink/permission tests), including live Docker tests in [test_oci.py](file:///e:/swectral_new/cocoonet/tests/test_oci.py).
+
+**Whole-module footprint at Phase 5 of 21** (before any ML model can fit or predict):
+- Production source (`src/cocoonet`): **34 files, 24,049 lines** (13,698 code/comment/blank lines + 10,351 docstring lines, i.e., **43.0% docstrings**).
+- Tests (`tests/`): **35 files, 27,327 lines** (**51,376 lines total**).
+- Phase 5 dedicated modules (8 files): **7,229 production lines** ([_execution_data.py](file:///e:/swectral_new/cocoonet/src/cocoonet/_execution_data.py): 2,106; [_oci.py](file:///e:/swectral_new/cocoonet/src/cocoonet/_oci.py): 1,712; [_execution_worker.py](file:///e:/swectral_new/cocoonet/src/cocoonet/_execution_worker.py): 1,309; [_worker_control.py](file:///e:/swectral_new/cocoonet/src/cocoonet/_worker_control.py): 874; [_worker_resources.py](file:///e:/swectral_new/cocoonet/src/cocoonet/_worker_resources.py): 474; [_local_boundary.py](file:///e:/swectral_new/cocoonet/src/cocoonet/_local_boundary.py): 349; [_execution_codec.py](file:///e:/swectral_new/cocoonet/src/cocoonet/_execution_codec.py): 234; [_worker_evaluation.py](file:///e:/swectral_new/cocoonet/src/cocoonet/_worker_evaluation.py): 171).
+
+---
+
+### 2. Implementation Verification: Phase 5 & Used Phase 1–4 Units
+
+#### A. Confirmed Bugs & Functional Defects
+1. **`np.str_` classification targets crash the execution codec (Phase 1 ↔ Phase 5 contract mismatch)**
+   - [contracts.md](file:///e:/swectral_new/cocoonet/contracts.md#L28) and [identity.py](file:///e:/swectral_new/cocoonet/src/cocoonet/_contracts/identity.py#L12) define `ScalarLabel = str | np.str_` and explicitly preserve `np.str_` without conversion in [data.py](file:///e:/swectral_new/cocoonet/src/cocoonet/_contracts/data.py#L144).
+   - [_execution_data.py](file:///e:/swectral_new/cocoonet/src/cocoonet/_execution_data.py#L804-L808) accepts `np.str_` (since `isinstance(np.str_("cat"), str)` is `True`) and [_execution_fit_metadata](file:///e:/swectral_new/cocoonet/src/cocoonet/_execution_data.py#L1302-L1304) places it directly into `metadata["targets"]`.
+   - However, [encode_execution_message](file:///e:/swectral_new/cocoonet/src/cocoonet/_execution_codec.py#L104-L106) is decorated with `@validate_args` using `_JsonValue` (strict `builtins.str`), which raises `TypeError: Type validation failed` on `np.str_`. Verified directly in Python.
+2. **Model loading has no staged-buffer upload path**
+   - `fit` and `predict` support chunked uploads via `begin_buffer`/`append_buffer_chunk`, but [invoke_trusted_worker_model_load](file:///e:/swectral_new/cocoonet/src/cocoonet/_execution_data.py#L1983-L1999) and [load_model_in_boundary](file:///e:/swectral_new/cocoonet/src/cocoonet/_execution_worker.py#L504-L519) require the entire model file (`.pt`, `.joblib`, `.pkl`, `.dill`) to fit in a single frame (`< max_payload_bytes`). Moderate-scale random forests or PyTorch checkpoints (tens to hundreds of MB) will fail unless `max_payload_bytes` is raised high enough to defeat bounded framing.
+3. **Default Docker seccomp profile weakens Docker's built-in confinement**
+   - [_DEFAULT_DOCKER_SECCOMP_BYTES](file:///e:/swectral_new/cocoonet/src/cocoonet/_oci.py#L38-L46) uses `"defaultAction": "SCMP_ACT_ALLOW"` and only kills `socket` for `AF_INET`/`AF_INET6`/`AF_NETLINK`/`AF_PACKET`.
+   - Passing `--security-opt=seccomp=<file>` **replaces** Docker's built-in default allowlist profile (`SCMP_ACT_ERRNO`), re-exposing unprivileged kernel attack surface syscalls Docker normally blocks (e.g., `io_uring`, `userfaultfd`, `keyctl`, `perf_event_open`, `unshare`).
+4. **Exit-status confirmation inconsistency on timeout in `OCIContainerBackend.invoke`**
+   - [OCIContainerBackend.invoke](file:///e:/swectral_new/cocoonet/src/cocoonet/_oci.py#L1661-L1676) catches only `(OSError, CalledProcessError)` around `docker container wait`; a `TimeoutError` during `container wait` masks the original `IncompleteReadError`. By contrast, [LocalSubprocessBoundary.invoke](file:///e:/swectral_new/cocoonet/src/cocoonet/_local_boundary.py#L310-L319) explicitly catches `TimeoutError` and attaches a note.
+
+#### B. Cross-Phase Architectural Mismatches (Phase 5 vs. Phases 6, 10, 11, 14)
+1. **Phase 5 session protocol cannot execute Phase 10's planned PyTorch mini-batch streaming**
+   - [roadmap.md](file:///e:/swectral_new/cocoonet/roadmap.md#L241) plans host-driven mini-batch training and prediction over Phase 5's sequential boundary transport.
+   - Yet [dispatch_execution_operation](file:///e:/swectral_new/cocoonet/src/cocoonet/_execution_worker.py#L841-L867) hardcodes single-shot `fit` and `predict`, and [predict_model_in_boundary](file:///e:/swectral_new/cocoonet/src/cocoonet/_execution_worker.py#L784) unconditionally deletes `fitted_models.pop(fit_handle, None)` after the first `predict` call. Multi-batch training/prediction will require changing or bypassing Phase 5's dispatch and handle lifecycle.
+2. **CPU slot reservation release conflicts with Phase 11 & Phase 14**
+   - [run_worker_attempt](file:///e:/swectral_new/cocoonet/src/cocoonet/_worker_control.py#L717-L720) deletes `reservations[attempt_id]` immediately when `close_boundary()` completes.
+   - [roadmap.md](file:///e:/swectral_new/cocoonet/roadmap.md#L261) and [Phase 14](file:///e:/swectral_new/cocoonet/roadmap.md#L319) require the slot reservation to stay held through result bundling and pending delivery until root acceptance or terminal settlement.
+3. **Per-attempt independent watchdogs create a "thundering herd" under Phase 11 concurrency**
+   - [watch_worker_resource_reserves](file:///e:/swectral_new/cocoonet/src/cocoonet/_worker_resources.py#L315-L333) spawns one polling loop per attempt calling `monitor.sample()` (which also queries `cpu_affinity()` even though CPU is discarded). Under concurrent attempts, a single RAM reserve breach triggers every attempt's watchdog simultaneously, killing all running attempts instead of shedding one.
+4. **Worker system logs omit attempt/model/parent identity, hurting auditability**
+   - [log_observed_stop](file:///e:/swectral_new/cocoonet/src/cocoonet/_worker_control.py#L399), [log_worker_resource_exhaustion](file:///e:/swectral_new/cocoonet/src/cocoonet/_worker_control.py#L456), and [log_worker_attempt_lifecycle](file:///e:/swectral_new/cocoonet/src/cocoonet/_worker_control.py#L513) log only `worker_id` with no `parent_id`, `model_id`, or `attempt_id`. With concurrent attempts, `sys_logs/worker_system_*.log` cannot identify which attempt started, stopped, finished, or triggered reserve exhaustion.
+
+#### C. Performance, Layering, and Maintenance Findings in Phase 5 & Used Units
+- **Inverted module dependency**: [LocalSubprocessBoundary](file:///e:/swectral_new/cocoonet/src/cocoonet/_local_boundary.py#L26) imports `await_oci_ready`, `read_oci_frame`, `write_oci_frame` from `_oci.py`, coupling the lightweight local backend to the 1,712-line Docker module.
+- **Repeated Parquet shard scans in chunked inline reads**: [_iter_execution_feature_batches](file:///e:/swectral_new/cocoonet/src/cocoonet/_execution_data.py#L548-L558) calls [read_inline_execution_samples](file:///e:/swectral_new/cocoonet/src/cocoonet/_execution_data.py#L226-L228) (`pq.read_table(..., filters=[("sample_id", "in", ...)])`) once per chunk, repeatedly reopening and filtering the same Parquet file for shuffled multi-chunk folds.
+- **Staged upload doesn't bound child RAM**: [begin_staged_buffer](file:///e:/swectral_new/cocoonet/src/cocoonet/_execution_worker.py#L567) pre-allocates `bytearray(total_bytes)` in the child process, so chunking only avoids exceeding `max_payload_bytes`, not full-fold RAM materialization.
+- **Unused / overlapping Phase 5 APIs**: `prepare_execution_inputs` ([_execution_data.py](file:///e:/swectral_new/cocoonet/src/cocoonet/_execution_data.py#L601)) is superseded by `prepare_execution_fold_populations` (used by `execute_worker_fold`) and has no internal callers.
+- **6 Docker CLI subprocesses per container attempt**: [start_docker_container](file:///e:/swectral_new/cocoonet/src/cocoonet/_oci.py#L1191) re-runs `docker container ls --filter=label=...` immediately after `create_docker_container` returned `container_id`, and `remove_docker_container` runs `docker container ls` before `rm --force`.
+- **Stale `.staging` directory on `boundary_crash`**: [_worker_evaluation.py](file:///e:/swectral_new/cocoonet/src/cocoonet/_worker_evaluation.py#L142-L159) logs to `bundle.staging/logs/worker_error.log` and sets `ATTEMPT_FAILED`, leaving `.staging` on disk without a documented cleanup handoff.
+- **Docstring-vs-code drift (82 of 118 Phase 5 functions)**: 82 non-private functions across Phase 5 still document `Raises: TypeError - If an argument has an incorrect runtime type` even though `@validate_args` was (appropriately, per `AGENTS.md`) omitted on internal boundaries.
+- **Packaging mismatch in [pyproject.toml](file:///e:/swectral_new/cocoonet/pyproject.toml#L34-L44)**: `torch>=2.14.1,<3` (multi-GB) and `openpyxl` are hard core dependencies, whereas `scikit-learn` and `scipy` (mandated by [contracts.md](file:///e:/swectral_new/cocoonet/contracts.md#L896-L912) §3.2 and [README.md](file:///e:/swectral_new/cocoonet/README.md#L5)) are absent.
+- **Public-API contract mismatch**: [contracts.md](file:///e:/swectral_new/cocoonet/contracts.md#L24-L69) lists `ModelFamily`, `TaskKind`, `WorkerKind`, `ConsolidationState`, `ModelingSnapshot`, and `NewType` IDs under `## 1 Public APIs`, while [__init__.py](file:///e:/swectral_new/cocoonet/src/cocoonet/__init__.py) and [types.py](file:///e:/swectral_new/cocoonet/src/cocoonet/types.py) intentionally omit them (per Phase 3 roadmap). For instance, [get_sample_order](file:///e:/swectral_new/cocoonet/src/cocoonet/evaluation_task.py#L1461) requires `fold_id: FoldId`, which static-typing users cannot import from `cocoonet.types`. Also `WorkerConfiguration` in [contracts.md](file:///e:/swectral_new/cocoonet/contracts.md#L72-L80) has `memory_reserve_pct`, while Phase 5 introduced `disk_reserve_pct` with no corresponding contract field yet.
+
+---
+
+### 3. Demand Compliance & Over-Engineering Risk Analysis (`contracts.md` & `roadmap.md`)
+
+Evaluated against the **basic demand** ([README.md](file:///e:/swectral_new/cocoonet/README.md) & `AGENTS.md` §1): *a lightweight scientific Python module for academic/applied research evaluating small- to moderate-scale sklearn/sklearn-like and PyTorch models across local and remote workers, with auditable, reproducible, interpretable reports.*
+
+| Demand / Requirement Area | Source | Compliance (Current) | Fit to Basic Demand | Over-Engineering / Complication Risk | Analysis |
+| --- | --- | --- | --- | --- | --- |
+| **Scientific metrics, residuals, Mahalanobis, generalized Cook-like influence, NaN/Inf/NA semantics** | `contracts.md` §2.5.3, §3; Phases 7–9 | Deferred (contracts partial) | **Core** | **Low** | Differentiating scientific value of the project. Explicit formulas, class/sample alignment, and `NaN` vs `NA` provenance are well-justified and clean. |
+| **Deterministic splits, masks, group & stratified constraints, Parquet/CSV persistence & atomic publication** | `contracts.md` §1.2, §2.1, §2.5.2; Phases 2, 4 | **Implemented** | **Core** | **Medium** | Strongly serves reproducibility/auditability. However, three schema choices carry scaling/usability risks: (1) Arrow struct-per-fold in [partition_schedules.parquet](file:///e:/swectral_new/cocoonet/src/cocoonet/_storage/partition_schedule.py#L266-L283) creates `2N` Parquet columns under Leave-One-Out (`N=2000` → 4,000 columns); (2) stringifying `inline_features` as scientific-notation text in [dataset_reference.py](file:///e:/swectral_new/cocoonet/src/cocoonet/_storage/dataset_reference.py#L102) hurts size and external tool readability; (3) writing `dataset_for_transfer/` beside user source data (`contracts.md` §2.3) breaks on read-only institutional/HPC data directories. |
+| **Upfront 21-phase spec & full Phase 1 contract vocabulary** | `roadmap.md` Phase 1; `_contracts/*` | **Implemented** (~5.2k LOC) | **Partial** | **Critical** | Built 5,200+ lines of validators for Phases 11–20 (`BoundedOperation`, `WorkerObservation`, `ReceiptStatus`, `PersistenceStatus`, etc.) with zero active callers. Already causing contract friction/drift before a single model runs. |
+| **Custom strict runtime type-checker (`_type_validation.py`)** | Implicit / Phase 1–5 | **Implemented** (1,890 LOC + 1,370 test LOC) | **Low** | **High** | Reimplementing a generic runtime type engine inside a lightweight scientific library is disproportionate when `mypy` is already enforced. Its strict scalar rules (`builtins.str` vs `np.str_`) actively caused the Phase 5 codec bug and create friction with NumPy/pandas types. |
+| **Process-level local isolation (`LocalSubprocessBoundary`)** | `roadmap.md` Phase 5 | **Implemented** (349 LOC) | **Core / Useful** | **Low–Medium** | Practical and lightweight: contains native/C-extension crashes, enables responsive supervision and recursive process-tree kill of `joblib`/`multiprocessing` children, and keeps host Python/CUDA usable. |
+| **Docker OCI sandbox + custom seccomp + Dockerfile builder in Phase 5** | `roadmap.md` Phase 5 | **Implemented** (1,712 LOC + 1,612 test LOC) | **Speculative (Phase 20 driver)** | **High–Critical** | Heavy infrastructure built far ahead of need. Forces framed binary stdio IPC and chunked staging onto the entire module, weakens Docker's default seccomp policy as currently written, and relies on externally provisioned ML container images (`build_default_worker_dockerfile` has no ML stack). |
+| **Host-driven mini-batch PyTorch streaming over stdio pipes** | `roadmap.md` Phase 10 | Deferred (planned) | **Misaligned for local/private GPU** | **High** | Routing every epoch and mini-batch across synchronous request/reply stdio pipes eliminates PyTorch `DataLoader` prefetching, pinned memory, and async H2D transfers—severe throughput penalty for GPU research workflows just to keep host files invisible inside a sandbox. |
+| **Public multi-tenant untrusted worker service & declarative-only ML format** | `roadmap.md` Phases 5, 6, 10, 20 | Partial (Phase 5 hooks); rest deferred | **Out-of-scope for lightweight module** | **Critical** | Effectively builds a multi-tenant cloud ML sandbox + custom declarative serialization format for sklearn & PyTorch (plus Parquet weight storage + verified tenant-isolation cleanup). Despite "additive" framing in Phase 20, it already dominates Phase 5 complexity and leaks into Phases 6 and 10. |
+| **Custom TLS control/data protocol, 15-state attempt FSM, speculative duplicate attempts, crash-window arbitration** | `contracts.md` §2.5.1; Phases 14–19 | Partial (enums/CSV); rest deferred | **Partial** (basic remote dispatch = Useful; duplicates/15-state FSM = Over-scoped) | **High** | Academic users benefit from simple local + remote worker execution and resumable model-level checkpoints. Speculative duplicate execution, 15 attempt statuses, independent periodic connection-round budgets, and custom TLS binary framing introduce distributed-systems complexity vastly disproportionate to small/moderate-scale research jobs. |
+| **Rich regex/tabular/limit/suppress API variants on `EvaluationTask`** | `contracts.md` §1.2; Phase 3 | **Implemented** (2,657 LOC) | **Low–Medium** | **Medium** | Every list/add/remove bulk method duplicates regex matching, `tabular_return`, `limit`, truncation warnings, and `suppress_return`. Bloats `evaluation_task.py` without meaningfully improving scientific workflows. |
+| **Hard core dependency on `torch` and `openpyxl`** | `pyproject.toml` | **Implemented** | **Misaligned with "lightweight"** | **Medium** | Forces gigabyte PyTorch downloads for scikit-learn-only users, while omitting `scikit-learn` and `scipy`. |
+
+---
+
+### 4. Whole-Module & Phase Design Review
+
+1. **Inverted Value-Delivery Order (Biggest Structural Risk)**
+   - The roadmap schedules **12 infrastructure/contract phases before Phase 13 delivers the first runnable `EvaluationTask.run()`**, and **5 infrastructure phases (51k LOC!) before Phase 6 runs a single `fit`/`predict`**.
+   - Designing Phase 5's boundary protocol, handle lifecycle, chunked staging, and resource reservations without a working Phase 6/7/10 consumer directly produced the concrete mismatches identified in §2B (PyTorch mini-batch incompatibility, premature CPU slot release, single-frame model upload cap, per-attempt watchdog herd).
+   - For a lightweight scientific Python module, **vertical slicing** (getting end-to-end local sklearn evaluation + reports + persistence working early, then layering PyTorch, concurrency, and remote workers) dramatically reduces rework and over-abstraction.
+
+2. **Two Competing Products Inside One Codebase**
+   - The design currently tries to be two very different systems simultaneously:
+     1. A **lightweight scientific evaluation library** for researchers (Phases 3, 4, 6–10, 12, 13): high value, clear scientific identity, strong mathematical rigor.
+     2. A **hardened, multi-tenant distributed container orchestration platform** (Phases 5-OCI, 14–20): custom binary IPC, Docker/seccomp lifecycle, custom TLS protocol, speculative duplicate arbitration, declarative ML DSL, tenant-isolation release.
+   - Product #2 is already consuming >60% of the code and design budget while Product #1 has **zero executed models** so far. Even in Phase 5, the relatively clean 349-line `LocalSubprocessBoundary` is overshadowed by ~6,900 lines of OCI/framing/staging/watchdog/supervision machinery.
+
+3. **Strengths Worth Preserving**
+   - Code discipline, test rigor (2,228 passing tests, zero ruff/mypy warnings), immutable contract records, explicit ownership boundaries (protected work dirs, user source protection, atomic staging/publication), and clear scientific specifications (`contracts.md` §3) are genuinely high quality. The issue is **scope and premature complexity**, not code sloppiness.
+
+---
+
+### 5. Prioritized Recommendations (For Discussion / Future Approved Units)
+
+1. **Fix Immediate Phase 5 Correctness & Security Gaps (Before Phase 6)**
+   - Normalize `ScalarLabel` (`str(label)`) at the JSON serialization boundary in `_execution_fit_metadata` (fixing the `np.str_` `TypeError`).
+   - Support staged-buffer upload for `load_model` (so `.pt`/`.joblib` files larger than `max_payload_bytes` can load without inflating frame limits).
+   - Fix `_DEFAULT_DOCKER_SECCOMP_BYTES` so it does not weaken Docker's default seccomp allowlist (or explicitly layer on top of Docker's default allowlist), and catch `TimeoutError` in `OCIContainerBackend.invoke`'s `container wait` path.
+   - Add `parent_id`, `model_id`, `attempt_id` to worker `sys_logs` trace contexts (or document why they are omitted) and remove stale `TypeError` docstring clauses from internal Phase 5 functions lacking runtime type validators.
+   - Extract shared framing (`read_frame`/`write_frame`/`await_ready`) out of `_oci.py` so `_local_boundary.py` does not depend on Docker code.
+
+2. **Re-Align Phase 5 Interfaces with Phases 6, 10, 11 Before Expanding Further**
+   - Decide whether Phase 10 PyTorch really needs stdio mini-batch streaming for trusted `LocalSubprocessBoundary` (where direct read-only dataset access + native PyTorch `DataLoader` is far simpler and faster), and if streaming is kept, extend `dispatch_execution_operation` / handle lifetime to support multi-step fit/predict before building on top of it.
+   - Decouple CPU slot reservation release from `close_boundary()` and centralize the RAM/disk watchdog at the worker level (shedding one attempt at a time rather than per-attempt polling loops).
+
+3. **De-Risk Roadmap Scope & Lightweight Positioning**
+   - **Prioritize the scientific vertical slice first**: Phases 6 → 7 → 8 → 12 → 13 (end-to-end local `EvaluationTask.run()` with sklearn + reports + bundles) before touching online networking or multi-tenant isolation.
+   - **Defer or spin out Phase 20 (public multi-tenant service + declarative ML DSL)** so it does not keep inflating Phases 6 and 10; keep trusted private execution clean and direct.
+   - **Revisit storage/packaging edge cases**: make `torch` and `openpyxl` optional extras in `pyproject.toml` (add `scikit-learn`/`scipy` appropriately); evaluate a long/tall or bit-packed layout for `partition_schedules.parquet` (to avoid 4,000-column LOO files); store `inline_features` as native Arrow floats rather than decimal text; and avoid writing `dataset_for_transfer/` into user-owned (potentially read-only) source directories.
+   - **Contain `_type_validation.py` growth**: avoid expanding the 1,890-line custom validator further; restrict it strictly to public `EvaluationTask` entry points and untrusted wire/file decoders.

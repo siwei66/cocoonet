@@ -1569,6 +1569,57 @@ def test_invoke_trusted_worker_model_load_reads_managed_artifact(tmp_path: Path,
         assert models == {handle: model}
 
 
+def test_invoke_trusted_worker_model_load_streams_oversized_artifact_via_staged_buffers(tmp_path: Path) -> None:
+    """Upload a model artifact exceeding max_payload_bytes in chunks and release staged storage."""
+    layout = build_worker_storage_layout(tmp_path / "worker")
+    parent_id = ParentId("0123456789abcdef")
+    model_id = ModelId("1")
+    path = worker_trusted_model_path(layout, parent_id, model_id, ".pkl")
+    path.parent.mkdir(parents=True)
+    model = {"weights": list(range(200)), "tag": "multi-chunk-model"}
+    payload_bytes = pickle.dumps(model)
+    max_payload_bytes = 256
+    assert len(payload_bytes) > max_payload_bytes
+    path.write_bytes(payload_bytes)
+
+    models: dict[str, object] = {}
+    staged_buffers: dict[str, _execution_worker._StagedBuffer] = {}
+    dispatch = partial(
+        _execution_worker.dispatch_execution_operation,
+        models=models,
+        fitted_models={},
+        staged_buffers=staged_buffers,
+        fit=_fit_linear_fold,
+        predict=_predict_linear_fold,
+    )
+    requests: list[bytes] = []
+
+    async def exchange(request: bytes) -> bytes:
+        """Process each bounded staged upload and model load request."""
+        assert len(request) <= max_payload_bytes
+        requests.append(request)
+        return _execution_worker.handle_execution_message(
+            request, ExecutionTrustMode.PRIVATE, dispatch, max_header_bytes=200, max_payload_bytes=max_payload_bytes
+        )
+
+    handle = asyncio.run(
+        _execution_data.invoke_trusted_worker_model_load(
+            exchange,
+            layout,
+            parent_id,
+            model_id,
+            ModelFamily.SKLEARN_LIKE,
+            ".pkl",
+            max_header_bytes=200,
+            max_payload_bytes=max_payload_bytes,
+        )
+    )
+
+    assert len(requests) > 3
+    assert models == {handle: model}
+    assert staged_buffers == {}
+
+
 def test_execute_worker_fold_keeps_testing_targets_in_saved_order(tmp_path: Path) -> None:
     """Read synchronized files and return predictions with the host targets."""
     layout = build_worker_storage_layout(tmp_path / "worker")

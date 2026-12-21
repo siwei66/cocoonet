@@ -587,22 +587,107 @@ def test_inspect_docker_image_returns_the_id_of_a_local_worker_image(
 
 
 def test_default_docker_seccomp_profile_matches_integrity_check(tmp_path: Path) -> None:
-    """Return canonical seccomp JSON killing network-family sockets with a matching SHA-256."""
+    """Return default-deny seccomp JSON killing network-family sockets with a matching SHA-256."""
     profile_bytes, expected_sha256 = _oci.default_docker_seccomp_profile()
     parsed = json.loads(profile_bytes.decode("utf-8"))
 
-    assert parsed["defaultAction"] == "SCMP_ACT_ALLOW"
-    assert parsed["syscalls"] == [
-        {"names": ["socket"], "action": "SCMP_ACT_KILL", "args": [{"index": 0, "value": 2, "op": "SCMP_CMP_EQ"}]},
-        {"names": ["socket"], "action": "SCMP_ACT_KILL", "args": [{"index": 0, "value": 10, "op": "SCMP_CMP_EQ"}]},
-        {"names": ["socket"], "action": "SCMP_ACT_KILL", "args": [{"index": 0, "value": 16, "op": "SCMP_CMP_EQ"}]},
-        {"names": ["socket"], "action": "SCMP_ACT_KILL", "args": [{"index": 0, "value": 17, "op": "SCMP_CMP_EQ"}]},
-    ]
+    assert parsed["defaultAction"] == "SCMP_ACT_ERRNO"
+    assert parsed["defaultErrnoRet"] == 1
+    rules = parsed["syscalls"]
+    allowed_names = set(rules[0]["names"])
+    assert rules[0]["action"] == "SCMP_ACT_ALLOW"
+    for blocked in ("unshare", "setns", "keyctl", "io_uring_setup", "userfaultfd", "ptrace", "mount", "bpf"):
+        assert blocked not in allowed_names
+    assert {"names": ["clone3"], "action": "SCMP_ACT_ERRNO", "errnoRet": 38} in rules
+    assert {
+        "names": ["clone"],
+        "action": "SCMP_ACT_ALLOW",
+        "args": [{"index": 0, "value": 2114060288, "valueTwo": 0, "op": "SCMP_CMP_MASKED_EQ"}],
+    } in rules
+    assert {
+        "names": ["socket", "socketpair"],
+        "action": "SCMP_ACT_ALLOW",
+        "args": [{"index": 0, "value": 1, "op": "SCMP_CMP_EQ"}],
+    } in rules
+    for domain in (2, 10, 16, 17):
+        assert {
+            "names": ["socket"],
+            "action": "SCMP_ACT_KILL",
+            "args": [{"index": 0, "value": domain, "op": "SCMP_CMP_EQ"}],
+        } in rules
     assert re.fullmatch(r"[0-9a-f]{64}", expected_sha256) is not None
 
     profile_path = tmp_path / "seccomp.json"
     profile_path.write_bytes(profile_bytes)
     assert _oci.read_approved_docker_seccomp_profile(profile_path, expected_sha256) == profile_bytes
+
+
+def test_default_docker_seccomp_profile_blocks_dangerous_syscalls_and_kills_network_sockets(
+    docker_worker_environment: _DockerWorkerEnvironment,
+) -> None:
+    """Enforce default-deny confinement in live Docker while allowing AF_UNIX and killing AF_INET."""
+    runtime = docker_worker_environment.runtime
+
+    async def exercise() -> None:
+        """Run a live confinement probe and a live AF_INET kill probe under the bundled seccomp profile."""
+        deadline = asyncio.get_running_loop().time() + 30.0
+        probe = (
+            "import ctypes, errno, multiprocessing, socket, threading; "
+            "t = threading.Thread(target=lambda: None); t.start(); t.join(); "
+            "s1, s2 = socket.socketpair(); s1.send(b'ok'); assert s2.recv(2) == b'ok'; s1.close(); s2.close(); "
+            "p = multiprocessing.Process(target=lambda: None); p.start(); p.join(); assert p.exitcode == 0; "
+            "libc = ctypes.CDLL(None, use_errno=True); "
+            "r1 = libc.unshare(0x10000000); e1 = ctypes.get_errno(); "
+            "assert r1 == -1 and e1 == errno.EPERM, (r1, e1); "
+            "r2 = libc.syscall(250, 0, 0, 0, 0, 0); e2 = ctypes.get_errno(); "
+            "assert r2 == -1 and e2 == errno.EPERM, (r2, e2); "
+            "print('confined')"
+        )
+        output = await _oci.run_oci_control_command(
+            (
+                str(runtime),
+                "run",
+                "--rm",
+                "--entrypoint",
+                "python3",
+                "--network=none",
+                "--read-only",
+                "--cap-drop=ALL",
+                "--security-opt=no-new-privileges",
+                f"--security-opt=seccomp={docker_worker_environment.seccomp_profile}",
+                "--user=65534:65534",
+                "--ipc=private",
+                docker_worker_environment.ready_image_id,
+                "-c",
+                probe,
+            ),
+            deadline,
+        )
+        assert output.strip() == b"confined"
+
+        with pytest.raises(CalledProcessError) as caught:
+            await _oci.run_oci_control_command(
+                (
+                    str(runtime),
+                    "run",
+                    "--rm",
+                    "--entrypoint",
+                    "python3",
+                    "--network=none",
+                    "--read-only",
+                    "--cap-drop=ALL",
+                    "--security-opt=no-new-privileges",
+                    f"--security-opt=seccomp={docker_worker_environment.seccomp_profile}",
+                    "--user=65534:65534",
+                    docker_worker_environment.ready_image_id,
+                    "-c",
+                    "import socket; socket.socket(socket.AF_INET, socket.SOCK_STREAM)",
+                ),
+                deadline,
+            )
+        assert caught.value.returncode == 159
+
+    asyncio.run(exercise())
 
 
 @pytest.mark.parametrize(
@@ -1573,6 +1658,60 @@ def test_oci_container_backend_confirms_crash_only_after_nonzero_exit(
                     assert isinstance(caught.value.error, asyncio.IncompleteReadError)
             finally:
                 await backend.close()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    ("exit_code", "expected_kind"),
+    [(0, None), (7, "boundary_crash"), (159, "sandbox_violation")],
+)
+def test_oci_container_backend_classifies_pre_exited_attachment_before_invoke(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    exit_code: int,
+    expected_kind: Literal["sandbox_violation", "boundary_crash"] | None,
+) -> None:
+    """Confirm nonzero Docker container exit when the attachment already exited before invoke."""
+
+    async def exercise() -> None:
+        """Inspect a backend whose attachment process already exited prior to invoke."""
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            f"import sys; sys.exit({exit_code})",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+        )
+        await proc.wait()
+
+        async def fake_wait(command: tuple[str, ...], deadline: float, /) -> bytes:
+            """Return the simulated container wait exit status."""
+            assert command[-2:] == ("wait", "a" * 64)
+            return f"{exit_code}\n".encode("ascii")
+
+        monkeypatch.setattr(_oci, "run_oci_control_command", fake_wait)
+        backend = _oci.OCIContainerBackend(
+            runtime=tmp_path / ("docker.exe" if os.name == "nt" else "docker"),
+            image="cocoonet-worker:local",
+            seccomp_profile=tmp_path / "seccomp.json",
+            seccomp_sha256="a" * 64,
+            staging_dir=tmp_path,
+            scratch_bytes=8192,
+            shm_bytes=4096,
+            max_frame_bytes=4096,
+            cleanup_timeout_s=5.0,
+        )
+        backend._policy = BoundaryPolicy(trust_mode=ExecutionTrustMode.DECLARATIVE, startup_timeout_s=5.0)
+        backend._container_id = "a" * 64
+        backend._attachment = proc
+
+        expected_error = ConfirmedBoundaryFaultError if expected_kind is not None else RuntimeError
+        with pytest.raises(expected_error) as caught:
+            await backend.invoke(b"request")
+        if isinstance(caught.value, ConfirmedBoundaryFaultError):
+            assert caught.value.kind == expected_kind
+            assert caught.value.stage == "invocation"
 
     asyncio.run(exercise())
 

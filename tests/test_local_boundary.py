@@ -290,6 +290,131 @@ def test_local_subprocess_boundary_classifies_nonzero_exit_as_boundary_crash(
     asyncio.run(exercise())
 
 
+@pytest.mark.parametrize(("exit_code", "expect_crash"), [(0, False), (9, True)])
+def test_local_subprocess_boundary_classifies_pre_exited_child_before_invoke(
+    exit_code: int,
+    expect_crash: bool,
+) -> None:
+    """Raise ConfirmedBoundaryFaultError when a child already exited nonzero before invoke."""
+    script = (
+        "import sys, time; "
+        'payload = b\'{"status":"ready","trust_mode":"private"}\'; '
+        "sys.stdout.buffer.write(len(payload).to_bytes(4, 'big') + payload); "
+        "sys.stdout.buffer.flush(); "
+        f"time.sleep(0.05); sys.exit({exit_code})"
+    )
+    backend = _local_boundary.LocalSubprocessBoundary(
+        command=_python_script_command(script),
+        max_frame_bytes=4096,
+        cleanup_timeout_s=5.0,
+    )
+    policy = BoundaryPolicy(trust_mode=ExecutionTrustMode.PRIVATE, startup_timeout_s=10.0)
+
+    async def exercise() -> None:
+        """Wait for the child to exit before invoking and verify fault classification."""
+        try:
+            await backend.start(policy)
+            assert backend._process is not None
+            await backend._process.wait()
+            expected: type[BaseException] = ConfirmedBoundaryFaultError if expect_crash else RuntimeError
+            with pytest.raises(expected) as caught:
+                await backend.invoke(b"request")
+            if isinstance(caught.value, ConfirmedBoundaryFaultError):
+                assert caught.value.kind == "boundary_crash"
+                assert caught.value.stage == "invocation"
+        finally:
+            await backend.close()
+
+    asyncio.run(exercise())
+
+
+def test_local_subprocess_boundary_kills_orphaned_grandchild_after_parent_exits(tmp_path: Path) -> None:
+    """Terminate surviving grandchildren and remove scratch even when the direct child already exited."""
+    pid_file = tmp_path / "orphan_grandchild.pid"
+    script = f"""
+import subprocess, sys
+grandchild = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+with open({str(pid_file)!r}, "w", encoding="utf-8") as handle:
+    handle.write(str(grandchild.pid))
+payload = b'{{"status":"ready","trust_mode":"private"}}'
+sys.stdout.buffer.write(len(payload).to_bytes(4, "big") + payload)
+sys.stdout.buffer.flush()
+sys.exit(0)
+"""
+    backend = _local_boundary.LocalSubprocessBoundary(
+        command=_python_script_command(script),
+        max_frame_bytes=4096,
+        cleanup_timeout_s=5.0,
+    )
+    policy = BoundaryPolicy(trust_mode=ExecutionTrustMode.PRIVATE, startup_timeout_s=10.0)
+
+    async def exercise() -> tuple[int, Path]:
+        """Start child, wait for parent exit leaving grandchild alive, then close boundary."""
+        await backend.start(policy)
+        assert backend._process is not None
+        assert backend._scratch is not None
+        scratch_dir = Path(backend._scratch.name)
+        await backend._process.wait()
+        grandchild_pid = int(pid_file.read_text(encoding="utf-8"))
+        assert psutil.pid_exists(grandchild_pid)
+        await backend.close()
+        return grandchild_pid, scratch_dir
+
+    grandchild_pid, scratch_dir = asyncio.run(exercise())
+    assert not psutil.pid_exists(grandchild_pid)
+    assert not scratch_dir.exists()
+
+
+def test_local_subprocess_boundary_retains_ownership_for_close_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Retain process and scratch ownership if close fails so a retry terminates and cleans up."""
+    backend = _local_boundary.LocalSubprocessBoundary(
+        command=_python_script_command(_ECHO_AND_ERROR_WORKER),
+        max_frame_bytes=4096,
+        cleanup_timeout_s=5.0,
+    )
+    policy = BoundaryPolicy(trust_mode=ExecutionTrustMode.PRIVATE, startup_timeout_s=10.0)
+    real_close = _local_boundary.close_local_subprocess
+    fail_once = True
+
+    async def flaky_close(
+        process: asyncio.subprocess.Process | None,
+        cleanup_timeout_s: float,
+        /,
+        *,
+        job_handle: int | None = None,
+    ) -> None:
+        """Simulate a first-attempt cleanup TimeoutError before delegating on retry."""
+        nonlocal fail_once
+        if fail_once:
+            fail_once = False
+            raise TimeoutError("Simulated shutdown timeout.")
+        await real_close(process, cleanup_timeout_s, job_handle=job_handle)
+
+    async def exercise() -> None:
+        """Verify first close preserves TimeoutError and ownership, and second close succeeds."""
+        await backend.start(policy)
+        assert backend._process is not None
+        assert backend._scratch is not None
+        proc = backend._process
+        scratch_dir = Path(backend._scratch.name)
+        monkeypatch.setattr(_local_boundary, "close_local_subprocess", flaky_close)
+
+        with pytest.raises(TimeoutError, match="Simulated shutdown timeout"):
+            await backend.close()
+        assert backend._process is proc
+        assert proc.returncode is None
+        assert scratch_dir.exists()
+
+        await backend.close()
+        assert backend._process is None
+        assert backend._job_handle is None
+        assert backend._scratch is None
+        assert proc.returncode is not None
+        assert not scratch_dir.exists()
+
+    asyncio.run(exercise())
+
+
 @pytest.mark.parametrize("stop_before_request", [False, True])
 def test_local_subprocess_boundary_integrates_with_worker_session_supervisor(
     tmp_path: Path,

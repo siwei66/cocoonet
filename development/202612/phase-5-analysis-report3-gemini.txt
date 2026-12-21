@@ -1,0 +1,135 @@
+Analyzed execution_state.pyL450-560
+Analyzed tests.ymlL1-48
+Analyzed partition_schedule.pyL250-310
+Analyzed data.pyL125-160
+Ran empirically verify all reported critical and high-risk issues · Exited with code 1
+Ran empirically verify remaining reported issues E4b-E15 · Exited with code 1
+Ran empirically verify E9-E15 and live Docker seccomp confinement · Exited with code 1
+Ran verify E13-E15 and live Docker seccomp confinement · Exited with code 1
+Ran test live Docker default seccomp vs Cocoonet seccomp
+Ran verify OCIContainerBackend.invoke on pre-exited attachment
+
+All claims in both attached reports were checked statically in the repository and empirically by executing live reproducers in the `cocoonet` environment (Python 3.14.7; zero repository files modified).
+
+The verification confirms that several real Critical and High-Risk issues remain, while one reported bug is a false positive and several items are MediumLow or overstated.
+
+---
+
+## 1. Verified CRITICAL Issues
+
+### 1.1 Default Docker Seccomp Profile Weakens Docker's Built-In Confinement (Phase 5 — Real & Critical)
+- Location `srccocoonet_oci.py` L38–46 (`_DEFAULT_DOCKER_SECCOMP_BYTES`), L354 (`build_docker_run_command`)
+- Static check `_DEFAULT_DOCKER_SECCOMP_BYTES` sets `defaultAction SCMP_ACT_ALLOW` with only 4 `socket` rules (`AF_INET`, `AF_INET6`, `AF_NETLINK`, `AF_PACKET`). Passing `--security-opt=seccomp=file` replaces (rather than extends) Docker's built-in default allowlist (`SCMP_ACT_ERRNO`), re-exposing dangerous kernel syscalls Docker blocks by default (`unshare`, `keyctl`, `io_uring`, `userfaultfd`, `perf_event_open`, etc.).
+- Empirical check (live Docker on `cocoonet-test-declarative-readylatest` with `--cap-drop=ALL --security-opt=no-new-privileges --user=6553465534`)
+  - Docker default seccomp `unshare(CLONE_NEWUSER)` returned `-1 (EPERM)`; `keyctl` returned `-1 (EPERM)`.
+  - Cocoonet bundled seccomp `unshare(CLONE_NEWUSER)` returned `0` (succeeded — created a new user namespace inside the sandbox); `keyctl` reached the kernel and returned `-1 (EINVAL)` instead of seccomp `EPERM`.
+- Risk verdict Real and Critical. Directly degrades container sandbox security for untrusteddeclarative workers.
+
+### 1.2 Whole-Module Architecture Over-Expansion Ahead of Runnable Scientific Evaluation (Whole-Module Design — Real & Critical)
+- Location `roadmap.md` L3–25 (General phase map), `srccocoonet_contracts` (5,209 lines), `srccocoonet_oci.py` (1,712 lines), `srccocoonet_type_validation.py` (1,890 lines)
+- Static & empirical check The repository is at 51,376 lines (24,049 source + 27,327 test) at Phase 5 of 21 before a single model can fit or predict, and Phase 13 is the first runnable `EvaluationTask.run()`. Designing Phase 5's execution protocol, resource reservations, and watchdogs without a real Phase 61011 consumer has already caused concrete cross-phase incompatibilities (verified in Sections 3.1 and 3.2 below).
+- Risk verdict Real and Critical at the architecturalproject-sequencing level (not a Phase 5 runtime crash, but the primary driver of complexity and rework risk).
+
+---
+
+## 2. Verified HIGH-RISK Phase 5 Implementation Issues
+
+### 2.1 `np.str_` Classification Targets Crash the Execution Codec (Phase 1 ↔ Phase 5 Bug — Real & High)
+- Location `contracts.md` L28 (§1.1, `ScalarLabel`), `srccocoonet_contractsdata.py` L144 (`validate_sample_record`), `srccocoonet_execution_data.py` L804–808 (`_prepare_execution_fold_targets`), L1302–1304 (`_execution_fit_metadata`), `srccocoonet_execution_codec.py` L104–106 (`encode_execution_message`)
+- Static check `ScalarLabel = str  np.str_` is preserved without conversion in `SampleRecord.target`. `_prepare_execution_fold_targets` accepts `np.str_` (because `isinstance(np.str_(cat), str)` is `True`) and `_execution_fit_metadata` places it directly into `metadata[targets]`. `encode_execution_message` uses `@validate_args` with `_JsonValue` (strict `builtins.str`), rejecting `np.str_`.
+- Empirical check Passing `SampleRecord(..., target=np.str_(cat))` through `_prepare_execution_fold_targets` - `_execution_fit_metadata` - `encode_execution_message` raised `TypeError Type validation failed` at `path metadata['targets']` (`got value list(length=1, values=[np.str_('cat')])`).
+- Risk verdict Real and High. Any classification fold carrying NumPypandas `np.str_` labels crashes immediately on fit.
+
+### 2.2 Concurrent Sibling Row Updates Break `_persist_attempt_status` (Phase 5 ↔ Phase 11 Concurrency Bug — Real & High)
+- Location `srccocoonet_worker_evaluation.py` L34–43 (`_persist_attempt_status`), `srccocoonet_storageexecution_state.py` L481–517 (`_merge_execution_state_records`)
+- Static check `_persist_attempt_status` reads the full `execution_state.csv` outside the lock, replaces one row, and calls `replace_execution_state(state_csv, revised, expected_records=(state,))`. If a sibling attempt concurrently updates another row before publication, `_merge_execution_state_records` L508 rejects the stale sibling row because it is not in `expected_records`. Submitting only the single updated row also fails L489 whenever the row is not at index 0 (`current_position != next_current_position`).
+- Empirical check
+  - Stale 2-row snapshot after sibling Attempt 2 updated raised `ValueError Changing existing attempt '2' requires its exact current record in expected_records.`
+  - Single-row proposal for Attempt 2 at index 1 raised `ValueError Existing execution-state attempts must preserve their published identity order.`
+- Risk verdict Real and High. Concurrent worker attempts fail to persist terminal statuses reliably.
+
+### 2.3 Pre-Exited Boundary ProcessContainer Bypasses Confirmed-Crash Handling (Phase 5 Bug — Real & High)
+- Location `srccocoonet_local_boundary.py` L299–301 (`LocalSubprocessBoundary.invoke`), `srccocoonet_oci.py` L1272–1273 (`invoke_docker_container`) & L1653 (`OCIContainerBackend.invoke`)
+- Static check Both backends check `if process.returncode is not None raise RuntimeError(...)` before attempting frame IO or exit-code classification. If a child process or container exits nonzero between invocations (e.g., between `load_model` and `fit`, or between folds), `invoke()` raises generic `RuntimeError` instead of `ConfirmedBoundaryFaultError`, bypassing `_worker_evaluation.py` L142–159 (`log_execution_failure` and `AttemptStatus.ATTEMPT_FAILED`).
+- Empirical check
+  - `LocalSubprocessBoundary` child exited with status `9` prior to `invoke()` - raised `RuntimeError` (`is ConfirmedBoundaryFaultError=False`).
+  - `OCIContainerBackend` attachment exited with status `7` prior to `invoke()` - raised `RuntimeError` (`is ConfirmedBoundaryFaultError=False`).
+- Risk verdict Real and High. Silently drops confirmed-crash classification and leaves `execution_state.csv` stuck in `RUNNING`.
+
+### 2.4 `LocalSubprocessBoundary.close()` Loses Process Ownership on Cleanup Failure and Masks Errors on Windows (Phase 5 Bug — Real & High)
+- Location `srccocoonet_local_boundary.py` L340–349 (`LocalSubprocessBoundary.close`)
+- Static check `close()` clears `self._process = None` and `self._scratch = None` before `close_local_subprocess(...)` succeeds, and unconditionally invokes `scratch.cleanup()` in `finally`. If `close_local_subprocess` raises (e.g., `TimeoutError`), the live child still holds `cwd = scratch`, so on Windows `scratch.cleanup()` raises `PermissionError [WinError 32]` (masking the `TimeoutError`), and a subsequent retry of `close()` (as required by `_worker_control.py` L833–874 `reconcile_worker_attempt_shutdown`) returns immediately as a no-op.
+- Empirical check Simulating `TimeoutError` from `close_local_subprocess`
+  - First `close()` raised `PermissionError [WinError 32]` (masking `TimeoutError`), and set `lb2._process = None`.
+  - Retry `close()` returned cleanly while the real child process remained alive (`returncode is None`) and the scratch directory remained on disk.
+- Risk verdict Real and High. Breaks shutdown reconciliation and permanently leaks live subprocesses and scratch directories.
+
+### 2.5 Orphaned Grandchildren Survive `close()` When Parent Subprocess Exits Early (Phase 5 Cleanup Bug — Real & High)
+- Location `srccocoonet_local_boundary.py` L43–68 (`_terminate_process_tree`), L106–107 (`close_local_subprocess`)
+- Static check `close_local_subprocess` skips `_terminate_process_tree` when `process.returncode is not None`, and `_terminate_process_tree` walks `psutil.Process(pid).children(recursive=True)`, which fails with `NoSuchProcess` if the root child already exited or crashed after spawning worker processes (`joblib``multiprocessing`).
+- Empirical check A local boundary subprocess spawned a 30-second grandchild and exited `0`. Calling `lb3.close()` raised `PermissionError [WinError 32]` on scratch removal and left the grandchild alive (`psutil.pid_exists(gc_pid) == True`).
+- Risk verdict Real and High. Under crashed or early-exiting child processes, worker grandchildren are orphaned and lock the scratch directory on Windows.
+
+### 2.6 Diagnostic Write Failure Leaves Crashed Attempt Stuck in `RUNNING` (Phase 5 Durability Bug — Real & High)
+- Location `srccocoonet_worker_evaluation.py` L142–159 (`run_worker_evaluation_attempt`)
+- Static check On `ConfirmedBoundaryFaultError`, `log_execution_failure(...)` is awaited before `_persist_attempt_status(...)` with no fallback. If appending `worker_error.log` fails (`StorageError``OSError`, e.g., disk full), `_persist_attempt_status` never executes.
+- Empirical check Raising `StorageError(disk log write failed)` inside `log_execution_failure` during a `boundary_crash` left `execution_state.csv` persisted as `AttemptStatus.RUNNING`.
+- Risk verdict Real and High. Durable state disagrees with actual worker execution on crash + IO failure.
+
+### 2.7 Single-Frame Model Upload Ceiling Blocks Moderate Checkpoints (Phase 5 Functional Gap — Real & High)
+- Location `srccocoonet_execution_data.py` L1980–1999 (`invoke_trusted_worker_model_load`), `srccocoonet_execution_worker.py` L504–519 (`load_model_in_boundary`)
+- Static check `fit` and `predict` support chunked staging (`begin_buffer``append_buffer_chunk`), but `load_model` requires the entire `.pt``.joblib``.pkl``.dill` file in a single inline frame (` max_payload_bytes`).
+- Empirical check Loading a 2,048-byte `.joblib` artifact with `max_payload_bytes=1024` raised `ValueError Trusted model artifact cannot fit within max_payload_bytes.`
+- Risk verdict Real and High. Moderate RandomForest `.joblib` or PyTorch `.pt` models (tens to hundreds of MB) cannot load without inflating `max_payload_bytes` so high that bounded framing is defeated.
+
+---
+
+## 3. Verified HIGH-RISK Cross-Phase Design, Contract, and Operational Issues
+
+### 3.1 Phase 5 Session Dispatch Cannot Execute Phase 10 Mini-Batch PyTorch Streaming (Phase 5 ↔ Phase 10 — Real & High)
+- Location `srccocoonet_execution_worker.py` L784 (`predict_model_in_boundary`), L841–867 (`dispatch_execution_operation`) vs. `roadmap.md` L241 (Phase 10, Technical route)
+- Static & empirical check `dispatch_execution_operation` only supports single-shot `fit` and `predict`, and `predict_model_in_boundary` unconditionally removes the fitted model (`fitted_models.pop(fit_handle, None)`) on the first `predict` call (`fitted_models` was `{}` immediately after one prediction). Moreover, pushing every PyTorch mini-batch over synchronous stdio pipes removes `DataLoader` prefetching and pinned-memory H2D transfers for localprivate GPU training.
+- Risk verdict Real and High. Direct integration mismatch with Phase 10.
+
+### 3.2 Premature CPU Slot Release & Per-Attempt Watchdog Thundering Herd (Phase 5 ↔ Phase 1114 — Real & High)
+- Location `srccocoonet_worker_control.py` L717–720 (`run_worker_attempt`), `srccocoonet_worker_resources.py` L315–333 (`watch_worker_resource_reserves`) vs. `roadmap.md` L261 (Phase 11), L319 (Phase 14)
+- Static & empirical check
+  - `run_worker_attempt` removed `reservations[AttemptId(1)]` immediately upon `close_boundary()` (`reservations == {}` before result bundling or delivery), conflicting with Phases 11 and 14 requiring slots to stay held until acceptance or terminal settlement.
+  - Three concurrent `supervise_attempt_resources` loops observing a single RAM exhaustion returned `[('memory',), ('memory',), ('memory',)]` and simultaneously closed all 3 boundaries `[1, 2, 3]` instead of shedding one attempt at a time.
+- Risk verdict Real and High. Direct integration conflict with Phase 11 concurrent scheduling.
+
+### 3.3 CI Workflow Has `pytest` Commented Out (Operational  Regression Risk — Real & High)
+- Location `.githubworkflowstests.yml` L34–36
+- Static check The `Test with pytest` step is commented out; CI runs only `mypy`, `black`, and `ruff`.
+- Risk verdict Real and High. Regressions pass CI automatically unless tests are run manually.
+
+### 3.4 Dense Leave-One-Out `partition_schedules.parquet` Scaling (Phase 4  `contracts.md` — Real & High for LOO)
+- Location `contracts.md` L153 (§1.1), L714–720 (§2.5.2), `srccocoonet_storagepartition_schedule.py` L266–283
+- Static & empirical check Each fold is stored as a separate Boolean struct field inside `train` and `test`. At `N=1,000` LOO samples, writing produced 2,001 Parquet leaf columns (`391 KB`, `0.16s`); at `N=10,000`, it requires 20,001 Parquet columns and ~200 MB of dense NumPy masks before serialization overhead.
+- Risk verdict Real and High specifically for moderatelarge LOO datasets (Low for standard holdout  k-fold).
+
+### 3.5 Worker `sys_logs` Omit AttemptParentModel Identity (Auditability — Real & Medium–High)
+- Location `srccocoonet_worker_control.py` L399 (`log_observed_stop`), L456 (`log_worker_resource_exhaustion`), L513 (`log_worker_attempt_lifecycle`)
+- Static & empirical check All three write `TraceContext(stage=..., worker_id='wrk001')` with `parent_id=None`, `model_id=None`, `attempt_id=None`. Under concurrent Phase 11 attempts, `sys_logsworker_system_.log` cannot distinguish which attempt started, stopped, finished, or triggered reserve exhaustion.
+- Risk verdict Real and Medium–High for concurrent-worker auditability (needs alignment with `contracts.md` L570 when adding optional attempt context).
+
+---
+
+## 4. Claims Verified as FALSE POSITIVE or OVERSTATED  LOWER-RISK
+
+### 4.1 [FALSE POSITIVE] `OCIContainerBackend.invoke` Masks `IncompleteReadError` on `container wait` `TimeoutError` (Report 1 §2A.4)
+- Location `srccocoonet_oci.py` L1661–1676 (`OCIContainerBackend.invoke`)
+- Static & empirical check In Python 3, `issubclass(TimeoutError, OSError)` is `True`. Patching `run_oci_control_command` to raise `TimeoutError` during `OCIContainerBackend.invoke` was caught by `except (OSError, CalledProcessError)`, attached the note, and re-raised `IncompleteReadError`.
+- Verdict False positive (not a bug).
+
+### 4.2 [OVERSTATED — Compliant  Low] Optional `memory_bytes` & `pids_limit` and Default Readiness Probe Entrypoint (Report 2)
+- Location `srccocoonet_oci.py` L340–342 (`build_docker_run_command`), L666–719 (`build_default_worker_dockerfile`)
+- Static check `roadmap.md` L141 explicitly describes `optional memory and PID caps`, and `build_default_worker_dockerfile` intentionally generates a readiness probe only when `entrypoint_module=None` (generating `-m entrypoint_module` otherwise).
+- Verdict Compliant with Phase 5 design; not a high-risk defect.
+
+### 4.3 [OVERSTATED — Medium, Not High] `EvaluationTask.split_data` Lacks `shuffle=False` Toggle & Session Lacks Partial-Buffer Discard RPC (Report 2)
+- Location `srccocoonetevaluation_task.py` L1324 (`split_data`), `contracts.md` L279–290; `srccocoonet_execution_data.py` L1173–1174 (`upload_execution_buffer`), L1831–1854 (`execute_prepared_fold`)
+- Static & empirical check `split_data` matches `contracts.md` L279–290 verbatim (and `load_split` supports `shuffle=False`); `upload_execution_buffer` explicitly documents that callers close the session on upload error. Both are real Medium ergonomic limitations rather than HighCritical bugs.
+
+### 4.4 [ENVIRONMENT ARTIFACT] Report 2's Test Collection Failures (`missing aiofiles`, `PyArrow 21`, `WinError 5`)
+- Empirical check Those failures came from running outside the project's `cocoonet` conda environment. Inside the `cocoonet` environment, all 2,228 tests pass (`18` skipped, `0` failed), including live Docker tests in `teststest_oci.py`.
