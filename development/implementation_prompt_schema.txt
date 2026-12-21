@@ -277,3 +277,27 @@ The proposal requirements are:
 - Do not modify any file for next unit.
 - Show me the progress of the proposed units in the current phase, and list the implemented units in the current phase in one table and list the units to be implemented in the current phase in another table.
 ```
+
+====================================================================
+
+
+
+## Prompt for solving the critical / high-risk issues in the end of phase implementation
+
+```text
+Try to propose recommended solution to the critical and high risk issues.
+
+If there are any open questions for solving the critical and high risk items, please report and ask my decision with options for the open questions.
+
+---
+
+Propose only, The proposal requirements are:
+
+- Show me the exact proposed revision implementation and corresponding tests, with a concise explanation of the change and any relevant implementation decision.
+- Deliver the proposal in python code block with file name and the number or number range of the lines to replace or insert.
+- Do not perform a broad repository or entire phase refactor for any test.
+- Do not weaken any test in your revision.
+- Do not propose any ignorance of mypy, black or ruff error.
+- Propose the exact change only.
+- Do not modify any file.
+```
