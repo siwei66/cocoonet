@@ -28,7 +28,7 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import Literal
 from uuid import uuid4
 
-from cocoonet._contracts.execution import BoundaryPolicy
+from cocoonet._contracts.execution import BoundaryPolicy, ExecutionTrustMode
 from cocoonet._type_validation import validate_args, validate_declared_types
 
 _FRAME_HEADER_BYTES = 4
@@ -175,7 +175,37 @@ async def write_oci_frame(writer: StreamWriter, payload: bytes, max_frame_bytes:
     await writer.drain()
 
 
-async def await_oci_ready(reader: StreamReader, deadline: float, /) -> None:
+@validate_args
+def oci_execution_ready_payload(trust_mode: ExecutionTrustMode, /) -> bytes:
+    """Encode the readiness marker for a configured OCI execution session.
+
+    Parameters
+    ----------
+    trust_mode : ExecutionTrustMode
+        Worker-owned admission mode for the session.
+
+    Returns
+    -------
+    bytes
+        Canonical readiness payload before its frame prefix.
+
+    Raises
+    ------
+    TypeError
+        If the admission mode has an incorrect runtime type.
+
+    Notes
+    -----
+    Use the same marker for the worker reply and the host's expected value.
+
+    Node usage scope: Worker - Encodes the configured session readiness marker.
+    """
+    return json.dumps({"status": "ready", "trust_mode": trust_mode.value}, separators=(",", ":")).encode("utf-8")
+
+
+async def await_oci_ready(
+    reader: StreamReader, deadline: float, /, *, expected_trust_mode: ExecutionTrustMode | None = None
+) -> None:
     """Wait for the OCI entry point's readiness frame.
 
     Parameters
@@ -185,6 +215,8 @@ async def await_oci_ready(reader: StreamReader, deadline: float, /) -> None:
     deadline : float
         Finite absolute deadline on the running event loop's clock,
         established by the caller before launching the container.
+    expected_trust_mode : ExecutionTrustMode or None, optional
+        Required mode for a configured session. None expects the probe marker.
 
     Raises
     ------
@@ -199,8 +231,8 @@ async def await_oci_ready(reader: StreamReader, deadline: float, /) -> None:
 
     Notes
     -----
-    The trusted entry point sends the fixed JSON marker after its startup
-    checks. The caller owns isolation enforcement and cleanup on failure.
+    The entry point sends its JSON marker after startup checks. The caller
+    supplies the expected mode and owns isolation and cleanup on failure.
 
     Node usage scope: Worker - Waits for the isolated session to report readiness.
     """
@@ -210,10 +242,11 @@ async def await_oci_ready(reader: StreamReader, deadline: float, /) -> None:
     if deadline <= get_running_loop().time():
         raise TimeoutError("OCI startup deadline has expired.")
 
+    expected = _READY_PAYLOAD if expected_trust_mode is None else oci_execution_ready_payload(expected_trust_mode)
     async with timeout_at(deadline):
-        payload = await read_oci_frame(reader, len(_READY_PAYLOAD))
+        payload = await read_oci_frame(reader, len(expected))
 
-    if payload != _READY_PAYLOAD:
+    if payload != expected:
         raise ValueError("Unexpected OCI readiness frame.")
 
 
@@ -615,45 +648,59 @@ def default_docker_seccomp_profile() -> tuple[bytes, str]:
 
 
 @validate_args
-def build_default_worker_dockerfile(base_image: str = "python:3.12-slim", /) -> str:
-    """Build a deterministic Dockerfile for a minimal Linux ready-handshake worker image.
+def build_default_worker_dockerfile(
+    base_image: str = "python:3.12-slim", /, *, entrypoint_module: str | None = None
+) -> str:
+    """Build a Linux Dockerfile for a readiness probe or a configured worker.
 
     Parameters
     ----------
     base_image : str, default="python:3.12-slim"
-        Linux Python base image reference declaring no volumes.
+        Linux Python base image reference declaring no volumes. For a
+        configured worker, it must already contain the entry module and
+        its runtime dependencies.
+    entrypoint_module : str or None, optional
+        Dotted Python module selected by the worker for execution. None
+        selects the readiness probe.
 
     Returns
     -------
     str
-        Dockerfile text compatible with ``--read-only`` and ``--user=65534:65534``
-        whose entrypoint emits the OCI readiness frame and waits for stdin EOF.
+        Dockerfile text with an exec-form Python entrypoint.
 
     Raises
     ------
     TypeError
-        If ``base_image`` is not a string.
+        If an argument has an incorrect runtime type.
     ValueError
-        If ``base_image`` is empty, starts with a hyphen, or contains whitespace.
+        If the base image reference or entrypoint module name is invalid.
 
     Notes
     -----
-    The generated image declares no volumes and disables bytecode writes so it
-    can start cleanly under a read-only root filesystem.
+    A configured entry module must start the worker session with its
+    trusted configuration. The readiness probe emits the ready frame
+    and waits for stdin EOF. Both entrypoints disable bytecode writes.
 
-    Node usage scope: Worker - Generates the Dockerfile for local worker image provisioning.
+    Node usage scope: Worker - Selects the startup command for a locally provisioned Docker image.
     """
     if not base_image or base_image.startswith("-") or any(ch.isspace() for ch in base_image):
         raise ValueError("base_image must be a nonempty image reference without whitespace or leading hyphen.")
 
-    entrypoint = (
-        "import sys; "
-        'payload = b\'{"status":"ready"}\'; '
-        "sys.stdout.buffer.write(len(payload).to_bytes(4, 'big') + payload); "
-        "sys.stdout.buffer.flush(); "
-        "sys.stdin.buffer.read()"
-    )
-    entrypoint_json = json.dumps(["python3", "-B", "-u", "-c", entrypoint])
+    if entrypoint_module is None:
+        entrypoint = (
+            "import sys; "
+            'payload = b\'{"status":"ready"}\'; '
+            "sys.stdout.buffer.write(len(payload).to_bytes(4, 'big') + payload); "
+            "sys.stdout.buffer.flush(); "
+            "sys.stdin.buffer.read()"
+        )
+        entrypoint_args = ["-c", entrypoint]
+    else:
+        if not all(part.isidentifier() for part in entrypoint_module.split(".")):
+            raise ValueError("entrypoint_module must be a dotted Python module name.")
+        entrypoint_args = ["-m", entrypoint_module]
+
+    entrypoint_json = json.dumps(["python3", "-B", "-u", *entrypoint_args])
     return f"FROM {base_image}\nENTRYPOINT {entrypoint_json}\n"
 
 
@@ -1076,7 +1123,15 @@ async def close_docker_attachment(process: Process | None, /) -> None:
     await process.communicate()
 
 
-async def start_docker_container(runtime: Path, container_id: str, owner_token: str, deadline: float, /) -> Process:
+async def start_docker_container(
+    runtime: Path,
+    container_id: str,
+    owner_token: str,
+    deadline: float,
+    /,
+    *,
+    expected_trust_mode: ExecutionTrustMode | None = None,
+) -> Process:
     """Start an owned Docker container and wait for its readiness frame.
 
     Parameters
@@ -1089,6 +1144,8 @@ async def start_docker_container(runtime: Path, container_id: str, owner_token: 
         Worker-recorded ownership token for the same container.
     deadline : float
         Absolute startup deadline on the running event loop's clock.
+    expected_trust_mode : ExecutionTrustMode or None, default=None
+        Admission mode required in the readiness frame. None expects the probe marker.
 
     Returns
     -------
@@ -1145,7 +1202,7 @@ async def start_docker_container(runtime: Path, container_id: str, owner_token: 
     try:
         if process.stdin is None or process.stdout is None:
             raise RuntimeError("Docker attachment did not open its input and output pipes.")
-        await await_oci_ready(process.stdout, deadline)
+        await await_oci_ready(process.stdout, deadline, expected_trust_mode=expected_trust_mode)
         if process.returncode is not None:
             raise RuntimeError("Docker attachment exited during startup.")
     except BaseException:
@@ -1282,6 +1339,7 @@ async def open_docker_session(
     startup_deadline: float,
     cleanup_timeout_s: float,
     cpu_limit: int | None = None,
+    expected_trust_mode: ExecutionTrustMode | None = None,
 ) -> tuple[str, Process]:
     """Create and start a worker-owned Docker session.
 
@@ -1308,6 +1366,8 @@ async def open_docker_session(
         during failed-startup cleanup.
     cpu_limit : int or None, default=None
         Positive CPU quota in logical CPU units, when supplied.
+    expected_trust_mode : ExecutionTrustMode or None, default=None
+        Admission mode required in the readiness frame. None expects the probe marker.
 
     Returns
     -------
@@ -1366,7 +1426,9 @@ async def open_docker_session(
             deadline=startup_deadline,
             cpu_limit=cpu_limit,
         )
-        attachment = await start_docker_container(runtime, container_id, owner_token, startup_deadline)
+        attachment = await start_docker_container(
+            runtime, container_id, owner_token, startup_deadline, expected_trust_mode=expected_trust_mode
+        )
     except BaseException as startup_error:
         try:
             await close_docker_session(
@@ -1468,7 +1530,8 @@ class OCIContainerBackend:
         Parameters
         ----------
         policy : BoundaryPolicy
-            Immutable worker policy for startup and invocation.
+            Immutable worker policy for startup and invocation. Its trust mode
+            must match the readiness marker.
 
         Raises
         ------
@@ -1519,6 +1582,7 @@ class OCIContainerBackend:
                 startup_deadline=deadline,
                 cleanup_timeout_s=self._cleanup_timeout_s,
                 cpu_limit=self._cpu_limit,
+                expected_trust_mode=policy.trust_mode,
             )
         self._policy = policy
 

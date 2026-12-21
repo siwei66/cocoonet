@@ -1,5 +1,6 @@
 """Tests for reading synchronized execution samples."""
 
+import asyncio
 from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
@@ -16,6 +17,7 @@ from cocoonet._contracts.execution import TaskKind
 from cocoonet._contracts.failure import FailureScope, TraceContext
 from cocoonet._contracts.identity import AttemptId, DatasetId, FailureId, FoldId, ModelId, ParentId, SampleId, WorkerId
 from cocoonet._contracts.state import AttemptStatus
+from cocoonet._storage.logging import decode_structured_log_record
 from cocoonet._storage.paths import build_worker_storage_layout, worker_dataset_directory
 
 
@@ -711,3 +713,73 @@ def test_prepare_execution_fold_populations_opens_training_and_testing_separatel
     assert test_shape == (1, 1)
     np.testing.assert_array_equal(np.frombuffer(b"".join(test_chunks), dtype=np.float32), [3.0])
     np.testing.assert_array_equal(test_y, [30.0])
+
+
+@pytest.mark.parametrize("message", ["Boundary ended before replying.", ""])
+def test_capture_execution_failure_record_preserves_chained_traceback(message: str) -> None:
+    """Preserve exception evidence and provide a message for an empty exception."""
+    context = TraceContext(stage="prediction", worker_id=WorkerId("worker"))
+    with pytest.raises(EOFError) as caught:
+        try:
+            raise OSError("Session stream closed.")
+        except OSError as cause:
+            raise EOFError(message) from cause
+
+    record, status = _execution_data.capture_execution_failure_record(
+        "boundary_crash", caught.value, failure_id=FailureId("failure-1"), context=context
+    )
+
+    assert record.context == context
+    assert record.scope is FailureScope.WORKER_PROCESS
+    assert record.exception_type == "EOFError"
+    assert record.message == (message or "EOFError")
+    assert "Traceback (most recent call last):" in record.traceback
+    assert "OSError: Session stream closed." in record.traceback
+    assert "direct cause" in record.traceback
+    assert record.traceback.rstrip().endswith(f"EOFError: {message}" if message else "EOFError")
+    assert status is AttemptStatus.ATTEMPT_FAILED
+
+
+@pytest.mark.parametrize(
+    ("kind", "scope", "expected_status"),
+    [
+        ("sandbox_violation", FailureScope.FIT_PREDICTION, None),
+        ("boundary_crash", FailureScope.WORKER_PROCESS, AttemptStatus.ATTEMPT_FAILED),
+    ],
+)
+def test_log_execution_failure_records_confirmed_failure_in_attempt_bundle(
+    tmp_path: Path,
+    kind: Literal["sandbox_violation", "boundary_crash"],
+    scope: FailureScope,
+    expected_status: AttemptStatus | None,
+) -> None:
+    """Persist the captured failure and return its classified status."""
+    bundle = tmp_path / "model_1.staging"
+    logs = bundle / "logs"
+    logs.mkdir(parents=True)
+    context = TraceContext(
+        stage="prediction",
+        parent_id=ParentId("0123456789abcdef"),
+        model_id=ModelId("1"),
+        attempt_id=AttemptId("1"),
+        worker_id=WorkerId("worker"),
+        fold_id=FoldId("2"),
+    )
+    with pytest.raises(RuntimeError, match="Execution stopped") as caught:
+        raise RuntimeError("Execution stopped.")
+
+    failure, status = asyncio.run(
+        _execution_data.log_execution_failure(
+            bundle, kind, caught.value, failure_id=FailureId("failure-1"), context=context
+        )
+    )
+
+    assert failure.scope is scope
+    assert failure.context == context
+    assert "RuntimeError: Execution stopped." in failure.traceback
+    assert status is expected_status
+    record = decode_structured_log_record((logs / "worker_error.log").read_bytes())
+    assert record.event == "execution_failed"
+    assert record.failure == failure
+    assert record.context == context
+    assert record.attributes == (("failure_kind", kind),)

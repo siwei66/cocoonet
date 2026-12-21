@@ -23,6 +23,7 @@ from cocoonet._storage.logging import (
     LogChannel,
     StructuredLogRecord,
     append_root_log,
+    append_worker_attempt_error,
     append_worker_log,
     decode_structured_log_record,
     encode_structured_log_record,
@@ -564,3 +565,53 @@ def test_append_worker_log_falls_back_on_enospc(tmp_path: Path, capsys: pytest.C
 
     assert asyncio.run(append_worker_log(layout, record)) == encode_structured_log_record(record)
     assert decode_structured_log_record(capsys.readouterr().err.encode("utf-8")) == record
+
+
+def test_append_worker_attempt_error_preserves_failure_in_bundle(tmp_path: Path) -> None:
+    """Append complete failure records to the staged bundle's error log."""
+    bundle = tmp_path / "model_1.staging"
+    logs = bundle / "logs"
+    logs.mkdir(parents=True)
+    record = _record(
+        node_role=NodeRole.WORKER,
+        channel=LogChannel.ERROR,
+        event="execution_failed",
+        context=_CONTEXT,
+        failure=_FAILURE,
+    )
+
+    async def append_records() -> None:
+        """Write two records to the same attempt log."""
+        await append_worker_attempt_error(bundle, record)
+        await append_worker_attempt_error(bundle, record)
+
+    asyncio.run(append_records())
+
+    error_log = logs / "worker_error.log"
+    assert tuple(logs.iterdir()) == (error_log,)
+    lines = error_log.read_bytes().splitlines(keepends=True)
+    assert [decode_structured_log_record(line) for line in lines] == [record, record]
+
+
+@pytest.mark.parametrize(
+    ("node_role", "channel", "failure", "message"),
+    [
+        (NodeRole.ROOT, LogChannel.ERROR, _FAILURE, "requires a worker error record"),
+        (NodeRole.WORKER, LogChannel.RUNNING, _FAILURE, "requires a worker error record"),
+        (NodeRole.WORKER, LogChannel.ERROR, None, "requires a failure with an attempt identity"),
+    ],
+)
+def test_append_worker_attempt_error_rejects_non_attempt_errors(
+    tmp_path: Path,
+    node_role: NodeRole,
+    channel: LogChannel,
+    failure: FailureRecord | None,
+    message: str,
+) -> None:
+    """Reject invalid routing before opening an error log."""
+    record = _record(node_role=node_role, channel=channel, failure=failure)
+
+    with pytest.raises(ValueError, match=message):
+        asyncio.run(append_worker_attempt_error(tmp_path, record))
+
+    assert list(tmp_path.iterdir()) == []

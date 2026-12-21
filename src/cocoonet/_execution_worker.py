@@ -16,7 +16,7 @@ from numpy.typing import NDArray
 
 from cocoonet._contracts.execution import ExecutionTrustMode, ModelFamily, TaskKind
 from cocoonet._execution_codec import _JsonValue, decode_execution_message, encode_execution_message
-from cocoonet._oci import _FRAME_HEADER_BYTES, _READY_PAYLOAD
+from cocoonet._oci import _FRAME_HEADER_BYTES, _READY_PAYLOAD, oci_execution_ready_payload
 from cocoonet._type_validation import validate_args
 
 type _ExecutionMessageHandler = Callable[
@@ -97,6 +97,7 @@ def serve_execution_session(
     *,
     max_header_bytes: int,
     max_payload_bytes: int,
+    announce_trust_mode: bool = False,
 ) -> None:
     """Serve sequential execution requests on the isolated process's binary channel.
 
@@ -114,6 +115,8 @@ def serve_execution_session(
         Positive limit on each request or reply JSON header.
     max_payload_bytes : int
         Positive frame payload limit representable in the OCI frame header.
+    announce_trust_mode : bool, default=False
+        Include the configured admission mode in the readiness marker.
 
     Raises
     ------
@@ -128,7 +131,7 @@ def serve_execution_session(
 
     Notes
     -----
-    Call after startup checks. The fixed readiness frame has its own size
+    Call after startup checks. The readiness frame has its own size
     and is sent before reading requests. A clean EOF between frames ends
     the session. The caller owns both streams and any diagnostics channel.
     Handler exceptions propagate to the caller.
@@ -140,8 +143,9 @@ def serve_execution_session(
     if not 1 <= max_payload_bytes < 1 << (8 * _FRAME_HEADER_BYTES):
         raise ValueError("max_payload_bytes must fit in the OCI frame header.")
 
-    writer.write(len(_READY_PAYLOAD).to_bytes(_FRAME_HEADER_BYTES, "big"))
-    writer.write(_READY_PAYLOAD)
+    ready_payload = oci_execution_ready_payload(trust_mode) if announce_trust_mode else _READY_PAYLOAD
+    writer.write(len(ready_payload).to_bytes(_FRAME_HEADER_BYTES, "big"))
+    writer.write(ready_payload)
     writer.flush()
 
     # Bound each frame before reading its body and finish the reply before accepting another request.
@@ -169,6 +173,7 @@ def serve_execution_stdio(
     *,
     max_header_bytes: int,
     max_payload_bytes: int,
+    announce_trust_mode: bool = False,
 ) -> None:
     """Serve the isolated worker session over its process standard streams.
 
@@ -182,6 +187,8 @@ def serve_execution_stdio(
         Positive limit on each request or reply JSON header.
     max_payload_bytes : int
         Positive frame payload limit representable in the OCI frame header.
+    announce_trust_mode : bool, default=False
+        Include the configured admission mode in the readiness marker.
 
     Raises
     ------
@@ -207,7 +214,13 @@ def serve_execution_stdio(
     with open(dup(1), "wb") as writer, open(0, "rb", closefd=False) as reader:
         dup2(2, 1)
         serve_execution_session(
-            reader, writer, trust_mode, handler, max_header_bytes=max_header_bytes, max_payload_bytes=max_payload_bytes
+            reader,
+            writer,
+            trust_mode,
+            handler,
+            max_header_bytes=max_header_bytes,
+            max_payload_bytes=max_payload_bytes,
+            announce_trust_mode=announce_trust_mode,
         )
 
 
@@ -851,6 +864,7 @@ def run_execution_worker(
     *,
     max_header_bytes: int,
     max_payload_bytes: int,
+    announce_trust_mode: bool = False,
 ) -> None:
     """Run one isolated worker session with its own session tables.
 
@@ -866,6 +880,8 @@ def run_execution_worker(
         Positive limit on each request or reply JSON header.
     max_payload_bytes : int
         Positive frame payload limit representable in the OCI frame header.
+    announce_trust_mode : bool, default=False
+        Include the configured admission mode in the readiness marker.
 
     Raises
     ------
@@ -898,7 +914,13 @@ def run_execution_worker(
         fit=fit,
         predict=predict,
     )
-    serve_execution_stdio(trust_mode, handler, max_header_bytes=max_header_bytes, max_payload_bytes=max_payload_bytes)
+    serve_execution_stdio(
+        trust_mode,
+        handler,
+        max_header_bytes=max_header_bytes,
+        max_payload_bytes=max_payload_bytes,
+        announce_trust_mode=announce_trust_mode,
+    )
 
 
 @validate_args
@@ -1207,3 +1229,76 @@ def predict_configured_execution_fold(
     """
     features = decode_execution_predict_inputs(fold, buffers, floating_precision=floating_precision)
     return predict_model(fitted_model, features)
+
+
+@validate_args
+def run_configured_execution_worker(
+    trust_mode: ExecutionTrustMode,
+    task_kind: TaskKind,
+    floating_precision: Literal["float16", "float32", "float64"],
+    fit_model: Callable[[object, NDArray[np.floating], NDArray[np.floating] | tuple[str, ...]], object],
+    predict_model: Callable[
+        [object, NDArray[np.floating]], tuple[dict[str, _JsonValue], tuple[bytes | memoryview, ...]]
+    ],
+    *,
+    max_header_bytes: int,
+    max_payload_bytes: int,
+) -> None:
+    """Serve one isolated session with configured framework operations.
+
+    Parameters
+    ----------
+    trust_mode : ExecutionTrustMode
+        Admission mode from trusted worker configuration.
+    task_kind : TaskKind
+        Registered prediction task kind for the session.
+    floating_precision : {"float16", "float32", "float64"}
+        Configured precision of training and testing features.
+    fit_model : callable
+        Framework operation that creates and fits a fresh fold model from
+        the pristine model, training features, and targets.
+    predict_model : callable
+        Framework operation that returns data-only prediction metadata
+        and buffers from a fitted model and testing features.
+    max_header_bytes : int
+        Positive limit on each request or reply JSON header.
+    max_payload_bytes : int
+        Positive frame payload limit representable in the OCI frame header.
+
+    Raises
+    ------
+    TypeError
+        If an argument has an incorrect runtime type.
+    ValueError
+        If a configured limit or request is invalid.
+    EOFError
+        If input ends partway through a frame.
+    OSError
+        If a standard descriptor or stream operation fails.
+
+    Notes
+    -----
+    Call once in the isolated process before writing to standard output.
+    The existing session driver owns framing, dispatch, and session tables.
+
+    Node usage scope: Worker - Binds trusted framework configuration to the isolated session entry point.
+    """
+    fit = partial(
+        fit_configured_execution_fold,
+        task_kind=task_kind,
+        floating_precision=floating_precision,
+        fit_model=fit_model,
+    )
+    predict = partial(
+        predict_configured_execution_fold,
+        floating_precision=floating_precision,
+        predict_model=predict_model,
+    )
+    run_execution_worker(
+        trust_mode,
+        fit,
+        predict,
+        max_header_bytes=max_header_bytes,
+        max_payload_bytes=max_payload_bytes,
+        announce_trust_mode=True,
+    )

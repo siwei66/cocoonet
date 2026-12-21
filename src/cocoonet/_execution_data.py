@@ -6,6 +6,8 @@ from functools import partial
 from itertools import chain, islice
 from math import prod
 from pathlib import Path
+from time import time_ns
+from traceback import format_exception
 from typing import Literal
 
 import numpy as np
@@ -31,6 +33,8 @@ from cocoonet._execution_codec import (
     encode_execution_message,
     execution_inline_buffer_budget,
 )
+from cocoonet._storage.logging import LogChannel, StructuredLogRecord, append_worker_attempt_error
+from cocoonet._storage.metadata import NodeRole
 from cocoonet._storage.paths import WorkerStorageLayout, resolve_worker_dataset_source, worker_trusted_model_path
 from cocoonet._type_validation import validate_args, validate_declared_types
 
@@ -913,6 +917,117 @@ def build_execution_failure_record(
     )
     validate_failure_record(record)
     return record, status
+
+
+@validate_args
+def capture_execution_failure_record(
+    kind: Literal["sandbox_violation", "boundary_crash"],
+    error: Exception,
+    *,
+    failure_id: FailureId,
+    context: TraceContext,
+) -> tuple[FailureRecord, AttemptStatus | None]:
+    """Capture diagnostics for a confirmed execution failure.
+
+    Parameters
+    ----------
+    kind : {"sandbox_violation", "boundary_crash"}
+        Failure kind established by the worker supervisor.
+    error : Exception
+        Exception caught during execution.
+    failure_id : FailureId
+        Failure identifier assigned by the caller.
+    context : TraceContext
+        Stage and identities associated with the failure.
+
+    Returns
+    -------
+    tuple
+        Validated failure record and any immediate attempt status.
+
+    Raises
+    ------
+    TypeError
+        If an argument or record field has an incorrect runtime type.
+    ValueError
+        If the context violates the failure record contract.
+
+    Notes
+    -----
+    Preserve the exception traceback and its cause. The supervisor
+    establishes the failure kind and owns persistence and state changes.
+
+    Node usage scope: Worker - Captures diagnostics for a confirmed execution fault.
+    """
+    exception_type = type(error).__name__
+    return build_execution_failure_record(
+        kind,
+        failure_id=failure_id,
+        context=context,
+        exception_type=exception_type,
+        message=str(error) or exception_type,
+        traceback="".join(format_exception(error)),
+    )
+
+
+@validate_args
+async def log_execution_failure(
+    bundle_directory: Path,
+    kind: Literal["sandbox_violation", "boundary_crash"],
+    error: Exception,
+    *,
+    failure_id: FailureId,
+    context: TraceContext,
+) -> tuple[FailureRecord, AttemptStatus | None]:
+    """Record a confirmed execution failure in its worker attempt bundle.
+
+    Parameters
+    ----------
+    bundle_directory : Path
+        Worker-owned attempt bundle being assembled, with an existing logs directory.
+    kind : {"sandbox_violation", "boundary_crash"}
+        Failure kind established by the worker supervisor.
+    error : Exception
+        Exception caught during execution.
+    failure_id : FailureId
+        Failure identifier assigned by the caller.
+    context : TraceContext
+        Stage and identities associated with the failure, including the attempt ID.
+
+    Returns
+    -------
+    tuple
+        Logged failure record and any immediate attempt status.
+
+    Raises
+    ------
+    TypeError
+        If an argument or record field has an incorrect runtime type.
+    ValueError
+        If the context or diagnostics violate the failure record contract.
+    StorageError
+        If the worker attempt error log cannot be appended.
+
+    Notes
+    -----
+    The caller owns classification evidence, result publication, and any
+    resulting attempt state transition.
+
+    Node usage scope: Worker - Connects confirmed boundary failures to attempt diagnostics.
+    """
+    failure, status = capture_execution_failure_record(kind, error, failure_id=failure_id, context=context)
+    record = StructuredLogRecord(
+        timestamp_utc_ns=time_ns(),
+        node_role=NodeRole.WORKER,
+        channel=LogChannel.ERROR,
+        event="execution_failed",
+        message=failure.message,
+        context=failure.context,
+        failure=failure,
+        attributes=(("failure_kind", kind),),
+    )
+    await append_worker_attempt_error(bundle_directory, record)
+    return failure, status
 
 
 async def upload_execution_buffer(

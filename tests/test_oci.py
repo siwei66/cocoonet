@@ -229,6 +229,33 @@ def test_await_oci_ready_rejects_an_unexpected_marker() -> None:
     asyncio.run(exercise())
 
 
+@pytest.mark.parametrize(
+    ("payload", "accepted"),
+    [
+        (b'{"status":"ready","trust_mode":"declarative"}', True),
+        (b'{"status":"ready","trust_mode":"private"}', False),
+        (b'{"status":"ready"}', False),
+    ],
+)
+def test_await_oci_ready_checks_configured_trust_mode(payload: bytes, accepted: bool) -> None:
+    """Accept the expected session marker and reject a different mode or probe."""
+
+    async def exercise() -> None:
+        """Feed one real readiness frame to the host reader."""
+        reader = asyncio.StreamReader()
+        reader.feed_data(len(payload).to_bytes(4, "big") + payload)
+        ready = _oci.await_oci_ready(
+            reader, asyncio.get_running_loop().time() + 1.0, expected_trust_mode=ExecutionTrustMode.DECLARATIVE
+        )
+        if accepted:
+            await ready
+        else:
+            with pytest.raises(ValueError, match="Unexpected OCI readiness frame"):
+                await ready
+
+    asyncio.run(exercise())
+
+
 @pytest.mark.parametrize("expired", [False, True])
 def test_await_oci_ready_respects_the_startup_deadline(expired: bool) -> None:
     """Reject readiness after an expired or exhausted startup budget."""
@@ -550,6 +577,23 @@ def test_build_default_worker_dockerfile_emits_ready_entrypoint_without_volumes(
     assert dockerfile.startswith("FROM python:3.12-slim\nENTRYPOINT ")
     assert "VOLUME" not in dockerfile
     assert "ready" in dockerfile
+
+
+def test_build_default_worker_dockerfile_launches_configured_module() -> None:
+    """Generate an exec-form command for a module installed in the base image."""
+    dockerfile = _oci.build_default_worker_dockerfile("cocoonet-runtime:local", entrypoint_module="worker.launch")
+    base, entrypoint = dockerfile.splitlines()
+
+    assert base == "FROM cocoonet-runtime:local"
+    assert entrypoint.startswith("ENTRYPOINT ")
+    assert json.loads(entrypoint.removeprefix("ENTRYPOINT ")) == ["python3", "-B", "-u", "-m", "worker.launch"]
+
+
+@pytest.mark.parametrize("entrypoint_module", ["", "-c", "worker..launch", "worker/launch", "worker\nlaunch"])
+def test_build_default_worker_dockerfile_rejects_invalid_entrypoint_module(entrypoint_module: str) -> None:
+    """Reject module names that cannot identify an installed dotted module."""
+    with pytest.raises(ValueError, match="entrypoint_module"):
+        _oci.build_default_worker_dockerfile("cocoonet-runtime:local", entrypoint_module=entrypoint_module)
 
 
 @pytest.mark.parametrize(
@@ -1223,6 +1267,52 @@ def test_open_docker_session_returns_ready_attachment(
     asyncio.run(exercise(image_id))
 
 
+def test_open_docker_session_rejects_probe_readiness_when_trust_mode_is_required(
+    docker_worker_environment: _DockerWorkerEnvironment,
+) -> None:
+    """Reject the probe image and remove its container after the failed handshake."""
+    runtime = docker_worker_environment.runtime
+    profile_bytes = _oci.read_approved_docker_seccomp_profile(
+        docker_worker_environment.seccomp_profile,
+        docker_worker_environment.seccomp_sha256,
+    )
+
+    async def exercise() -> None:
+        """Check startup rejection and ownership cleanup on the Docker engine."""
+        loop = asyncio.get_running_loop()
+        owner_token = uuid4().hex
+        container_id = None
+        attachment = None
+        try:
+            with (
+                TemporaryDirectory() as work_dir,
+                _oci.stage_docker_seccomp_profile(profile_bytes, Path(work_dir)) as profile,
+                pytest.raises(ValueError, match="Unexpected OCI readiness frame"),
+            ):
+                container_id, attachment = await _oci.open_docker_session(
+                    runtime,
+                    image_id=docker_worker_environment.ready_image_id,
+                    owner_token=owner_token,
+                    seccomp_profile=profile,
+                    scratch_bytes=8192,
+                    shm_bytes=4096,
+                    startup_deadline=loop.time() + 10.0,
+                    cleanup_timeout_s=10.0,
+                    expected_trust_mode=ExecutionTrustMode.DECLARATIVE,
+                )
+            assert await _oci.find_docker_container_by_owner(runtime, owner_token, loop.time() + 10.0) is None
+        finally:
+            await _oci.close_docker_session(
+                runtime,
+                owner_token=owner_token,
+                container_id=container_id,
+                attachment=attachment,
+                deadline=loop.time() + 10.0,
+            )
+
+    asyncio.run(exercise())
+
+
 def test_oci_container_backend_rejects_invocation_before_start() -> None:
     """Use the boundary protocol and close an unused backend repeatedly."""
     backend: ModelExecutionBoundary = _oci.OCIContainerBackend(
@@ -1269,18 +1359,35 @@ def test_oci_container_backend_starts_and_closes_owned_session(
 ) -> None:
     """Start and close a single disposable session on a Docker engine."""
     runtime = docker_worker_environment.runtime
-    image_id = docker_worker_environment.ready_image_id
     profile_path = docker_worker_environment.seccomp_profile
     expected_sha256 = docker_worker_environment.seccomp_sha256
 
-    async def exercise(worker_image_id: str, approved_profile: Path, approved_sha256: str) -> None:
+    async def exercise() -> None:
         """Verify ownership during startup and absence after repeated close."""
+        # Run a minimal container that emits the declarative marker and stays attached.
+        entrypoint = [
+            "python3",
+            "-B",
+            "-u",
+            "-c",
+            "import sys; "
+            'payload = b\'{"status":"ready","trust_mode":"declarative"}\'; '
+            "sys.stdout.buffer.write(len(payload).to_bytes(4, 'big') + payload); "
+            "sys.stdout.buffer.flush(); "
+            "sys.stdin.buffer.read()",
+        ]
+        worker_image_id = await _oci.ensure_docker_worker_image(
+            runtime,
+            "cocoonet-test-declarative-ready:latest",
+            f"FROM python:3.12-slim\nENTRYPOINT {json.dumps(entrypoint)}\n",
+            asyncio.get_running_loop().time() + 180.0,
+        )
         with TemporaryDirectory() as staging_dir:
             backend = _oci.OCIContainerBackend(
                 runtime=runtime,
                 image=worker_image_id,
-                seccomp_profile=approved_profile,
-                seccomp_sha256=approved_sha256,
+                seccomp_profile=profile_path,
+                seccomp_sha256=expected_sha256,
                 staging_dir=Path(staging_dir),
                 scratch_bytes=8192,
                 shm_bytes=4096,
@@ -1316,7 +1423,7 @@ def test_oci_container_backend_starts_and_closes_owned_session(
             deadline = asyncio.get_running_loop().time() + 10.0
             assert await _oci.find_docker_container_by_owner(runtime, owner_token, deadline) is None
 
-    asyncio.run(exercise(image_id, Path(profile_path), expected_sha256))
+    asyncio.run(exercise())
 
 
 def test_start_worker_attempt_rejects_exhausted_ram_before_docker_start() -> None:

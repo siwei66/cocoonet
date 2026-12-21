@@ -35,7 +35,7 @@ from cocoonet._contracts.identity import (
 from cocoonet._storage.metadata import NodeRole
 from cocoonet._storage.paths import RootStorageLayout, WorkerStorageLayout
 from cocoonet._storage.publication import StorageError
-from cocoonet._type_validation import validate_declared_types
+from cocoonet._type_validation import validate_args, validate_declared_types
 
 
 class LogChannel(StrEnum):
@@ -898,3 +898,46 @@ async def append_worker_log(
                 await asyncio.to_thread(print, encoded.decode("utf-8"), end="", file=stderr, flush=True)
         return encoded
     return None
+
+
+@validate_args
+async def append_worker_attempt_error(bundle_directory: Path, record: StructuredLogRecord, /) -> None:
+    """Append one structured failure to a worker attempt's error log.
+
+    Parameters
+    ----------
+    bundle_directory : Path
+        Worker-owned attempt bundle being assembled, with an existing logs directory.
+    record : StructuredLogRecord
+        Worker error carrying a failure with an attempt identity.
+
+    Raises
+    ------
+    TypeError
+        If an argument or record field has an incorrect runtime type.
+    ValueError
+        If the record is invalid or lacks a worker attempt failure.
+    StorageError
+        If opening, writing, or closing the error log fails.
+
+    Notes
+    -----
+    The caller owns the bundle directory and its publication. This appends
+    one encoded JSON line to logs/worker_error.log.
+
+    Node usage scope: Worker - Records attempt diagnostics inside the attempt bundle.
+    """
+    encoded = encode_structured_log_record(record)
+    if record.node_role is not NodeRole.WORKER or record.channel is not LogChannel.ERROR:
+        raise ValueError("append_worker_attempt_error requires a worker error record.")
+    if record.failure is None or record.failure.context.attempt_id is None:
+        raise ValueError("append_worker_attempt_error requires a failure with an attempt identity.")
+
+    destination = bundle_directory / "logs" / "worker_error.log"
+    # Serialize appends to the same file and preserve any write or close error.
+    try:
+        async with _log_append_lock(destination):
+            async with aiofiles.open(destination, "ab") as log_handle:
+                await log_handle.write(encoded)
+    except OSError as error:
+        raise StorageError(f"Failed to append worker attempt error log {str(destination)!r}.") from error

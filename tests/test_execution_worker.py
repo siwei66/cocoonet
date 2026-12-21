@@ -16,7 +16,7 @@ import dill
 import numpy as np
 import pytest
 
-from cocoonet import _execution_codec, _execution_data, _execution_worker
+from cocoonet import _execution_codec, _execution_data, _execution_worker, _oci
 from cocoonet._contracts.data import FoldRecord, SampleRecord
 from cocoonet._contracts.execution import ExecutionTrustMode, ModelFamily, TaskKind
 from cocoonet._contracts.identity import DatasetId, FoldId, ModelId, ParentId, SampleId
@@ -678,20 +678,30 @@ def test_dispatch_execution_operation_rejects_invalid_routing_metadata(
     assert staged_buffers == {}
 
 
-def test_run_execution_worker_serves_model_load_in_child_process() -> None:
-    """Bind the real dispatcher and return a model handle through the stdio protocol."""
+def test_run_configured_execution_worker_serves_model_load_in_child_process() -> None:
+    """Start the configured stdio session and load a model through its dispatcher."""
     script = """
-import runpy
-import sys
+import numpy as np
 
-from cocoonet._contracts.execution import ExecutionTrustMode
-from cocoonet._execution_worker import run_execution_worker
+from cocoonet._contracts.execution import ExecutionTrustMode, TaskKind
+from cocoonet._execution_worker import run_configured_execution_worker
 
-module = runpy.run_path(sys.argv[1])
-run_execution_worker(
+
+def fit_model(model, features, targets):
+    return float(np.mean(targets))
+
+
+def predict_model(model, features):
+    values = np.full(len(features), model, dtype=np.float64)
+    return {"floating_precision": "float64"}, (values.tobytes(),)
+
+
+run_configured_execution_worker(
     ExecutionTrustMode.PRIVATE,
-    module["_fit_linear_fold"],
-    module["_predict_linear_fold"],
+    TaskKind.REGRESSION,
+    "float32",
+    fit_model,
+    predict_model,
     max_header_bytes=256,
     max_payload_bytes=512,
 )
@@ -703,22 +713,30 @@ run_execution_worker(
         512,
     )
     process = subprocess.run(
-        [sys.executable, "-B", "-c", script, __file__],
+        [sys.executable, "-B", "-c", script],
         input=len(request).to_bytes(4, "big") + request,
         capture_output=True,
         check=True,
         timeout=10,
     )
 
-    output = BytesIO(process.stdout)
-    assert output.read(22) == b'\x00\x00\x00\x12{"status":"ready"}'
-    size = int.from_bytes(output.read(4), "big")
-    metadata, buffers = _execution_codec.decode_execution_message(output.read(size), 256)
+    async def read_reply() -> bytes:
+        """Read the real worker output with the host's readiness and frame readers."""
+        reader = asyncio.StreamReader()
+        reader.feed_data(process.stdout)
+        reader.feed_eof()
+        await _oci.await_oci_ready(
+            reader, asyncio.get_running_loop().time() + 1.0, expected_trust_mode=ExecutionTrustMode.PRIVATE
+        )
+        reply = await _oci.read_oci_frame(reader, 1024)
+        assert reader.at_eof()
+        return reply
+
+    metadata, buffers = _execution_codec.decode_execution_message(asyncio.run(read_reply()), 256)
     assert metadata.keys() == {"handle"}
     handle = metadata["handle"]
     assert isinstance(handle, str) and handle
     assert buffers == ()
-    assert output.read() == b""
 
 
 @pytest.mark.parametrize("staged", [False, True])
