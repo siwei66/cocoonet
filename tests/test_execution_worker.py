@@ -18,7 +18,7 @@ import pytest
 
 from cocoonet import _execution_codec, _execution_data, _execution_worker, _oci
 from cocoonet._contracts.data import FoldRecord, SampleRecord
-from cocoonet._contracts.execution import ExecutionTrustMode, ModelFamily, TaskKind
+from cocoonet._contracts.execution import ConfirmedBoundaryFaultError, ExecutionTrustMode, ModelFamily, TaskKind
 from cocoonet._contracts.identity import DatasetId, FoldId, ModelId, ParentId, SampleId
 from cocoonet._contracts.prediction import RegressionPredictions
 from cocoonet._storage.paths import (
@@ -1337,8 +1337,16 @@ def test_fit_prepared_execution_fold_uses_training_stream(
     assert staged_buffers == {}
 
 
-def test_execute_prepared_fold_opens_testing_after_fit() -> None:
-    """Run a real regression fit before opening the testing features."""
+@pytest.mark.parametrize(
+    ("fault_operation", "reported_fold"),
+    [(None, None), ("fit", None), ("predict", FoldId("7"))],
+)
+def test_execute_prepared_fold_opens_testing_after_fit(
+    fault_operation: str | None, reported_fold: FoldId | None
+) -> None:
+    """Keep fold execution ordered and preserve confirmed fault context."""
+    cause = RuntimeError("Boundary diagnostic.")
+    fault = ConfirmedBoundaryFaultError("boundary_crash", "invocation", cause, fold_id=reported_fold)
 
     def fit_linear_model(
         model: object, features: np.ndarray, targets: np.ndarray | tuple[str, ...]
@@ -1378,7 +1386,10 @@ def test_execute_prepared_fold_opens_testing_after_fit() -> None:
     )
 
     async def exchange(request: bytes) -> bytes:
-        """Process each request with the worker's actual message handler."""
+        """Supply the fault at the selected request, or dispatch normally."""
+        metadata, _ = _execution_codec.decode_execution_message(request, 256)
+        if metadata["operation"] == fault_operation:
+            raise fault from cause
         return _execution_worker.handle_execution_message(
             request, ExecutionTrustMode.PRIVATE, dispatch, max_header_bytes=256, max_payload_bytes=512
         )
@@ -1401,20 +1412,28 @@ def test_execute_prepared_fold_opens_testing_after_fit() -> None:
         training_sample_ids=(SampleId("1"), SampleId("2"), SampleId("3")),
         testing_sample_ids=(SampleId("5"), SampleId("4")),
     )
-    predictions = asyncio.run(
-        _execution_data.execute_prepared_fold(
-            exchange,
-            "model",
-            fold,
-            (open_train, np.array([1.0, 3.0, 5.0], dtype=np.float64)),
-            open_test,
-            task_kind=TaskKind.REGRESSION,
-            floating_precision="float32",
-            max_chunk_bytes=16,
-            max_header_bytes=256,
-            max_payload_bytes=512,
-        )
+    execution = _execution_data.execute_prepared_fold(
+        exchange,
+        "model",
+        fold,
+        (open_train, np.array([1.0, 3.0, 5.0], dtype=np.float64)),
+        open_test,
+        task_kind=TaskKind.REGRESSION,
+        floating_precision="float32",
+        max_chunk_bytes=16,
+        max_header_bytes=256,
+        max_payload_bytes=512,
     )
+    if fault_operation is not None:
+        with pytest.raises(ConfirmedBoundaryFaultError) as caught:
+            asyncio.run(execution)
+        assert caught.value is fault
+        assert caught.value.error is cause
+        assert caught.value.__cause__ is cause
+        assert caught.value.fold_id == (reported_fold if reported_fold is not None else fold.fold_id)
+        return
+
+    predictions = asyncio.run(execution)
 
     assert isinstance(predictions, RegressionPredictions)
     assert predictions.sample_ids == fold.testing_sample_ids

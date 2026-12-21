@@ -16,7 +16,7 @@ from numpy.lib.npyio import NpzFile
 from numpy.typing import NDArray
 
 from cocoonet._contracts.data import FoldRecord, SampleRecord
-from cocoonet._contracts.execution import ModelFamily, TaskKind
+from cocoonet._contracts.execution import ConfirmedBoundaryFaultError, ModelFamily, TaskKind
 from cocoonet._contracts.failure import FailureRecord, FailureScope, TraceContext, validate_failure_record
 from cocoonet._contracts.identity import DatasetId, FailureId, ModelId, ParentId, SampleId, ScalarLabel
 from cocoonet._contracts.prediction import (
@@ -1728,12 +1728,16 @@ async def execute_prepared_fold(
     ValueError
         If a classification vocabulary is missing or input or reply validation fails.
 
+    ConfirmedBoundaryFaultError
+        If the boundary confirms a fault during this fold.
+
     Notes
     -----
     Open each population off the event loop, and finish fitting before
     opening testing features. An in-progress open may finish after
     cancellation. The caller owns the session lifetime and handles errors
-    from the boundary or feature readers.
+    from the boundary or feature readers. Confirmed faults inherit the fold
+    identity when the boundary has not supplied one.
 
     Node usage scope: Worker - Executes a prepared fold and validates its predictions on the host.
     """
@@ -1742,27 +1746,32 @@ async def execute_prepared_fold(
 
     open_train, training_targets = training
     train_shape, train_chunks = await to_thread(open_train)
-    fit_handle = await fit_prepared_execution_fold(
-        invoke,
-        model_handle,
-        train_shape,
-        train_chunks,
-        training_targets,
-        floating_precision=floating_precision,
-        max_chunk_bytes=max_chunk_bytes,
-        max_header_bytes=max_header_bytes,
-        max_payload_bytes=max_payload_bytes,
-    )
-    test_shape, test_chunks = await to_thread(open_test)
-    metadata, buffers = await predict_prepared_execution_fold(
-        invoke,
-        fit_handle,
-        test_shape,
-        test_chunks,
-        floating_precision=floating_precision,
-        max_header_bytes=max_header_bytes,
-        max_payload_bytes=max_payload_bytes,
-    )
+    try:
+        fit_handle = await fit_prepared_execution_fold(
+            invoke,
+            model_handle,
+            train_shape,
+            train_chunks,
+            training_targets,
+            floating_precision=floating_precision,
+            max_chunk_bytes=max_chunk_bytes,
+            max_header_bytes=max_header_bytes,
+            max_payload_bytes=max_payload_bytes,
+        )
+        test_shape, test_chunks = await to_thread(open_test)
+        metadata, buffers = await predict_prepared_execution_fold(
+            invoke,
+            fit_handle,
+            test_shape,
+            test_chunks,
+            floating_precision=floating_precision,
+            max_header_bytes=max_header_bytes,
+            max_payload_bytes=max_payload_bytes,
+        )
+    except ConfirmedBoundaryFaultError as fault:
+        if fault.fold_id is None:
+            fault.fold_id = fold.fold_id
+        raise
     if task_kind is TaskKind.CLASSIFICATION:
         return decode_classification_execution_reply(metadata, buffers, fold=fold, class_labels=class_labels)
     return decode_regression_execution_reply(metadata, buffers, fold=fold)

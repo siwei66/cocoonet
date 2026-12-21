@@ -19,7 +19,12 @@ from uuid import uuid4
 import pytest
 
 from cocoonet import _oci, _worker_resources
-from cocoonet._contracts.execution import BoundaryPolicy, ExecutionTrustMode, ModelExecutionBoundary
+from cocoonet._contracts.execution import (
+    BoundaryPolicy,
+    ConfirmedBoundaryFaultError,
+    ExecutionTrustMode,
+    ModelExecutionBoundary,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -286,11 +291,16 @@ def test_await_oci_ready_rejects_a_nonfinite_deadline() -> None:
 
 
 @pytest.mark.parametrize("cpu_limit", [None, 2])
-def test_build_docker_run_command_declares_cpu_isolation_options(cpu_limit: int | None) -> None:
-    """Build separate arguments for the executable and isolation options."""
+@pytest.mark.parametrize("gpu_request", [None, "device=0"])
+def test_build_docker_run_command_declares_cpu_isolation_options(
+    cpu_limit: int | None,
+    gpu_request: str | None,
+) -> None:
+    """Build separate arguments for the executable, isolation, and optional GPU options."""
     runtime = Path.cwd() / "tool directory" / "docker"
     profile = Path.cwd() / "worker settings" / "seccomp.json"
     cpu_options = () if cpu_limit is None else ("--cpus=2",)
+    gpu_options = () if gpu_request is None else ("--gpus=device=0",)
 
     assert _oci.build_docker_run_command(
         runtime,
@@ -300,6 +310,7 @@ def test_build_docker_run_command_declares_cpu_isolation_options(cpu_limit: int 
         scratch_bytes=8192,
         shm_bytes=4096,
         cpu_limit=cpu_limit,
+        gpu_request=gpu_request,
     ) == (
         str(runtime),
         "run",
@@ -314,6 +325,7 @@ def test_build_docker_run_command_declares_cpu_isolation_options(cpu_limit: int 
         "--user=65534:65534",
         "--ipc=private",
         *cpu_options,
+        *gpu_options,
         "--tmpfs=/tmp:rw,noexec,nosuid,nodev,mode=1777,size=8192",
         "--shm-size=4096b",
         "cocoonet-worker:local",
@@ -334,6 +346,9 @@ def test_build_docker_run_command_declares_cpu_isolation_options(cpu_limit: int 
         ("shm_bytes", 0),
         ("cpu_limit", 0),
         ("cpu_limit", -1),
+        ("gpu_request", ""),
+        ("gpu_request", "--privileged"),
+        ("gpu_request", "device=0 --privileged"),
     ],
 )
 def test_build_docker_run_command_rejects_invalid_settings(field: str, value: object) -> None:
@@ -853,18 +868,23 @@ def test_find_docker_container_by_owner_finds_only_the_labeled_container(
 
 
 @pytest.mark.parametrize(
-    ("image_id", "owner_token", "cpu_limit", "message"),
+    ("image_id", "owner_token", "cpu_limit", "gpu_request", "message"),
     [
-        ("cocoonet-worker:local", "a" * 32, None, "image_id"),
-        ("sha256:" + "a" * 64, "a" * 31, None, "owner_token"),
-        ("sha256:" + "a" * 64, "a" * 32, 0, "cpu_limit"),
+        ("cocoonet-worker:local", "a" * 32, None, None, "image_id"),
+        ("sha256:" + "a" * 64, "a" * 31, None, None, "owner_token"),
+        ("sha256:" + "a" * 64, "a" * 32, 0, None, "cpu_limit"),
+        ("sha256:" + "a" * 64, "a" * 32, None, "--privileged", "gpu_request"),
     ],
-    ids=["unpinned_image_tag", "short_owner_token", "nonpositive_cpu_quota"],
+    ids=["unpinned_image_tag", "short_owner_token", "nonpositive_cpu_quota", "option_like_gpu_request"],
 )
 def test_create_docker_container_rejects_invalid_settings(
-    image_id: str, owner_token: str, cpu_limit: int | None, message: str
+    image_id: str,
+    owner_token: str,
+    cpu_limit: int | None,
+    gpu_request: str | None,
+    message: str,
 ) -> None:
-    """Reject invalid identity or CPU quota before contacting Docker."""
+    """Reject invalid identity, CPU quota, or GPU request before contacting Docker."""
 
     async def exercise() -> None:
         """Validate settings while sufficient startup time remains."""
@@ -880,6 +900,7 @@ def test_create_docker_container_rejects_invalid_settings(
                 shm_bytes=4096,
                 deadline=deadline,
                 cpu_limit=cpu_limit,
+                gpu_request=gpu_request,
             )
 
     asyncio.run(exercise())
@@ -1212,6 +1233,27 @@ def test_open_docker_session_rejects_invalid_budgets(
     asyncio.run(exercise())
 
 
+def test_open_docker_session_forwards_gpu_request_validation() -> None:
+    """Reject an invalid GPU request forwarded through session startup."""
+
+    async def exercise() -> None:
+        """Pass an option-like GPU request and verify the validation error."""
+        with pytest.raises(ValueError, match="gpu_request"):
+            await _oci.open_docker_session(
+                Path.cwd() / "docker",
+                image_id="sha256:" + "a" * 64,
+                owner_token="b" * 32,
+                seccomp_profile=Path.cwd() / "seccomp.json",
+                scratch_bytes=8192,
+                shm_bytes=4096,
+                startup_deadline=asyncio.get_running_loop().time() + 10.0,
+                cleanup_timeout_s=10.0,
+                gpu_request="--privileged",
+            )
+
+    asyncio.run(exercise())
+
+
 def test_open_docker_session_returns_ready_attachment(
     docker_worker_environment: _DockerWorkerEnvironment,
 ) -> None:
@@ -1354,6 +1396,24 @@ def test_oci_container_backend_rejects_nonpositive_cpu_quota() -> None:
         )
 
 
+@pytest.mark.parametrize("gpu_request", ["", "--privileged", "device=0 --privileged"])
+def test_oci_container_backend_rejects_invalid_gpu_request(gpu_request: str) -> None:
+    """Reject an invalid worker GPU specification before starting a session."""
+    with pytest.raises(ValueError, match="gpu_request"):
+        _oci.OCIContainerBackend(
+            runtime=Path.cwd() / "docker",
+            image="cocoonet-worker:local",
+            seccomp_profile=Path.cwd() / "seccomp.json",
+            seccomp_sha256="a" * 64,
+            staging_dir=Path.cwd(),
+            scratch_bytes=8192,
+            shm_bytes=4096,
+            max_frame_bytes=4096,
+            cleanup_timeout_s=10.0,
+            gpu_request=gpu_request,
+        )
+
+
 def test_oci_container_backend_starts_and_closes_owned_session(
     docker_worker_environment: _DockerWorkerEnvironment,
 ) -> None:
@@ -1422,6 +1482,67 @@ def test_oci_container_backend_starts_and_closes_owned_session(
             await backend.close()
             deadline = asyncio.get_running_loop().time() + 10.0
             assert await _oci.find_docker_container_by_owner(runtime, owner_token, deadline) is None
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    ("exit_code", "expected_kind"),
+    [(0, None), (7, "boundary_crash"), (159, "sandbox_violation")],
+)
+def test_oci_container_backend_confirms_crash_only_after_nonzero_exit(
+    docker_worker_environment: _DockerWorkerEnvironment,
+    exit_code: int,
+    expected_kind: Literal["sandbox_violation", "boundary_crash"] | None,
+) -> None:
+    """Distinguish exit zero, confirmed crashes, and SIGSYS sandbox violations."""
+    runtime = docker_worker_environment.runtime
+
+    async def exercise() -> None:
+        """Launch a disposable worker that exits after accepting one byte."""
+        entrypoint = [
+            "python3",
+            "-B",
+            "-u",
+            "-c",
+            "import sys; "
+            'payload = b\'{"status":"ready","trust_mode":"declarative"}\'; '
+            "sys.stdout.buffer.write(len(payload).to_bytes(4, 'big') + payload); "
+            "sys.stdout.buffer.flush(); "
+            f"sys.stdin.buffer.read(1); sys.exit({exit_code})",
+        ]
+        image = await _oci.ensure_docker_worker_image(
+            runtime,
+            f"cocoonet-test-worker-exit-{exit_code}:latest",
+            f"FROM python:3.12-slim\nENTRYPOINT {json.dumps(entrypoint)}\n",
+            asyncio.get_running_loop().time() + 180.0,
+        )
+        with TemporaryDirectory() as staging_dir:
+            backend = _oci.OCIContainerBackend(
+                runtime=runtime,
+                image=image,
+                seccomp_profile=docker_worker_environment.seccomp_profile,
+                seccomp_sha256=docker_worker_environment.seccomp_sha256,
+                staging_dir=Path(staging_dir),
+                scratch_bytes=8192,
+                shm_bytes=4096,
+                max_frame_bytes=4096,
+                cleanup_timeout_s=10.0,
+            )
+            policy = BoundaryPolicy(trust_mode=ExecutionTrustMode.DECLARATIVE, startup_timeout_s=10.0)
+            try:
+                await backend.start(policy)
+                expected_error = (
+                    ConfirmedBoundaryFaultError if expected_kind is not None else asyncio.IncompleteReadError
+                )
+                with pytest.raises(expected_error) as caught:
+                    await backend.invoke(b"request")
+                if isinstance(caught.value, ConfirmedBoundaryFaultError):
+                    assert caught.value.kind == expected_kind
+                    assert caught.value.stage == "invocation"
+                    assert isinstance(caught.value.error, asyncio.IncompleteReadError)
+            finally:
+                await backend.close()
 
     asyncio.run(exercise())
 

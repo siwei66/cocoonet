@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from io import BytesIO
 from pathlib import Path
+from typing import Literal
 
 import pytest
 
@@ -271,6 +272,38 @@ def test_log_worker_resource_exhaustion_ignores_normal_completion() -> None:
     layout = build_worker_storage_layout(Path(__file__).resolve().parent / "unused-resource-log-layout")
 
     assert asyncio.run(_worker_control.log_worker_resource_exhaustion(layout, WorkerId("worker"), ())) is None
+
+
+@pytest.mark.parametrize(
+    ("event", "expected_message"),
+    [
+        ("attempt_started", "Worker started an evaluation attempt."),
+        ("attempt_finished", "Worker finished an evaluation attempt."),
+    ],
+)
+def test_log_worker_attempt_lifecycle_routes_to_worker_running_log(
+    tmp_path: Path,
+    event: Literal["attempt_started", "attempt_finished"],
+    expected_message: str,
+) -> None:
+    """Write attempt start and finish events to the worker-wide running log."""
+    layout = build_worker_storage_layout(tmp_path)
+    layout.sys_logs.mkdir()
+    worker_id = WorkerId("worker")
+
+    assert asyncio.run(_worker_control.log_worker_attempt_lifecycle(layout, worker_id, event)) is None
+
+    destination = layout.sys_logs / "worker_system_running.log"
+    record = decode_structured_log_record(destination.read_bytes())
+    assert record.node_role is NodeRole.WORKER
+    assert record.channel is LogChannel.RUNNING
+    assert record.event == event
+    assert record.message == expected_message
+    assert record.context == TraceContext(stage="attempt_lifecycle", worker_id=worker_id)
+    assert record.failure is None
+    assert record.attributes == ()
+    assert not (layout.sys_logs / "worker_system_error.log").exists()
+    assert not layout.results.exists()
 
 
 @pytest.mark.parametrize("reply_ready", [False, True])

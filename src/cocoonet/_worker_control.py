@@ -470,6 +470,64 @@ async def log_worker_resource_exhaustion(
 
 
 @validate_args
+async def log_worker_attempt_lifecycle(
+    layout: WorkerStorageLayout,
+    worker_id: WorkerId,
+    event: Literal["attempt_started", "attempt_finished"],
+    /,
+) -> bytes | None:
+    """Append a worker-wide attempt start or finish lifecycle event.
+
+    Parameters
+    ----------
+    layout : WorkerStorageLayout
+        Worker storage layout with an existing system log directory.
+    worker_id : WorkerId
+        Identity of the worker reporting the attempt lifecycle transition.
+    event : {"attempt_started", "attempt_finished"}
+        Worker-wide attempt lifecycle event name.
+
+    Returns
+    -------
+    bytes or None
+        Encoded fallback line on disk exhaustion, or None after append.
+
+    Raises
+    ------
+    TypeError
+        If an argument has an incorrect runtime type.
+    ValueError
+        If the event name or worker trace context is invalid.
+    StorageError
+        If the system log cannot be appended for a reason other than disk exhaustion.
+
+    Notes
+    -----
+    Writes only worker-wide lifecycle context to ``sys_logs/worker_system_running.log``.
+    Attempt-scoped modeling and evaluation diagnostics belong to the per-model
+    attempt logs.
+
+    Node usage scope: Worker - Records attempt start and finish events in the worker system log.
+    """
+    message = (
+        "Worker started an evaluation attempt."
+        if event == "attempt_started"
+        else "Worker finished an evaluation attempt."
+    )
+    record = StructuredLogRecord(
+        timestamp_utc_ns=time_ns(),
+        node_role=NodeRole.WORKER,
+        channel=LogChannel.RUNNING,
+        event=event,
+        message=message,
+        context=TraceContext(stage="attempt_lifecycle", worker_id=worker_id),
+        failure=None,
+        attributes=(),
+    )
+    return await append_worker_log(layout, record)
+
+
+@validate_args
 async def supervise_attempt_resources(
     attempt: Task,
     monitor: WorkerResourceMonitor,

@@ -6,6 +6,7 @@ import re
 import shutil
 import sys
 from asyncio import (
+    IncompleteReadError,
     StreamReader,
     StreamWriter,
     create_subprocess_exec,
@@ -28,7 +29,7 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import Literal
 from uuid import uuid4
 
-from cocoonet._contracts.execution import BoundaryPolicy, ExecutionTrustMode
+from cocoonet._contracts.execution import BoundaryPolicy, ConfirmedBoundaryFaultError, ExecutionTrustMode
 from cocoonet._type_validation import validate_args, validate_declared_types
 
 _FRAME_HEADER_BYTES = 4
@@ -260,8 +261,9 @@ def build_docker_run_command(
     scratch_bytes: int,
     shm_bytes: int,
     cpu_limit: int | None = None,
+    gpu_request: str | None = None,
 ) -> tuple[str, ...]:
-    """Build the argument vector for a Linux CPU execution container.
+    """Build the argument vector for a Linux execution container.
 
     Parameters
     ----------
@@ -281,6 +283,9 @@ def build_docker_run_command(
         Positive byte limit for private shared memory at /dev/shm.
     cpu_limit : int or None, default=None
         Positive CPU quota in logical CPU units, when supplied.
+    gpu_request : str or None, default=None
+        Docker ``--gpus`` device specification for non-CPU workers (for
+        example ``"device=0"`` or ``"all"``). ``None`` denies GPU devices.
 
     Returns
     -------
@@ -292,15 +297,17 @@ def build_docker_run_command(
     TypeError
         If an argument has an incorrect runtime type.
     ValueError
-        If an executable or profile path is invalid, an image or container
-        name is empty or option-like, or a size limit or CPU quota is nonpositive.
+        If an executable or profile path is invalid, an image, container
+        name, or GPU request is empty, contains whitespace, or is option-like,
+        or a size limit or CPU quota is nonpositive.
 
     Notes
     -----
     The caller verifies the configured image and seccomp profile before
-    launch and owns container cleanup.
+    launch and owns container cleanup. Supply ``gpu_request`` only for
+    non-CPU workers.
 
-    Node usage scope: Worker - Prepares a CPU boundary launch command.
+    Node usage scope: Worker - Prepares an isolated boundary launch command.
     """
     if not runtime.is_absolute() or runtime.name not in ("docker", "docker.exe"):
         raise ValueError("runtime must be an absolute Docker executable path.")
@@ -316,8 +323,13 @@ def build_docker_run_command(
         raise ValueError("shm_bytes must be positive.")
     if cpu_limit is not None and cpu_limit < 1:
         raise ValueError("cpu_limit must be positive.")
+    if gpu_request is not None and (
+        not gpu_request or gpu_request.startswith("-") or any(ch.isspace() for ch in gpu_request)
+    ):
+        raise ValueError("gpu_request must be nonempty without whitespace or a leading hyphen.")
 
     cpu_options = () if cpu_limit is None else (f"--cpus={cpu_limit}",)
+    gpu_options = () if gpu_request is None else (f"--gpus={gpu_request}",)
     return (
         str(runtime),
         "run",
@@ -332,6 +344,7 @@ def build_docker_run_command(
         "--user=65534:65534",
         "--ipc=private",
         *cpu_options,
+        *gpu_options,
         f"--tmpfs=/tmp:rw,noexec,nosuid,nodev,mode=1777,size={scratch_bytes}",
         f"--shm-size={shm_bytes}b",
         image,
@@ -1008,8 +1021,9 @@ async def create_docker_container(
     shm_bytes: int,
     deadline: float,
     cpu_limit: int | None = None,
+    gpu_request: str | None = None,
 ) -> str:
-    """Create an owned Linux CPU execution container without starting it.
+    """Create an owned Linux execution container without starting it.
 
     Parameters
     ----------
@@ -1032,6 +1046,9 @@ async def create_docker_container(
         Absolute startup deadline on the running event loop's clock.
     cpu_limit : int or None, default=None
         Positive CPU quota in logical CPU units, when supplied.
+    gpu_request : str or None, default=None
+        Docker ``--gpus`` device specification for non-CPU workers.
+        ``None`` denies GPU devices.
 
     Returns
     -------
@@ -1073,6 +1090,7 @@ async def create_docker_container(
         scratch_bytes=scratch_bytes,
         shm_bytes=shm_bytes,
         cpu_limit=cpu_limit,
+        gpu_request=gpu_request,
     )
     # Apply the launch options at creation so the owner label exists before startup.
     command = (
@@ -1339,6 +1357,7 @@ async def open_docker_session(
     startup_deadline: float,
     cleanup_timeout_s: float,
     cpu_limit: int | None = None,
+    gpu_request: str | None = None,
     expected_trust_mode: ExecutionTrustMode | None = None,
 ) -> tuple[str, Process]:
     """Create and start a worker-owned Docker session.
@@ -1366,6 +1385,9 @@ async def open_docker_session(
         during failed-startup cleanup.
     cpu_limit : int or None, default=None
         Positive CPU quota in logical CPU units, when supplied.
+    gpu_request : str or None, default=None
+        Docker ``--gpus`` device specification for non-CPU workers.
+        ``None`` denies GPU devices.
     expected_trust_mode : ExecutionTrustMode or None, default=None
         Admission mode required in the readiness frame. None expects the probe marker.
 
@@ -1425,6 +1447,7 @@ async def open_docker_session(
             shm_bytes=shm_bytes,
             deadline=startup_deadline,
             cpu_limit=cpu_limit,
+            gpu_request=gpu_request,
         )
         attachment = await start_docker_container(
             runtime, container_id, owner_token, startup_deadline, expected_trust_mode=expected_trust_mode
@@ -1445,7 +1468,7 @@ async def open_docker_session(
 
 
 class OCIContainerBackend:
-    """Own the Docker CPU lifecycle for one worker execution boundary.
+    """Own the Docker lifecycle for one worker execution boundary.
 
     Parameters
     ----------
@@ -1469,13 +1492,16 @@ class OCIContainerBackend:
         Positive finite budget for Docker control commands during cleanup.
     cpu_limit : int or None, default=None
         Positive CPU quota in logical CPU units, when supplied.
+    gpu_request : str or None, default=None
+        Docker ``--gpus`` device specification for non-CPU workers.
+        ``None`` denies GPU devices.
 
     Raises
     ------
     TypeError
         If a configuration argument has an incorrect runtime type.
     ValueError
-        If the frame limit, cleanup budget, or CPU quota is invalid.
+        If the frame limit, cleanup budget, CPU quota, or GPU request is invalid.
 
     Notes
     -----
@@ -1483,7 +1509,7 @@ class OCIContainerBackend:
     failure or an interrupted start. It uses a fresh backend for a replacement
     session. A started backend retains its ownership token for cleanup.
 
-    Node usage scope: Worker - Owns the lifecycle and transport of one Docker CPU session.
+    Node usage scope: Worker - Owns the lifecycle and transport of one Docker execution session.
     """
 
     @validate_args
@@ -1500,6 +1526,7 @@ class OCIContainerBackend:
         max_frame_bytes: int,
         cleanup_timeout_s: float,
         cpu_limit: int | None = None,
+        gpu_request: str | None = None,
     ) -> None:
         """Store worker configuration and initialize empty session state."""
         if max_frame_bytes < 1:
@@ -1508,6 +1535,10 @@ class OCIContainerBackend:
             raise ValueError("cleanup_timeout_s must be positive and finite.")
         if cpu_limit is not None and cpu_limit < 1:
             raise ValueError("cpu_limit must be positive.")
+        if gpu_request is not None and (
+            not gpu_request or gpu_request.startswith("-") or any(ch.isspace() for ch in gpu_request)
+        ):
+            raise ValueError("gpu_request must be nonempty without whitespace or a leading hyphen.")
 
         self._runtime = runtime
         self._image = image
@@ -1519,6 +1550,7 @@ class OCIContainerBackend:
         self._max_frame_bytes = max_frame_bytes
         self._cleanup_timeout_s = cleanup_timeout_s
         self._cpu_limit = cpu_limit
+        self._gpu_request = gpu_request
         self._owner_token: str | None = None
         self._container_id: str | None = None
         self._attachment: Process | None = None
@@ -1582,6 +1614,7 @@ class OCIContainerBackend:
                 startup_deadline=deadline,
                 cleanup_timeout_s=self._cleanup_timeout_s,
                 cpu_limit=self._cpu_limit,
+                gpu_request=self._gpu_request,
                 expected_trust_mode=policy.trust_mode,
             )
         self._policy = policy
@@ -1607,6 +1640,10 @@ class OCIContainerBackend:
             If the request type or a frame length is invalid.
         TimeoutError
             If the exchange exceeds the invocation deadline.
+        ConfirmedBoundaryFaultError
+            If Docker confirms a nonzero exit after an incomplete reply
+            (``sandbox_violation`` for Linux ``SIGSYS`` exit status 159,
+            ``boundary_crash`` for other nonzero exits).
         asyncio.IncompleteReadError, OSError
             If the reply is incomplete or a stream operation fails.
 
@@ -1624,6 +1661,29 @@ class OCIContainerBackend:
 
         try:
             return await invoke_docker_container(attachment, request, self._max_frame_bytes, policy)
+        except IncompleteReadError as error:
+            self._policy = None
+            container_id = self._container_id
+            if container_id is None:
+                raise
+
+            # Wait for the owned container's exit status before classifying a truncated reply.
+            try:
+                status = await run_oci_control_command(
+                    (str(self._runtime), "container", "wait", container_id),
+                    get_running_loop().time() + self._cleanup_timeout_s,
+                )
+            except (OSError, CalledProcessError) as status_error:
+                error.add_note(f"Docker exit status unavailable: {status_error!r}")
+            else:
+                exit_code = status.strip()
+                if re.fullmatch(rb"[1-9][0-9]*", exit_code):
+                    error.add_note(f"Docker container exited with status {exit_code.decode('ascii')}.")
+                    kind: Literal["sandbox_violation", "boundary_crash"] = (
+                        "sandbox_violation" if exit_code == b"159" else "boundary_crash"
+                    )
+                    raise ConfirmedBoundaryFaultError(kind, "invocation", error) from error
+            raise
         except BaseException:
             self._policy = None
             raise

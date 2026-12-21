@@ -5,12 +5,13 @@ from dataclasses import dataclass
 from enum import StrEnum
 from math import isfinite
 from types import MappingProxyType
-from typing import Protocol
+from typing import Literal, Protocol
 
 from cocoonet._contracts.data import PartitionReference
 from cocoonet._contracts.identity import (
     AttemptId,
     EvaluationConfigId,
+    FoldId,
     ModelId,
     ParentId,
     ScalarLabel,
@@ -18,7 +19,7 @@ from cocoonet._contracts.identity import (
     validate_identifier,
     validate_label,
 )
-from cocoonet._type_validation import validate_declared_types
+from cocoonet._type_validation import validate_args, validate_declared_types
 
 
 class TaskKind(StrEnum):
@@ -133,6 +134,44 @@ class BoundaryPolicy:
             not isfinite(self.invocation_timeout_s) or self.invocation_timeout_s <= 0.0
         ):
             raise ValueError("invocation_timeout_s must be positive and finite.")
+
+
+class ConfirmedBoundaryFaultError(RuntimeError):
+    """Carry a diagnosed execution fault to the attempt runner.
+
+    Parameters
+    ----------
+    kind : {"sandbox_violation", "boundary_crash"}
+        Fault established by the boundary or supervisor.
+    stage : str
+        Execution stage that observed the fault.
+    error : Exception
+        Original exception carrying the diagnostic traceback.
+    fold_id : FoldId or None, optional
+        Fold affected by the fault, when known.
+
+    Notes
+    -----
+    Signal this only after confirming the fault from boundary evidence.
+
+    Node usage scope: Worker - Carries explicit fault evidence to evaluation supervision.
+    """
+
+    @validate_args
+    def __init__(
+        self,
+        kind: Literal["sandbox_violation", "boundary_crash"],
+        stage: str,
+        error: Exception,
+        *,
+        fold_id: FoldId | None = None,
+    ) -> None:
+        """Store the evidence and its original exception."""
+        super().__init__(str(error))
+        self.kind = kind
+        self.stage = stage
+        self.error = error
+        self.fold_id = fold_id
 
 
 class ModelExecutionBoundary(Protocol):
