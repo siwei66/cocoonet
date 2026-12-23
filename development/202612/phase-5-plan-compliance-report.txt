@@ -1,0 +1,80 @@
+Analyzed roadmap.md:L133-156
+Analyzed paths.py:L960-1030
+Analyzed logging.py:L820-936
+Analyzed configuration.py:L165-232
+Ran check all Phase 5 planned component names and public exports
+Analyzed paths.py:L560-610
+Ran collect exact current line numbers for Phase 5 symbols
+
+## Overall Verdict
+
+The Phase 5 implementation is **substantially compliant** with `roadmap.md` Phase 5 (L133–L154) on its core security, isolation, data-access, framing, cooperative-stop, and attempt-runner behavior, and introduces **no public APIs** (`src/cocoonet/__init__.py` L1–L28, `src/cocoonet/types.py` L1–L27).
+
+However, clause-by-clause verification against the ground-truth source code identifies **4 concrete discrepancies/partial violations** between the Phase 5 roadmap text and the implementation (1 component-name mismatch, 2 resource-enforcement gaps, and 1 class-scope/fallback mismatch), plus 1 minor internal docstring drift. No files were modified.
+
+---
+
+## 1. Verified Discrepancies and Ground-Truth Violations
+
+### 1.1 Missing Planned Component Name `validate_execution_outputs` (Component-Map Drift)
+- **Roadmap clause violated**: `roadmap.md` L149 (`## 5` -> `### Unit component map` -> `Framework data access` -> `Component names (planned)`) lists `validate_execution_outputs`.
+- **Ground truth**: No function named `validate_execution_outputs` exists anywhere in `src/cocoonet/`. Output validation is split into two task-specific functions in `src/cocoonet/_execution_data.py`:
+  - `validate_regression_execution_outputs` (`src/cocoonet/_execution_data.py` L819–L866)
+  - `validate_classification_execution_outputs` (`src/cocoonet/_execution_data.py` L870–L929)
+  - Paired with `decode_regression_execution_reply` (L1378–L1425) and `decode_classification_execution_reply` (L1428–L1490).
+- **Assessment**: Naming drift in the component map only; the Unit 3 `Intention` (`"validate raw outputs into standardized predictions or scoped failures"`) is satisfied.
+
+### 1.2 Incomplete OS Resource Containment & Optional Unwired Docker Caps (Partial Behavioral Violation)
+- **Roadmap clauses violated / deviated from**:
+  - `roadmap.md` L137 (`### Intention`): `"preventing arbitrary model execution from exhausting host CPU, RAM, or disk resources"`.
+  - `roadmap.md` L148 (`Execution boundary` -> `Technical tip`): `"allowing only read-only runtime/library mounts (plus GPU devices when non-CPU) and capped scratch/memory/PIDs"`.
+  - `roadmap.md` L151 (`Worker resource protection` -> `Technical tip`): `"Combine Docker container CPU, memory, PID, and scratch caps with an async watchdog enforcing strictly positive minimum RAM and disk reserves (>= 1%)"`.
+- **Ground truth**:
+  - **Docker optional caps not wired to resource monitor**: In `src/cocoonet/_oci.py` L637–L742 (`build_docker_run_command`) and L1838–L1925 (`OCIContainerBackend.__init__`), `scratch_bytes` and `shm_bytes` are required, whereas `cpu_limit`, `memory_bytes`, and `pids_limit` all default to `None` (matching `roadmap.md` L141 `"optional memory and PID caps"`, but weaker than L148 `"capped scratch/memory/PIDs"` and L151). Furthermore, `start_worker_attempt` (`src/cocoonet/_worker_resources.py` L383–L427) passes only `requested_cpus` to `start_attempt(requested_cpus)` and does not derive or pass `memory_bytes` or `pids_limit` to Docker.
+  - **Local subprocess has no OS CPU, RAM, or scratch-size caps**: `LocalSubprocessBoundary` (`src/cocoonet/_local_boundary.py` L268–L522) accepts no `cpu_limit`, memory cap, or scratch-size limit. For local runs, CPU protection is admission accounting only (`check_worker_resource_headroom` in `src/cocoonet/_worker_resources.py` L220–L268), so a local subprocess can spawn threads exceeding its admitted `requested_cpus`, and RAM/disk protection relies solely on reactive host-wide watchdog polling (`watch_worker_resource_reserves` L271–L333) plus shutdown cleanup via Windows Job Objects / POSIX process groups (`src/cocoonet/_local_boundary.py` L105–L265). `roadmap.md` L151 omits this local-backend distinction.
+
+### 1.3 Watchdog Cannot Isolate an "Offending Process" Under Concurrent Attempts (Partial Behavioral Violation)
+- **Roadmap clause violated**: `roadmap.md` L151 (`Worker resource protection` -> `Technical tip`): `"fail offending processes without crashing the worker"`.
+- **Ground truth**: `watch_worker_resource_reserves` (`src/cocoonet/_worker_resources.py` L271–L333) samples host-wide RAM and disk headroom inside one independent polling loop per attempt via `supervise_attempt_resources` (`src/cocoonet/_worker_control.py` L520–L587).
+  - For a single attempt, reserve exhaustion terminates that attempt without crashing the worker (compliant).
+  - For multiple concurrent attempts, the watchdog performs no per-process memory/disk attribution, so one host-wide reserve breach triggers every running attempt's watchdog simultaneously and kills all active attempts rather than only the offending process.
+
+### 1.4 `WorkerControl` Scope Attribution & Discarded `ENOSPC` In-Memory Fallback (Responsibility / Wording Mismatch)
+- **Roadmap clauses deviated from**:
+  - `roadmap.md` L141 (`### Technical route`): `"Independent asynchronous WorkerControl enforces dynamic reserve-based CPU, RAM, and disk protection, marks reserve-exhausted attempts ATTEMPT_FAILED, applies cooperative stops with grace-period termination, and writes worker-wide lifecycle/system-error logs under sys_logs/."`
+  - `roadmap.md` L152 (`Responsive control` -> `Intention`): `WorkerControl` — `"keeping lifecycle inspection, cooperative stops, and system logging responsive."`
+  - `roadmap.md` L147 (`Worker storage and reserve prerequisites` -> `Technical tip`): `"Route worker-wide system logs to sys_logs/ (with an ENOSPC stderr/in-memory fallback)"`.
+- **Ground truth**:
+  - `WorkerControl` (`src/cocoonet/_worker_control.py` L35–L403) owns only cooperative-stop state (`stop_disposition`, `request_stop`, `acknowledge_stop`, `invoke_boundary`, `apply_pending_stop`, `wait_for_stop_request`, `apply_stop_after_grace`, `invoke_until_stop`, `invoke_session_request`, `log_observed_stop`). It exposes no broader attempt/worker lifecycle inspection beyond `stop_disposition`. Dynamic reserve enforcement and lifecycle/exhaustion logging live in module-level functions (`supervise_attempt_resources` L520, `run_supervised_attempt` L590, `run_worker_attempt` L650, `run_worker_session_attempt` L745, `log_worker_attempt_lifecycle` L463, `log_worker_resource_exhaustion` L406), while marking reserve-exhausted attempts `ATTEMPT_FAILED` lives in `run_worker_evaluation_attempt` (`src/cocoonet/_worker_evaluation.py` L193–L201).
+  - `append_worker_log` (`src/cocoonet/_storage/logging.py` L834–L896) implements both `sys.stderr` output and returning the encoded `bytes` on `ENOSPC`, satisfying Unit 1 itself; however, `run_worker_evaluation_attempt` (`src/cocoonet/_worker_evaluation.py` L155, L174, L194, L204) ignores the returned `bytes | None`, so no in-memory retention occurs inside the attempt runner on disk exhaustion.
+
+### 1.5 Minor Internal Docstring Drift (Non-Violating)
+- `src/cocoonet/_execution_worker.py` L160 (`serve_execution_session` docstring `Notes`) still states `"Handler exceptions propagate to the caller."`, whereas `handle_execution_message` (L106–L109) catches handler `Exception` instances and returns bounded data-only error replies, which **does** comply with `roadmap.md` L141 and L150.
+
+---
+
+## 2. Unit-by-Unit Compliance Summary
+
+### Unit 1: `Worker storage and reserve prerequisites` (`roadmap.md` L147) — Compliant
+- `worker_trusted_model_path` (`src/cocoonet/_storage/paths.py` L976), `WorkerStorageLayout.sys_logs` (`src/cocoonet/_storage/paths.py` L565–L582), `append_worker_log` (`src/cocoonet/_storage/logging.py` L834–L896), and `validate_worker_configuration` (`src/cocoonet/configuration.py` L160–L232) all exist and implement isolated `.dill` helpers, `sys_logs/` routing with `ENOSPC` stderr + returned-bytes fallback, and `1.0 <= memory_reserve_pct <= 100.0`.
+
+### Unit 2: `Execution boundary` (`roadmap.md` L148) — Compliant (with Note 1.2)
+- `ExecutionTrustMode` (`_contracts/execution.py` L74), `BoundaryPolicy` (`_contracts/execution.py` L96), `ModelExecutionBoundary` (`_contracts/execution.py` L176), `LocalSubprocessBoundary` (`_local_boundary.py` L268–L522), `ensure_docker_runtime_ready` (`_oci.py` L891–L974), and `OCIContainerBackend` (`_oci.py` L1838–L2105) all exist.
+- `LocalSubprocessBoundary` enforces `private`-only mode, Windows Job Object / POSIX process-group cleanup, ephemeral scratch wiping, timeouts, and pre-exited crash classification.
+- `OCIContainerBackend` enforces Docker readiness/image/seccomp preflight, `--read-only`, `--network=none`, default-deny seccomp with `SCMP_ACT_KILL` (`SIGSYS` exit `159`) on network-family sockets, GPU pass-through when configured, non-executable JSON+buffer IPC (`_execution_codec.py`), and required scratch/shm caps (with `cpu_limit`, `memory_bytes`, `pids_limit` optional — see 1.2).
+
+### Unit 3: `Framework data access` (`roadmap.md` L149) — Compliant (with Naming Drift 1.1)
+- `iter_execution_feature_chunks` (`_execution_data.py` L326), `prepare_execution_inputs` (`_execution_data.py` L601), `prepare_execution_fold_populations` (`_execution_data.py` L694), `validate_regression_execution_outputs` (L819), `validate_classification_execution_outputs` (L870), and `classify_execution_failure` (L932) satisfy path containment, inline Parquet `sample_id` matching with optional `shape` reshaping, `.npy`/`.npz` loading with `allow_pickle=False`, root-matching `random.Random` training-only shuffle, lazy byte-bounded chunking without materializing train and test together, `float64` regression / `ScalarLabel` classification targets, and fault classification (`FIT_PREDICTION` vs. `ATTEMPT_FAILED`).
+
+### Unit 4: `Isolated invocation` (`roadmap.md` L150) — Compliant
+- `load_model_in_boundary` (`_execution_worker.py` L460), `begin_staged_buffer` (L542), `append_staged_buffer_chunk` (L601), `fit_model_in_boundary` (L691), and `predict_model_in_boundary` (L753) all exist and satisfy host-free deserialization, exact `private` family-to-extension dispatch (`.pt`, `.joblib`, `.pkl`, `.dill`, no fallback), strict `declarative` rejection of executable payloads, bounded data-only error replies (`handle_execution_message` L106–L109), pre-allocated contiguous `bytearray` staged buffers with inline fast path, test exclusion from fit, and unconditional release of staged buffers and fitted fold state in `finally:` blocks (plus staged upload support for oversized model files via `invoke_trusted_worker_model_load` `_execution_data.py` L1926–L2045).
+
+### Unit 5: `Worker resource protection` (`roadmap.md` L151) — Partially Compliant (See 1.2 and 1.3)
+- `WorkerResourceMonitor` (`_worker_resources.py` L162–L217) and `enforce_worker_resource_limits` (`_worker_resources.py` L336–L380) dynamically compute headroom by reserved totals (`>= 1%` RAM/disk reserves) rather than static `N - 1`, and report CPU errors only on insufficient CPUs or affinity-query failure.
+- Partial compliance due to 1.2 (optional/unwired Docker memory/PID caps; no local subprocess OS CPU/RAM/scratch caps) and 1.3 (host-wide per-attempt watchdog kills all concurrent attempts instead of isolating an offending process).
+
+### Unit 6: `Responsive control` (`roadmap.md` L152) — Compliant (with Attribution Note 1.4)
+- `WorkerControl` (`_worker_control.py` L35–L403) and the control functions in `_worker_control.py` keep supervision non-blocking, apply cooperative stops between invocations and after grace periods with boundary close so `StopStatus` transitions to `OBSERVED`, and route worker-wide lifecycle/system-error events strictly to `sys_logs/worker_system_running.log` and `worker_system_error.log`.
+
+### Unit 7: `Worker attempt runner` (`roadmap.md` L153) — Compliant (with Note 1.4 on `ENOSPC` return value)
+- `run_worker_evaluation_attempt` (`_worker_evaluation.py` L110–L221), `run_worker_session_attempt` (`_worker_control.py` L745–L830), and `log_execution_failure` (`_execution_data.py` L1073–L1129) run attempts through the session supervisor, log confirmed faults into `bundle.staging/logs/worker_error.log` with attempt and fold context, transition `execution_state.csv` to `ATTEMPT_FAILED` on confirmed boundary crashes (even if diagnostic logging fails) and watchdog reserve exhaustion (with `ENOSPC` fallback) without mid-attempt respawn, record confirmed sandbox violations as `FIT_PREDICTION` without changing attempt status, treat plain timeouts as unclassified, and keep boundary cleanup and CPU reservation ownership in the session supervisor.
