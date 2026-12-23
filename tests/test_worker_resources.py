@@ -203,6 +203,50 @@ def test_watch_worker_resource_reserves_returns_when_attempt_already_finished() 
     asyncio.run(exercise())
 
 
+def test_enforce_worker_resource_limits_serializes_shutdowns(tmp_path: Path) -> None:
+    """Close one attempt at a time while worker-wide pressure persists."""
+    monitor = _worker_resources.WorkerResourceMonitor(
+        disk_path=tmp_path, memory_reserve_pct=100.0, disk_reserve_pct=100.0
+    )
+
+    async def exercise() -> None:
+        """Hold the first shutdown open while a second attempt observes pressure."""
+        first_closing = asyncio.Event()
+        release_first = asyncio.Event()
+        first_closed = asyncio.Event()
+
+        async def close_first() -> None:
+            """Keep the first shutdown in progress until the test releases it."""
+            first_closing.set()
+            await release_first.wait()
+            first_closed.set()
+
+        async def close_second() -> None:
+            """Require the earlier shutdown to have completed."""
+            assert first_closed.is_set()
+
+        async with asyncio.TaskGroup() as tasks:
+            first = tasks.create_task(
+                _worker_resources.enforce_worker_resource_limits(
+                    monitor, asyncio.Event(), close_first, poll_interval_s=60.0
+                )
+            )
+            await first_closing.wait()
+            second = tasks.create_task(
+                _worker_resources.enforce_worker_resource_limits(
+                    monitor, asyncio.Event(), close_second, poll_interval_s=60.0
+                )
+            )
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(asyncio.shield(second), timeout=0.25)
+            release_first.set()
+
+        assert first.result() == ("memory", "disk")
+        assert second.result() == ("memory", "disk")
+
+    asyncio.run(asyncio.wait_for(exercise(), timeout=5.0))
+
+
 def test_reserve_worker_attempt_cpus_counts_earlier_reservations() -> None:
     """Expose pending reservations to later requests and preserve the map on rejection."""
     first = AttemptId("first")

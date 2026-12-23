@@ -2,7 +2,7 @@
 
 import asyncio
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from fractions import Fraction
 from math import ceil, isfinite
 from os import cpu_count
@@ -175,6 +175,8 @@ class WorkerResourceMonitor:
     -----
     Construction stores the configuration. Sampling reads live resources
     and delegates reserve validation to the measurement functions.
+    Share one monitor across attempts on the worker supervisor's event loop
+    so reserve-triggered shutdowns are serialized.
 
     Node usage scope: Worker - Owns settings for worker resource observations.
     """
@@ -182,6 +184,7 @@ class WorkerResourceMonitor:
     disk_path: Path
     memory_reserve_pct: float
     disk_reserve_pct: float
+    _reserve_shutdown_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False, compare=False)
 
     def sample(self) -> tuple[int, tuple[int, int, int], tuple[int, int, int]]:
         """Collect fresh CPU, RAM, and disk measurements.
@@ -371,13 +374,33 @@ async def enforce_worker_resource_limits(
     -----
     Measurement and shutdown errors propagate to the supervisor. The
     supplied shutdown operation owns synchronization with boundary calls.
+    Each shutdown decision uses a fresh observation after any earlier reserve
+    shutdown on the same monitor. The observation describes worker-wide
+    pressure and cannot identify its source.
 
     Node usage scope: Worker - Acts on exhausted worker reserves for one attempt.
     """
-    exhausted = await watch_worker_resource_reserves(monitor, finished, poll_interval_s=poll_interval_s)
-    if exhausted:
-        await stop_attempt()
-    return exhausted
+    while True:
+        exhausted = await watch_worker_resource_reserves(monitor, finished, poll_interval_s=poll_interval_s)
+        if not exhausted:
+            return ()
+
+        # Recheck after earlier cleanup because it may have restored either reserve.
+        async with monitor._reserve_shutdown_lock:
+            if finished.is_set():
+                return ()
+            _, memory, disk = await asyncio.to_thread(monitor.sample)
+            if finished.is_set():
+                return ()
+
+            current: list[Literal["memory", "disk"]] = []
+            if memory[2] == 0:
+                current.append("memory")
+            if disk[2] == 0:
+                current.append("disk")
+            if current:
+                await stop_attempt()
+                return tuple(current)
 
 
 def calculate_oci_attempt_memory_budget(
