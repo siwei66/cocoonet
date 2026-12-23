@@ -1,6 +1,7 @@
 # Cocoonet public APIs and persistence layouts
 
-FOR AGENTS: DO NOT MODIFY THIS FILE WITHOUT EXPLICIT USER APPROVAL. DO NOT AUTOMATICALLY APPROVE THE MODIFICATION OF THIS FILE.
+FOR AGENTS: DO NOT MODIFY THIS FILE WITHOUT EXPLICIT USER APPROVAL. DO NOT
+AUTOMATICALLY APPROVE THE MODIFICATION OF THIS FILE.
 
 
 
@@ -8,7 +9,9 @@ FOR AGENTS: DO NOT MODIFY THIS FILE WITHOUT EXPLICIT USER APPROVAL. DO NOT AUTOM
 
 ### 1.1 Declaration set
 
-The declarations below are typed API excerpts rather than standalone executable modules. Referenced record, enum, path, typing, and pandas names use their audited runtime definitions; imports are for interpretation only.
+The declarations below are typed API excerpts rather than standalone executable
+modules. Referenced record, enum, path, typing, and pandas names use their
+audited runtime definitions; imports are for interpretation only.
 
 ```python
 from dataclasses import dataclass
@@ -173,10 +176,12 @@ class PartitionSchedule:
 
 #### Sample data storage notes
 
-Every inline sample must have exactly len(schema.feature_columns) feature values.
-When shape is configured, product(shape) must equal len(schema.feature_columns).
+Every inline sample must have exactly len(schema.feature_columns) feature
+values. When shape is configured, product(shape) must equal
+len(schema.feature_columns).
 
-- Dataset configuration table layout for tabular X stored in configuration table directly i.e. `DatasetInputKind="inline"`:
+- Dataset configuration table layout for tabular X stored in configuration table
+  directly i.e. `DatasetInputKind="inline"`:
 
 | Column order | Column | dtype |
 | --- | --- | --- |
@@ -189,7 +194,8 @@ When shape is configured, product(shape) must equal len(schema.feature_columns).
 | ... | ... | ... |
 | n+5 | `xn` | float |
 
-- Dataset configuration table layout for tensor X stored in configuration table directly i.e. `DatasetInputKind="file"`:
+- Dataset configuration table layout for tensor X stored in configuration table
+  directly i.e. `DatasetInputKind="file"`:
 
 | Column order | Column | dtype |
 | --- | --- | --- |
@@ -200,15 +206,22 @@ When shape is configured, product(shape) must equal len(schema.feature_columns).
 | 5 | `test_mask` | int |
 | 6 | `path` | str |
 
-`path` contains one nonempty path to a NumPy `.npy` or `.npz` file per sample.
-A `.npy` path is unique across rows and its array is the sample.
-A `.npz` path may occur in multiple rows. Each row's `sample_label` must match an array key in that archive, and the selected array is the sample.
+`path` contains one nonempty path to a NumPy `.npy` or `.npz` file per sample. A
+`.npy` path is unique across rows and its array is the sample. A `.npz` path may
+occur in multiple rows. Each row's `sample_label` must match an array key in
+that archive, and the selected array is the sample.
 
 #### Partition configuration notes
 
-`training_sample_mask` and `testing_sample_mask` are positive sample masks with shape (samples, folds) for sample selection in the folds of data splitting.
-All folds share the one set of sample IDs with fixed order. Use exactly the same sample order as in the dataset configuration table i.e. the order of tuple[SampleRecord, ...] of `DatasetConfiguration.records`.
-Shuffle is applied on worker nodes only when consuming the training samples identified from `training_sample_mask`, using `random_state` to make the shuffling deterministic. Testing samples identified from `testing_sample_mask` preserve the saved dataset order.
+`training_sample_mask` and `testing_sample_mask` are positive sample masks with
+shape (samples, folds) for sample selection in the folds of data splitting. All
+folds share the one set of sample IDs with fixed order. Use exactly the same
+sample order as in the dataset configuration table i.e. the order of
+tuple[SampleRecord, ...] of `DatasetConfiguration.records`. Shuffle is applied
+on worker nodes only when consuming the training samples identified from
+`training_sample_mask`, using `random_state` to make the shuffling
+deterministic. Testing samples identified from `testing_sample_mask` preserve
+the saved dataset order.
 
 
 ### 1.2 Root node evaluation task
@@ -567,7 +580,14 @@ Each file is present only while its corresponding configuration is set.
     worker_system_error.log
 ```
 
-`sys_logs/worker_system_running.log` records only worker-wide system lifecycle events (such as starting, finishing, or stopping an attempt), and `sys_logs/worker_system_error.log` records only worker-wide system errors (such as worker-wide resource exhaustion). Attempt-scoped modeling and model-evaluation running and error events are recorded only in `results/parent_<parent_id>/attempt_results/model_<model_id>/logs/worker_running.log` and `worker_error.log`.
+`sys_logs/worker_system_running.log` records only worker-wide system lifecycle
+events (such as starting, finishing, or stopping an attempt), and
+`sys_logs/worker_system_error.log` records only worker-wide system errors (such
+as worker-wide resource exhaustion). Attempt-scoped modeling and
+model-evaluation running and error events are recorded only in
+<code>results/parent_&lt;parent_id&gt;/<!--
+-->attempt_results/model_&lt;model_id&gt;/logs/worker_running.log</code>
+and `worker_error.log`.
 
 Worker default location: `<worker_service_console_work_dir>/cocoonet/`.
 
@@ -634,9 +654,10 @@ Worker default location: `<worker_service_console_work_dir>/cocoonet/`.
 | `execution_state.csv` | `parent_id,worker_id,model_label,model_id,attempt_id,attempt_status` |
 | `transfer_manifest.csv` | `dataset_id,original_dataset_sha256,artifact_reference,artifact_size_bytes,artifact_sha256` |
 
-CSV representation: UTF-8 without BOM, comma delimiter, CSV quoting, LF line endings;
-undefined fields are empty. Metadata collections occupy hierarchical `field` keys
-with explicit counts and zero-based indices. Model paths are owner-relative logical paths.
+CSV representation: UTF-8 without BOM, comma delimiter, CSV quoting, LF line
+endings; undefined fields are empty. Metadata collections occupy hierarchical
+`field` keys with explicit counts and zero-based indices. Model paths are
+owner-relative logical paths.
 
 Each manifest row describes one prepared transfer file. `artifact_reference` is
 relative to `dataset_for_transfer/`. `artifact_sha256` is the SHA-256 of that
@@ -734,10 +755,10 @@ Each result file contains one data table. Parquet result files store their
 metadata as UTF-8 key-value pairs in the file metadata. Result CSV files use the
 CSV representation in §2.5.1. Metadata for each result CSV is stored in
 `attempt_metadata.parquet` file metadata under keys of the form
-`csv/<filename>/<field>`.
-Common metadata fields include `creation_datetime`, `parent_id`, `attempt_id`,
-`model_id`, `model_label`, and `worker_id`, with applicable dataset, partition, fold,
-artifact, schema, integrity, and ordered class-to-column associations.
+`csv/<filename>/<field>`. Common metadata fields include `creation_datetime`,
+`parent_id`, `attempt_id`, `model_id`, `model_label`, and `worker_id`, with
+applicable dataset, partition, fold, artifact, schema, integrity, and ordered
+class-to-column associations.
 
 In the following column layouts, `<class>_*` denotes a column group in the exact
 class order recorded in the corresponding file metadata.
@@ -757,8 +778,8 @@ class order recorded in the corresponding file metadata.
 | `failures.csv` | Failure provenance and applicable value-level failure associations; exact data schema deferred. |
 
 Classification performance row order: class rows in metadata order, then
-`micro-average`, then `macro-average`. Aggregate confusion-count cells contain `NA`.
-Regression performance contains one data row.
+`micro-average`, then `macro-average`. Aggregate confusion-count cells contain
+`NA`. Regression performance contains one data row.
 
 | Scientific value | Parquet value | CSV field |
 | --- | --- | --- |
@@ -796,13 +817,14 @@ micro_accuracy = number_of_correct_predicted_class_labels / N
 macro_accuracy = (1/C) * sum_c accuracy_c
 ```
 
-These are three distinct accuracy scopes.
-Undefined results remain `NaN`; macro aggregation does not skip undefined class values.
+These are three distinct accuracy scopes. Undefined results remain `NaN`; macro
+aggregation does not skip undefined class values.
 
 #### 3.1.2 Classification probability residuals and z-scores
 
-For evaluated sample `i` and class `c`, let `q_{i,c}` be its predicted probability
-and `t_{i,c}` its one-hot true-class indicator. Class order is fixed and aligned.
+For evaluated sample `i` and class `c`, let `q_{i,c}` be its predicted
+probability and `t_{i,c}` its one-hot true-class indicator. Class order is fixed
+and aligned.
 
 ```text
 r_{i,c} = t_{i,c} - q_{i,c}
@@ -811,9 +833,10 @@ sigma_c = sqrt((1/N) * sum_{i=1}^N (r_{i,c} - mu_c)^2)
 z_{i,c} = (r_{i,c} - mu_c) / sigma_c
 ```
 
-Z-scores are computed across evaluated samples separately for each class, with population standard deviation (`ddof=0`).
-A zero standard deviation produces `NaN`.
-Insufficient valid values or a resulting zero standard deviation produce `NaN`.
+Z-scores are computed across evaluated samples separately for each class, with
+population standard deviation (`ddof=0`). A zero standard deviation produces
+`NaN`. Insufficient valid values or a resulting zero standard deviation produce
+`NaN`.
 
 #### 3.1.3 Sample-level classification residual summaries
 
@@ -849,12 +872,12 @@ S = (1/(N-1)) * sum_{j=1}^N (r_j - r_bar) * (r_j - r_bar)^T
 d_M(r_i) = sqrt((r_i - r_bar)^T * S^+ * (r_i - r_bar))
 ```
 
-`S` is sample covariance (`ddof=1`), and `S^+` is the Moore–Penrose pseudoinverse.
-Singular covariance alone is not a failure.
-When `N < 2`, all distances are `NaN`.
-A sample with any `NaN` residual receives `NaN` distance.
+`S` is sample covariance (`ddof=1`), and `S^+` is the Moore–Penrose
+pseudoinverse. Singular covariance alone is not a failure. When `N < 2`, all
+distances are `NaN`. A sample with any `NaN` residual receives `NaN` distance.
 Fewer than two remaining complete vectors produce `NaN` for every distance.
-Covariance or pseudoinverse computation failure makes all distances computationally unavailable, with failure provenance.
+Covariance or pseudoinverse computation failure makes all distances
+computationally unavailable, with failure provenance.
 
 #### 3.1.6 Optional generalized Cook-like sample influence
 
@@ -874,15 +897,16 @@ MSE_{f,c} = sum_{j in V_f} (t_{j,c} - q_{f,j,c})^2 / |V_f|
 D_{f,i,c} = sum_{j in V_f} (q_{f,j,c} - q_{f,-i,j,c})^2 / (p * MSE_{f,c})
 ```
 
-For single-target regression, with true held-out target `y_j`, baseline prediction
-`y_hat_{f,j}`, and removal prediction `y_hat_{f,-i,j}`:
+For single-target regression, with true held-out target `y_j`, baseline
+prediction `y_hat_{f,j}`, and removal prediction `y_hat_{f,-i,j}`:
 
 ```text
 MSE_f = sum_{j in V_f} (y_j - y_hat_{f,j})^2 / |V_f|
 D_{f,i} = sum_{j in V_f} (y_hat_{f,j} - y_hat_{f,-i,j})^2 / (p * MSE_f)
 ```
 
-The baseline MSE is against truth and remains fixed for the fold. Aggregation is:
+The baseline MSE is against truth and remains fixed for the fold. Aggregation
+is:
 
 ```text
 M_i = sum_{f in F_i} |V_f|
@@ -890,7 +914,11 @@ D_bar_{i,c} = sum_{f in F_i} D_{f,i,c} / M_i
 D_bar_i = sum_{f in F_i} D_{f,i} / M_i
 ```
 
-`M_i` counts every held-out prediction comparison, including zero changes and repeated comparisons. It is not the fold count or training size minus one; fold-specific MSE is not replaced by pooled MSE. A sample never used in training has no influence metric, rather than an observed zero. A held-out sample has no removal evaluation in that fold.
+`M_i` counts every held-out prediction comparison, including zero changes and
+repeated comparisons. It is not the fold count or training size minus one;
+fold-specific MSE is not replaced by pooled MSE. A sample never used in training
+has no influence metric, rather than an observed zero. A held-out sample has no
+removal evaluation in that fold.
 
 
 ### 3.2 External dependency methods
@@ -910,4 +938,6 @@ D_bar_i = sum_{f in F_i} D_{f,i} / M_i
 | Moore–Penrose pseudoinverse | `numpy.linalg.pinv(covariance)` |
 | Centered Mahalanobis distance | `scipy.spatial.distance.mahalanobis(r_i, mean_residual, inverse_covariance)` |
 
-Here `R` has shape `(samples, classes)` and contains signed probability residuals; `r_i` is one row. These expressions describe its default propagation path.
+Here `R` has shape `(samples, classes)` and contains signed probability
+residuals; `r_i` is one row. These expressions describe its default propagation
+path.

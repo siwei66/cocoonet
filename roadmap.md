@@ -28,11 +28,21 @@
 
 ### Intention
 
-Establish a shared vocabulary for dataset, sample, model, parent, attempt, prediction, report, failure, and runtime observations before their producers and consumers diverge. Configuration, scientific outcomes, operational progress, and worker availability remain distinct. This foundation is recorded as implemented and verified in the existing development documents.
+Establish a shared vocabulary for dataset, sample, model, parent, attempt,
+prediction, report, failure, and runtime observations before their producers and
+consumers diverge. Configuration, scientific outcomes, operational progress, and
+worker availability remain distinct. This foundation is recorded as implemented
+and verified in the existing development documents.
 
 ### Technical route
 
-Small immutable records and pure validators represent identity scopes, exact sample/class alignment, fixed parent inputs, and failure provenance. Scientific value meaning follows the value and its failure associations, while evaluation outcome is derived from the complete result. Runtime records describe observations rather than performing scheduling or establishing acceptance. Compatibility is decided from plain release metadata. Internal record layouts and validation mechanics are documented in their audited source.
+Small immutable records and pure validators represent identity scopes, exact
+sample/class alignment, fixed parent inputs, and failure provenance. Scientific
+value meaning follows the value and its failure associations, while evaluation
+outcome is derived from the complete result. Runtime records describe
+observations rather than performing scheduling or establishing acceptance.
+Compatibility is decided from plain release metadata. Internal record layouts
+and validation mechanics are documented in their audited source.
 
 ### Unit component map
 
@@ -54,11 +64,22 @@ Small immutable records and pure validators represent identity scopes, exact sam
 
 ### Intention
 
-Establish visible managed storage, user-source ownership, safe fresh preparation, and reliable publication before configuration or execution can create persistent artifacts. Existing development records mark this foundation implemented and verified. State files support inspection; complete final result bundles remain the evidence of scientific completion.
+Establish visible managed storage, user-source ownership, safe fresh
+preparation, and reliable publication before configuration or execution can
+create persistent artifacts. Existing development records mark this foundation
+implemented and verified. State files support inspection; complete final result
+bundles remain the evidence of scientific completion.
 
 ### Technical route
 
-Canonical physical paths provide the boundary for protected locations and bidirectional source ownership checks. Semantic path builders locate the contracted root and worker layouts. Focused file and directory publication operations distinguish complete artifacts from staging. Deterministic CSV codecs and serialized asynchronous writers preserve metadata and attempt-row identity; structured logs retain operational context. Existing-directory opening is separate from fresh preparation, and domain schemas remain with their producing phases.
+Canonical physical paths provide the boundary for protected locations and
+bidirectional source ownership checks. Semantic path builders locate the
+contracted root and worker layouts. Focused file and directory publication
+operations distinguish complete artifacts from staging. Deterministic CSV codecs
+and serialized asynchronous writers preserve metadata and attempt-row identity;
+structured logs retain operational context. Existing-directory opening is
+separate from fresh preparation, and domain schemas remain with their producing
+phases.
 
 ### Unit component map
 
@@ -83,11 +104,31 @@ Canonical physical paths provide the boundary for protected locations and bidire
 
 ### Intention
 
-Provide reusable prospective root configuration without starting an evaluation. Incomplete configuration, ordered model and worker registries, safe fresh initialization, and read-only inspection form the public foundation. Model-evaluation edits and worker-only edits have different effects on parent reuse. Explicit configuration and progress cloning provide independently owned destinations, while ambiguous generic copying is rejected. The package root exposes only the primary task entry point and version inspection; optional output-record imports are isolated in `cocoonet.types` and are not required by ordinary task workflows.
+Provide reusable prospective root configuration without starting an evaluation.
+Incomplete configuration, ordered model and worker registries, safe fresh
+initialization, and read-only inspection form the public foundation.
+Model-evaluation edits and worker-only edits have different effects on parent
+reuse. Explicit configuration and progress cloning provide independently owned
+destinations, while ambiguous generic copying is rejected. The package root
+exposes only the primary task entry point and version inspection; optional
+output-record imports are isolated in `cocoonet.types` and are not required by
+ordinary task workflows.
 
 ### Technical route
 
-Configuration records and pure lifecycle helpers precede the mutable configuration interface. Existing storage preparation supplies its filesystem boundary. Model inputs remain opaque candidates or canonical file references until isolated adapters are available. Validation and staging precede bounded registry commits, and inspection derives detached presentations. Worker registration describes configuration rather than runtime readiness. Generic copying fails explicitly. Configuration cloning prepares fresh storage, retains prospective configuration, and resets lifecycle progress. Progress cloning copies an inactive managed work directory and its lifecycle state into an independent destination, rebasing managed path references while retaining user-owned dataset references. Public release keeps the package root minimal. `EvaluationTask` owns record construction, while `cocoonet.types` provides an optional stable import path for output-record annotation and inspection.
+Configuration records and pure lifecycle helpers precede the mutable
+configuration interface. Existing storage preparation supplies its filesystem
+boundary. Model inputs remain opaque candidates or canonical file references
+until isolated adapters are available. Validation and staging precede bounded
+registry commits, and inspection derives detached presentations. Worker
+registration describes configuration rather than runtime readiness. Generic
+copying fails explicitly. Configuration cloning prepares fresh storage, retains
+prospective configuration, and resets lifecycle progress. Progress cloning
+copies an inactive managed work directory and its lifecycle state into an
+independent destination, rebasing managed path references while retaining
+user-owned dataset references. Public release keeps the package root minimal.
+`EvaluationTask` owns record construction, while `cocoonet.types` provides an
+optional stable import path for output-record annotation and inspection.
 
 ### Unit component map
 
@@ -113,11 +154,34 @@ Configuration records and pure lifecycle helpers precede the mutable configurati
 
 ### Intention
 
-Load and validate one active dataset, then realize or load one authoritative partition schedule for it. Inline features, reconstructible tensors, and file-backed samples share sample identity, labels, grouping, and independent training/testing eligibility. User-owned sources remain outside managed root storage, and every model of a parent shares the same saved memberships.
+Load and validate one active dataset, then realize or load one authoritative
+partition schedule for it. Inline features, reconstructible tensors, and
+file-backed samples share sample identity, labels, grouping, and independent
+training/testing eligibility. User-owned sources remain outside managed root
+storage, and every model of a parent shares the same saved memberships.
 
 ### Technical route
 
-Source adapters standardize supported tables one source at a time and preserve exact sample associations through reference generation. Root-side partition preparation either realizes configured splitting or validates an existing artifact. Build separate training and testing eligibility pools before allocating folds. Keep groups together in grouped methods, enforce group separation in every saved fold, and require every eligible class on both sides of stratified folds. If greedy stratified grouped allocation fails, attempt exact reassignment only when the full search fits the user-configured assignment limit. A limit of zero disables exact reassignment. Transfer preparation produces reusable compressed or sharded representations from stored source sizes, with metadata-based cross-execution reuse. Each dataset uses one input kind. Validate the configured dataset-wide shape against every file-backed sample before accepting the dataset. Every realized or loaded fold must contain at least two training samples and at least one testing sample. Dataset-reference metadata and realized partition persistence are prospective-configuration artifacts carried by configuration cloning; files under `dataset_for_transfer/` are ignored and regenerated from the retained original dataset sources when transfer preparation is next required. Dataset identity metadata is retained for validation before and after every later synchronization; a mismatch is dataset drift rather than reusable preparation.
+Source adapters standardize supported tables one source at a time and preserve
+exact sample associations through reference generation. Root-side partition
+preparation either realizes configured splitting or validates an existing
+artifact. Build separate training and testing eligibility pools before
+allocating folds. Keep groups together in grouped methods, enforce group
+separation in every saved fold, and require every eligible class on both sides
+of stratified folds. If greedy stratified grouped allocation fails, attempt
+exact reassignment only when the full search fits the user-configured assignment
+limit. A limit of zero disables exact reassignment. Transfer preparation
+produces reusable compressed or sharded representations from stored source
+sizes, with metadata-based cross-execution reuse. Each dataset uses one input
+kind. Validate the configured dataset-wide shape against every file-backed
+sample before accepting the dataset. Every realized or loaded fold must contain
+at least two training samples and at least one testing sample. Dataset-reference
+metadata and realized partition persistence are prospective-configuration
+artifacts carried by configuration cloning; files under `dataset_for_transfer/`
+are ignored and regenerated from the retained original dataset sources when
+transfer preparation is next required. Dataset identity metadata is retained for
+validation before and after every later synchronization; a mismatch is dataset
+drift rather than reusable preparation.
 
 ### Unit component map
 
@@ -134,11 +198,44 @@ Source adapters standardize supported tables one source at a time and preserve e
 
 ### Intention
 
-Establish an internal worker-side boundary that contains executable loading, reconstruction, and model operations while keeping asynchronous worker supervision responsive and protecting host resources through enforced OCI attempt budgets and worker-wide reserve supervision. A worker-owned immutable trust policy separates `private` mode (root-local and private online workers with trusted custom-model deserialization) from `declarative` mode (public online workers admitting only declarative specifications and non-executable model data). Phase 5 introduces no public APIs, and the coordinator remains outside model execution.
+Establish an internal worker-side boundary that contains executable loading,
+reconstruction, and model operations while keeping asynchronous worker
+supervision responsive and protecting host resources through enforced OCI
+attempt budgets and worker-wide reserve supervision. A worker-owned immutable
+trust policy separates `private` mode (root-local and private online workers
+with trusted custom-model deserialization) from `declarative` mode (public
+online workers admitting only declarative specifications and non-executable
+model data). Phase 5 introduces no public APIs, and the coordinator remains
+outside model execution.
 
 ### Technical route
 
-A pluggable backend protocol separates trusted private execution from sandboxed execution: `LocalSubprocessBoundary` serves trusted `private` root-local and opt-in private workers in an isolated local Python subprocess sharing the host environment with recursive process-tree cleanup and ephemeral scratch wiping, while `OCIContainerBackend` serves `declarative` (and opt-in sandboxed) workers in Docker OCI containers and fails closed whenever Docker prerequisites or approved seccomp/image checks are unavailable. Inside the Docker boundary, access is limited to read-only runtime and system libraries (plus GPU devices for non-CPU workers) and a wiped ephemeral scratch/shared-memory area with size caps, denying user files, managed storage, and all networking including loopback via `SCMP_ACT_KILL` on network-family sockets. Before OCI launch, admission reserves the CPU quota and a RAM budget from current worker headroom after accounting for outstanding attempt commitments. Docker applies the admitted CPU and RAM caps and the configured PID cap. Each attempt reuses one boundary across folds with startup/handshake and optional invocation timeouts; ordinary handler exceptions return bounded data-only error replies so the session survives independent folds, while confirmed boundary crashes transition the attempt to `ATTEMPT_FAILED` without mid-attempt respawn. Models remain behind plain handles over a non-executable JSON-and-buffer IPC codec forbidding `pickle` or `dill` on boundary-to-host replies. Host-side data access resolves containment-checked paths, applies configured inline tensor reshaping, honors `shuffle` using the root's deterministic `random.Random` order for training only, and preserves testing order. Independent asynchronous `WorkerControl` enforces dynamic reserve-based CPU, RAM, and disk protection, marks reserve-exhausted attempts `ATTEMPT_FAILED`, applies cooperative stops with grace-period termination, and writes worker-wide lifecycle/system-error logs under `sys_logs/`.
+A pluggable backend protocol separates trusted private execution from sandboxed
+execution: `LocalSubprocessBoundary` serves trusted `private` root-local and
+opt-in private workers in an isolated local Python subprocess sharing the host
+environment with recursive process-tree cleanup and ephemeral scratch wiping,
+while `OCIContainerBackend` serves `declarative` (and opt-in sandboxed) workers
+in Docker OCI containers and fails closed whenever Docker prerequisites or
+approved seccomp/image checks are unavailable. Inside the Docker boundary,
+access is limited to read-only runtime and system libraries (plus GPU devices
+for non-CPU workers) and a wiped ephemeral scratch/shared-memory area with size
+caps, denying user files, managed storage, and all networking including loopback
+via `SCMP_ACT_KILL` on network-family sockets. Before OCI launch, admission
+reserves the CPU quota and a RAM budget from current worker headroom after
+accounting for outstanding attempt commitments. Docker applies the admitted CPU
+and RAM caps and the configured PID cap. Each attempt reuses one boundary across
+folds with startup/handshake and optional invocation timeouts; ordinary handler
+exceptions return bounded data-only error replies so the session survives
+independent folds, while confirmed boundary crashes transition the attempt to
+`ATTEMPT_FAILED` without mid-attempt respawn. Models remain behind plain handles
+over a non-executable JSON-and-buffer IPC codec forbidding `pickle` or `dill` on
+boundary-to-host replies. Host-side data access resolves containment-checked
+paths, applies configured inline tensor reshaping, honors `shuffle` using the
+root's deterministic `random.Random` order for training only, and preserves
+testing order. Independent asynchronous `WorkerControl` enforces dynamic
+reserve-based CPU, RAM, and disk protection, marks reserve-exhausted attempts
+`ATTEMPT_FAILED`, applies cooperative stops with grace-period termination, and
+writes worker-wide lifecycle/system-error logs under `sys_logs/`.
 
 ### Unit component map
 
@@ -156,11 +253,30 @@ A pluggable backend protocol separates trusted private execution from sandboxed 
 
 ### Intention
 
-Support serial model reconstruction, fitting, and prediction for standard scikit-learn and custom scikit-learn-like inputs. The same standardized prediction boundary serves later evaluation and reporting. Trusted `private` local/private-online inputs and isolated `declarative` adapters retain strictly separate scopes, and Phase 20 multi-tenant public-worker service policies do not shape Phase 6 workflows.
+Support serial model reconstruction, fitting, and prediction for standard
+scikit-learn and custom scikit-learn-like inputs. The same standardized
+prediction boundary serves later evaluation and reporting. Trusted `private`
+local/private-online inputs and isolated `declarative` adapters retain strictly
+separate scopes, and Phase 20 multi-tenant public-worker service policies do not
+shape Phase 6 workflows.
 
 ### Technical route
 
-Isolated input loading inside Phase 5's execution boundary dispatches from the complete user-file extension and validates the declared family and task. Standard estimators reconstruct from supported type and parameters; custom candidates receive the required interface validation. Managed serialization selects the family-specific representation independently of user input format, and pristine construction state supports fresh fold models. Under `LocalSubprocessBoundary`, trusted root-local and private workers inherit the host Python environment so user-defined local classes work immediately, whereas containerized or remote workers require matching installed packages and modules; this environment-reproducibility boundary is documented explicitly rather than masked. Self-contained declarative preparation and reconstruction plug into Phase 5's opaque declarative envelope without introducing Phase 20 service, pool, or multi-tenant coupling into trusted `private` paths. Fixed-input capture precedes later parent commitment; deeper dependency prediction and environment repair remain outside this route.
+Isolated input loading inside Phase 5's execution boundary dispatches from the
+complete user-file extension and validates the declared family and task.
+Standard estimators reconstruct from supported type and parameters; custom
+candidates receive the required interface validation. Managed serialization
+selects the family-specific representation independently of user input format,
+and pristine construction state supports fresh fold models. Under
+`LocalSubprocessBoundary`, trusted root-local and private workers inherit the
+host Python environment so user-defined local classes work immediately, whereas
+containerized or remote workers require matching installed packages and modules;
+this environment-reproducibility boundary is documented explicitly rather than
+masked. Self-contained declarative preparation and reconstruction plug into
+Phase 5's opaque declarative envelope without introducing Phase 20 service,
+pool, or multi-tenant coupling into trusted `private` paths. Fixed-input capture
+precedes later parent commitment; deeper dependency prediction and environment
+repair remain outside this route.
 
 ### Unit component map
 
@@ -176,11 +292,27 @@ Isolated input loading inside Phase 5's execution boundary dispatches from the c
 
 ### Intention
 
-Evaluate one complete model attempt over the saved parent schedule and retain its primary held-out predictions. Reconstruction failure and primary-validation failure remain distinct scientific outcomes, and successful independent folds survive later fold failures. Fold computations remain within the attempt rather than becoming distributed tasks.
+Evaluate one complete model attempt over the saved parent schedule and retain
+its primary held-out predictions. Reconstruction failure and primary-validation
+failure remain distinct scientific outcomes, and successful independent folds
+survive later fold failures. Fold computations remain within the attempt rather
+than becoming distributed tasks.
 
 ### Technical route
 
-Initial reconstruction establishes pristine construction state. Each realized fold receives a fresh model, its saved training population, and its unchanged testing population. Standardized predictions and provenance form the validation payload and the later influence baseline. Independent folds continue after scoped model exceptions returned as bounded data-only error replies when construction remains usable, whereas confirmed boundary crashes terminate the attempt operationally as `ATTEMPT_FAILED`. Calling code must not assume a confirmed sandbox violation is reachable under non-sandboxed `LocalSubprocessBoundary`, where nonzero unexpected exits classify as confirmed boundary crashes; confirmed sandbox violations remain specific to sandboxed container backends. Initial reconstruction failure yields a failure-only outcome; incomplete primary validation blocks branches requiring a complete baseline.
+Initial reconstruction establishes pristine construction state. Each realized
+fold receives a fresh model, its saved training population, and its unchanged
+testing population. Standardized predictions and provenance form the validation
+payload and the later influence baseline. Independent folds continue after
+scoped model exceptions returned as bounded data-only error replies when
+construction remains usable, whereas confirmed boundary crashes terminate the
+attempt operationally as `ATTEMPT_FAILED`. Calling code must not assume a
+confirmed sandbox violation is reachable under non-sandboxed
+`LocalSubprocessBoundary`, where nonzero unexpected exits classify as confirmed
+boundary crashes; confirmed sandbox violations remain specific to sandboxed
+container backends. Initial reconstruction failure yields a failure-only
+outcome; incomplete primary validation blocks branches requiring a complete
+baseline.
 
 ### Unit component map
 
@@ -195,11 +327,23 @@ Initial reconstruction establishes pristine construction state. Each realized fo
 
 ### Intention
 
-Produce independent performance, residual, and visualization data from primary-validation results. Reports preserve explicit sample and class identity, actual scientific values, and scoped failures. Standard metrics retain conventional definitions, while agreed project-specific variations remain identifiable in their owning source documentation.
+Produce independent performance, residual, and visualization data from
+primary-validation results. Reports preserve explicit sample and class identity,
+actual scientific values, and scoped failures. Standard metrics retain
+conventional definitions, while agreed project-specific variations remain
+identifiable in their owning source documentation.
 
 ### Technical route
 
-Report producers consume the shared validation evidence rather than retraining models. Classification follows the agreed classwise, micro-average, and macro-average measures and signed probability-residual analysis; regression follows its agreed performance and residual conventions. Shared intermediates support independent report branches. Scientific undefinedness, permitted infinities, computational unavailability, and non-applicability remain distinct. Visualization producers return rendering data. Contracts define the CSV performance and Parquet residual layouts. Audited source documents detailed formulas, edge behavior, and approved missing-value choices.
+Report producers consume the shared validation evidence rather than retraining
+models. Classification follows the agreed classwise, micro-average, and
+macro-average measures and signed probability-residual analysis; regression
+follows its agreed performance and residual conventions. Shared intermediates
+support independent report branches. Scientific undefinedness, permitted
+infinities, computational unavailability, and non-applicability remain distinct.
+Visualization producers return rendering data. Contracts define the CSV
+performance and Parquet residual layouts. Audited source documents detailed
+formulas, edge behavior, and approved missing-value choices.
 
 ### Unit component map
 
@@ -215,11 +359,22 @@ Report producers consume the shared validation evidence rather than retraining m
 
 ### Intention
 
-Describe the normalized effect of removing a training sample on held-out predictions. Influence is optional within a complete attempt and depends on successful primary validation, while remaining independent of ordinary report computation afterward. Only folds in which the sample trains contribute to that sample's influence.
+Describe the normalized effect of removing a training sample on held-out
+predictions. Influence is optional within a complete attempt and depends on
+successful primary validation, while remaining independent of ordinary report
+computation afterward. Only folds in which the sample trains contribute to that
+sample's influence.
 
 ### Technical route
 
-Fresh removal models reuse the parent's schedule and the stored primary predictions as a fixed baseline. Class-specific probability comparisons and single-target regression comparisons follow the approved generalized Cook-like measure. Baseline held-out error and actual predictor count determine normalization; aggregation follows exact held-out comparison counts, including repeated and zero-change comparisons. Removal failures remain local to sample, fold, and class, preserving independent contributions. Detailed formulas and numerical edge behavior belong in the audited calculation source.
+Fresh removal models reuse the parent's schedule and the stored primary
+predictions as a fixed baseline. Class-specific probability comparisons and
+single-target regression comparisons follow the approved generalized Cook-like
+measure. Baseline held-out error and actual predictor count determine
+normalization; aggregation follows exact held-out comparison counts, including
+repeated and zero-change comparisons. Removal failures remain local to sample,
+fold, and class, preserving independent contributions. Detailed formulas and
+numerical edge behavior belong in the audited calculation source.
 
 ### Unit component map
 
@@ -234,11 +389,38 @@ Fresh removal models reuse the parent's schedule and the stored primary predicti
 
 ### Intention
 
-Extend the established evaluation and report path to supplied PyTorch reconstruction and training information. Worker-owned device selection and user-selected initialization remain visible execution inputs. Trusted `private` root-local and private-online workers retain full custom-model capabilities in their host Python/CUDA environment, while isolated `declarative` component and Parquet weight adapters remain strictly separate from trusted paths and free of Phase 20 public-worker service coupling.
+Extend the established evaluation and report path to supplied PyTorch
+reconstruction and training information. Worker-owned device selection and
+user-selected initialization remain visible execution inputs. Trusted `private`
+root-local and private-online workers retain full custom-model capabilities in
+their host Python/CUDA environment, while isolated `declarative` component and
+Parquet weight adapters remain strictly separate from trusted paths and free of
+Phase 20 public-worker service coupling.
 
 ### Technical route
 
-Reconstruction resolves model definition, architecture, data interpretation, training procedure, loss, optimizer, scheduler, initialization, and supplied randomness settings. Fresh fold and removal state feeds the existing validation and reporting components. Under `LocalSubprocessBoundary`, trusted local and private workers inherit the host Python/CUDA environment directly, while containerized or remote workers require matching CUDA/PyTorch packages and user module availability. Self-contained declarative PyTorch reconstruction and non-executable Parquet weight artifacts with exact tensor reconstruction metadata plug into Phase 5's opaque declarative envelope without letting Phase 20 public-worker service policies shape trusted `private` training. Framework loading/training settings determine accounted CPU demand for the next phase, and device-specific failures remain scoped outcomes rather than reasons for model substitution. All PyTorch folds use host-driven mini-batch streaming over Phase 5's sequential single-request/single-reply boundary transport (shared by both `LocalSubprocessBoundary` and `OCIContainerBackend`) so large tensor folds avoid full-fold CPU RAM materialization while keeping host files outside the boundary. The host resolves batch memberships and deterministic per-epoch training shuffling from the saved fold schedule, streams only training batches across epochs until training finishes, then streams testing batches in saved order; this reuses Phase 5's per-invocation timeouts and between-invocation cooperative stops without bidirectional pipe RPC or boundary-side file-reading DataLoader workers.
+Reconstruction resolves model definition, architecture, data interpretation,
+training procedure, loss, optimizer, scheduler, initialization, and supplied
+randomness settings. Fresh fold and removal state feeds the existing validation
+and reporting components. Under `LocalSubprocessBoundary`, trusted local and
+private workers inherit the host Python/CUDA environment directly, while
+containerized or remote workers require matching CUDA/PyTorch packages and user
+module availability. Self-contained declarative PyTorch reconstruction and
+non-executable Parquet weight artifacts with exact tensor reconstruction
+metadata plug into Phase 5's opaque declarative envelope without letting Phase
+20 public-worker service policies shape trusted `private` training. Framework
+loading/training settings determine accounted CPU demand for the next phase, and
+device-specific failures remain scoped outcomes rather than reasons for model
+substitution. All PyTorch folds use host-driven mini-batch streaming over Phase
+5's sequential single-request/single-reply boundary transport (shared by both
+`LocalSubprocessBoundary` and `OCIContainerBackend`) so large tensor folds avoid
+full-fold CPU RAM materialization while keeping host files outside the boundary.
+The host resolves batch memberships and deterministic per-epoch training
+shuffling from the saved fold schedule, streams only training batches across
+epochs until training finishes, then streams testing batches in saved order;
+this reuses Phase 5's per-invocation timeouts and between-invocation cooperative
+stops without bidirectional pipe RPC or boundary-side file-reading DataLoader
+workers.
 
 ### Unit component map
 
@@ -254,11 +436,31 @@ Reconstruction resolves model definition, architecture, data interpretation, tra
 
 ### Intention
 
-Allow concurrent complete CPU attempts while preserving responsive worker control, fixed model/framework settings, and Phase 5's dynamic worker-wide resource reserves. Requested concurrency, dynamically admitted capacity, and active slot reservations remain distinct. GPU execution retains a single Cocoonet attempt slot.
+Allow concurrent complete CPU attempts while preserving responsive worker
+control, fixed model/framework settings, and Phase 5's dynamic worker-wide
+resource reserves. Requested concurrency, dynamically admitted capacity, and
+active slot reservations remain distinct. GPU execution retains a single
+Cocoonet attempt slot.
 
 ### Technical route
 
-Attempt admission consumes live CPU, RAM, and disk headroom from Phase 5's worker resource monitor together with configured concurrency limits and per-model framework demand rather than static `N - 1` arithmetic. Admission either grants a new concurrent attempt slot, defers it until reserved headroom recovers, or rejects incompatible model demand. Slot reservations cover whole attempt lifetimes, including pending delivery, and changing headroom triggers admission revalidation without rewriting active reservations. Cocoonet concurrency remains across attempts, reusing Phase 5's pluggable execution boundaries, resource enforcement, and asynchronous supervision rather than reimplementing process or resource ownership. Active OS enforcement reflects the configured boundary backend: `OCIContainerBackend` combines Docker cgroup CPU, memory, PID, and scratch caps with Phase 5's async RAM/disk reserve watchdog, whereas `LocalSubprocessBoundary` has no kernel cgroup hard caps and relies on Phase 5's async RAM/disk reserve watchdog together with `LocalSubprocessBoundary`'s recursive process-tree termination across Windows and Linux so child processes spawned by `joblib` or `multiprocessing` are not orphaned on shutdown or grace timeout.
+Attempt admission consumes live CPU, RAM, and disk headroom from Phase 5's
+worker resource monitor together with configured concurrency limits and
+per-model framework demand rather than static `N - 1` arithmetic. Admission
+either grants a new concurrent attempt slot, defers it until reserved headroom
+recovers, or rejects incompatible model demand. Slot reservations cover whole
+attempt lifetimes, including pending delivery, and changing headroom triggers
+admission revalidation without rewriting active reservations. Cocoonet
+concurrency remains across attempts, reusing Phase 5's pluggable execution
+boundaries, resource enforcement, and asynchronous supervision rather than
+reimplementing process or resource ownership. Active OS enforcement reflects the
+configured boundary backend: `OCIContainerBackend` combines Docker cgroup CPU,
+memory, PID, and scratch caps with Phase 5's async RAM/disk reserve watchdog,
+whereas `LocalSubprocessBoundary` has no kernel cgroup hard caps and relies on
+Phase 5's async RAM/disk reserve watchdog together with
+`LocalSubprocessBoundary`'s recursive process-tree termination across Windows
+and Linux so child processes spawned by `joblib` or `multiprocessing` are not
+orphaned on shutdown or grace timeout.
 
 ### Unit component map
 
@@ -273,11 +475,24 @@ Attempt admission consumes live CPU, RAM, and disk headroom from Phase 5's worke
 
 ### Intention
 
-Turn every complete scientific attempt outcome into one immutable worker result bundle. Successful values, unavailable values, and failures remain associated with the same producing attempt. Reconstruction failure and validation failure can produce complete bundles without being mistaken for failed persistence.
+Turn every complete scientific attempt outcome into one immutable worker result
+bundle. Successful values, unavailable values, and failures remain associated
+with the same producing attempt. Reconstruction failure and validation failure
+can produce complete bundles without being mistaken for failed persistence.
 
 ### Technical route
 
-Result assembly collects applicable reports, provenance, visualization data, references, and logs into a manifest-governed inventory. Root and worker bundles use Parquet for attempt metadata, validation results, residual analysis, and sample influence. They use CSV for the bundle manifest, classification or regression performance, and failures. The attempt metadata file carries the metadata for each result CSV. Serialization preserves the contracted scientific value distinctions. Complete staging content passes bundle validation before directory publication through the storage foundation. Bundle identity and completeness supply the later delivery boundary; individual members have no independent acceptance lifecycle. Model-keyed worker paths retain the producing attempt association inside their metadata.
+Result assembly collects applicable reports, provenance, visualization data,
+references, and logs into a manifest-governed inventory. Root and worker bundles
+use Parquet for attempt metadata, validation results, residual analysis, and
+sample influence. They use CSV for the bundle manifest, classification or
+regression performance, and failures. The attempt metadata file carries the
+metadata for each result CSV. Serialization preserves the contracted scientific
+value distinctions. Complete staging content passes bundle validation before
+directory publication through the storage foundation. Bundle identity and
+completeness supply the later delivery boundary; individual members have no
+independent acceptance lifecycle. Model-keyed worker paths retain the producing
+attempt association inside their metadata.
 
 ### Unit component map
 
@@ -292,11 +507,29 @@ Result assembly collects applicable reports, provenance, visualization data, ref
 
 ### Intention
 
-Deliver the first complete normal evaluation through an explicitly configured root-local worker. The root commits a fixed parent, coordinates attempts, and accepts durable model results. Startup prerequisite failures remain distinct from scientific evaluation outcomes, and root coordination itself supplies no implicit execution target.
+Deliver the first complete normal evaluation through an explicitly configured
+root-local worker. The root commits a fixed parent, coordinates attempts, and
+accepts durable model results. Startup prerequisite failures remain distinct
+from scientific evaluation outcomes, and root coordination itself supplies no
+implicit execution target.
 
 ### Technical route
 
-Local process control uses the established spawn and duplex-pipe boundary with explicit bounded message serialization. Local-worker activation defaults to `LocalSubprocessBoundary` for trusted `private` root-local execution (sharing the local Python/CUDA environment without requiring Docker, with the documented trade-off that local user-defined classes are not automatically portable to containerized or remote workers lacking those packages) and validates the configured Docker OCI runtime only when container isolation is explicitly selected. Parent commitment consumes fixed prepared model inputs and the saved partition, persisting execution configuration and initial attempt observations. Worker-parent readiness precedes assignment. A validated worker bundle travels through direct managed-storage handoff; successful root publication establishes acceptance and its acknowledgement. The root adds its own reference and inventory without recomputing scientific outputs or repeating worker-side result validation. Exact runtime declarations remain deferred to their conversation contracts.
+Local process control uses the established spawn and duplex-pipe boundary with
+explicit bounded message serialization. Local-worker activation defaults to
+`LocalSubprocessBoundary` for trusted `private` root-local execution (sharing
+the local Python/CUDA environment without requiring Docker, with the documented
+trade-off that local user-defined classes are not automatically portable to
+containerized or remote workers lacking those packages) and validates the
+configured Docker OCI runtime only when container isolation is explicitly
+selected. Parent commitment consumes fixed prepared model inputs and the saved
+partition, persisting execution configuration and initial attempt observations.
+Worker-parent readiness precedes assignment. A validated worker bundle travels
+through direct managed-storage handoff; successful root publication establishes
+acceptance and its acknowledgement. The root adds its own reference and
+inventory without recomputing scientific outputs or repeating worker-side result
+validation. Exact runtime declarations remain deferred to their conversation
+contracts.
 
 ### Unit component map
 
@@ -312,11 +545,21 @@ Local process control uses the established spawn and duplex-pipe boundary with e
 
 ### Intention
 
-Bound operational retries while keeping scientific completion, result acceptance, worker availability, and cleanup independently observable. A completed bundle remains reusable throughout its delivery operation. Retry exhaustion terminates the relevant operation or attempt without changing the already computed scientific result.
+Bound operational retries while keeping scientific completion, result
+acceptance, worker availability, and cleanup independently observable. A
+completed bundle remains reusable throughout its delivery operation. Retry
+exhaustion terminates the relevant operation or attempt without changing the
+already computed scientific result.
 
 ### Technical route
 
-Operation-owned budgets and observations surround persistence or delivery of the same completed artifact. Terminal attempt failures remain terminal; any user-configured later model retry has a new attempt identity. Worker retention follows confirmed acceptance, applicable task completion, or explicit retention choices, with a separate parent-transition option. Pending delivery retains both its bundle and attempt reservation. Connection rounds introduced later have independent identities and do not reset these budgets.
+Operation-owned budgets and observations surround persistence or delivery of the
+same completed artifact. Terminal attempt failures remain terminal; any
+user-configured later model retry has a new attempt identity. Worker retention
+follows confirmed acceptance, applicable task completion, or explicit retention
+choices, with a separate parent-transition option. Pending delivery retains both
+its bundle and attempt reservation. Connection rounds introduced later have
+independent identities and do not reset these budgets.
 
 ### Unit component map
 
@@ -331,11 +574,22 @@ Operation-owned budgets and observations surround persistence or delivery of the
 
 ### Intention
 
-Support parent interruption, prospective reconfiguration, and continuation of an existing execution without losing its scientific identity. Unchanged evaluation resumes the same parent, including after worker changes. Changed evaluation requires fresh preparation for a new parent, while late outcomes remain attached to their original execution.
+Support parent interruption, prospective reconfiguration, and continuation of an
+existing execution without losing its scientific identity. Unchanged evaluation
+resumes the same parent, including after worker changes. Changed evaluation
+requires fresh preparation for a new parent, while late outcomes remain attached
+to their original execution.
 
 ### Technical route
 
-Cooperative stop observations separate root configuration unlocking from actual worker inactivity. Recovery reconstructs fixed execution context and validates final root bundles before reconciling informational attempt rows. Terminal attempts remain historical, and unfinished model units receive new attempts under the configured policies. Root-process termination recreates the local worker rather than reconnecting it. Exact recovery declarations and coordination between copied configurations remain decisions for this phase, preserving publication authority across crash and acknowledgement windows.
+Cooperative stop observations separate root configuration unlocking from actual
+worker inactivity. Recovery reconstructs fixed execution context and validates
+final root bundles before reconciling informational attempt rows. Terminal
+attempts remain historical, and unfinished model units receive new attempts
+under the configured policies. Root-process termination recreates the local
+worker rather than reconnecting it. Exact recovery declarations and coordination
+between copied configurations remain decisions for this phase, preserving
+publication authority across crash and acknowledgement windows.
 
 ### Unit component map
 
@@ -350,11 +604,27 @@ Cooperative stop observations separate root configuration unlocking from actual 
 
 ### Intention
 
-Extend the stable local lifecycle to authenticated private online workers without changing root coordination authority. Connection direction, configured membership, runtime usability, parent readiness, and occupied slots remain independently observable. A disconnected worker stays configured while independent connection management continues.
+Extend the stable local lifecycle to authenticated private online workers
+without changing root coordination authority. Connection direction, configured
+membership, runtime usability, parent readiness, and occupied slots remain
+independently observable. A disconnected worker stays configured while
+independent connection management continues.
 
 ### Technical route
 
-One versioned TLS-protected bidirectional protocol carries control and later artifact traffic through asynchronous I/O. The selected direction policy governs both initial establishment and reconnection, with exact Cocoonet release compatibility checked before normal operation; release compatibility does not substitute for matching worker Python, CUDA, or third-party package environments required by custom user-defined models. Private online workers may run either `LocalSubprocessBoundary` on trusted private hosts or opt-in `OCIContainerBackend` when operator-configured container isolation is desired. Root-initiated reconciliation restores eligibility from observed ownership, context, and capacity. Per-worker periodic connection rounds have independent budgets and failure scopes. Framing, authentication, heartbeat detection, timer mechanics, and control acknowledgements remain explicit protocol decisions for this phase.
+One versioned TLS-protected bidirectional protocol carries control and later
+artifact traffic through asynchronous I/O. The selected direction policy governs
+both initial establishment and reconnection, with exact Cocoonet release
+compatibility checked before normal operation; release compatibility does not
+substitute for matching worker Python, CUDA, or third-party package environments
+required by custom user-defined models. Private online workers may run either
+`LocalSubprocessBoundary` on trusted private hosts or opt-in
+`OCIContainerBackend` when operator-configured container isolation is desired.
+Root-initiated reconciliation restores eligibility from observed ownership,
+context, and capacity. Per-worker periodic connection rounds have independent
+budgets and failure scopes. Framing, authentication, heartbeat detection, timer
+mechanics, and control acknowledgements remain explicit protocol decisions for
+this phase.
 
 ### Unit component map
 
@@ -369,11 +639,25 @@ One versioned TLS-protected bidirectional protocol carries control and later art
 
 ### Intention
 
-Complete private online evaluation by preparing worker-local parent context, synchronizing fixed model inputs, and delivering immutable attempt results. Online transport retains the scientific and acceptance semantics established by the local path. Reusable data readiness remains separate from parent-specific partition readiness.
+Complete private online evaluation by preparing worker-local parent context,
+synchronizing fixed model inputs, and delivering immutable attempt results.
+Online transport retains the scientific and acceptance semantics established by
+the local path. Reusable data readiness remains separate from parent-specific
+partition readiness.
 
 ### Technical route
 
-Synchronization consumes the fixed prepared representations and establishes worker-local references before assignment. Synchronizing fixed trusted model artifacts does not bundle or repair a remote worker's host or container Python environment; missing remote packages or user-defined class modules surface as scoped reconstruction failures rather than silent substitution. Completed result bundles are packaged once and reused through bounded delivery. Package length, digest, and private authentication metadata precede safe extraction and schema validation outside the active network loop. Atomic root publication remains acceptance. Archive selection, tiling, compression settings, canonical authentication bytes, and acknowledgements remain phase-owned protocol decisions; public authentication remains tied to the supplied service interface.
+Synchronization consumes the fixed prepared representations and establishes
+worker-local references before assignment. Synchronizing fixed trusted model
+artifacts does not bundle or repair a remote worker's host or container Python
+environment; missing remote packages or user-defined class modules surface as
+scoped reconstruction failures rather than silent substitution. Completed result
+bundles are packaged once and reused through bounded delivery. Package length,
+digest, and private authentication metadata precede safe extraction and schema
+validation outside the active network loop. Atomic root publication remains
+acceptance. Archive selection, tiling, compression settings, canonical
+authentication bytes, and acknowledgements remain phase-owned protocol
+decisions; public authentication remains tied to the supplied service interface.
 
 ### Unit component map
 
@@ -389,11 +673,22 @@ Synchronization consumes the fixed prepared representations and establishes work
 
 ### Intention
 
-Coordinate explicit local and online targets through one model-unit lifecycle. Spare eligible capacity may reduce completion latency through configured duplicate attempts, while only one bundle can become authoritative for a model. Connection-loss replacements and reconnected original attempts retain their shared parent identity.
+Coordinate explicit local and online targets through one model-unit lifecycle.
+Spare eligible capacity may reduce completion latency through configured
+duplicate attempts, while only one bundle can become authoritative for a model.
+Connection-loss replacements and reconnected original attempts retain their
+shared parent identity.
 
 ### Technical route
 
-Root scheduling combines current eligibility, parent readiness, effective capacity, and reservations. Online response speed is an allocation-time observation rather than permanent priority. Late duplicate eligibility follows the agreed idle-capacity conditions and oldest unfinished running unit; completed results awaiting delivery are a different situation. Per-model publication serialization arbitrates all candidates, and reconnection reconciles existing attempt identity against final bundle evidence. Scientific failures in a complete valid bundle do not remove its publication eligibility.
+Root scheduling combines current eligibility, parent readiness, effective
+capacity, and reservations. Online response speed is an allocation-time
+observation rather than permanent priority. Late duplicate eligibility follows
+the agreed idle-capacity conditions and oldest unfinished running unit;
+completed results awaiting delivery are a different situation. Per-model
+publication serialization arbitrates all candidates, and reconnection reconciles
+existing attempt identity against final bundle evidence. Scientific failures in
+a complete valid bundle do not remove its publication eligibility.
 
 ### Unit component map
 
@@ -408,11 +703,21 @@ Root scheduling combines current eligibility, parent readiness, effective capaci
 
 ### Intention
 
-Provide explicit retained-dataset and user-data cleanup without conflating configuration removal, connection loss, scientific failure, or resource release. User-owned sources remain outside worker cleanup ownership. Cleanup eligibility reflects actual targeted worker activity rather than the root's interruption status.
+Provide explicit retained-dataset and user-data cleanup without conflating
+configuration removal, connection loss, scientific failure, or resource release.
+User-owned sources remain outside worker cleanup ownership. Cleanup eligibility
+reflects actual targeted worker activity rather than the root's interruption
+status.
 
 ### Technical route
 
-Selection and activity evidence establish all-target admission before dataset deletion begins. Cleanup operates only on managed worker copies, verifies operational results, and invalidates readiness after successful deletion. A rejected active-target request has no partial or queued execution. Private runtime lifecycle remains user-controlled; stronger public release behavior is integrated through the next phase's supplied interface. Selection declarations, deletion mechanisms, and verification details remain phase-owned decisions.
+Selection and activity evidence establish all-target admission before dataset
+deletion begins. Cleanup operates only on managed worker copies, verifies
+operational results, and invalidates readiness after successful deletion. A
+rejected active-target request has no partial or queued execution. Private
+runtime lifecycle remains user-controlled; stronger public release behavior is
+integrated through the next phase's supplied interface. Selection declarations,
+deletion mechanisms, and verification details remain phase-owned decisions.
 
 ### Unit component map
 
@@ -427,11 +732,29 @@ Selection and activity evidence establish all-target admission before dataset de
 
 ### Intention
 
-Integrate externally allocated public workers as a strictly additive layer on top of `OCIContainerBackend` in `declarative` trust mode without reproducing the service's pool ownership or availability policy and without letting multi-tenant service constraints shape Phases 6–19. Public execution uses controlled declarative models and non-executable model data, and confirmed cleanup prevents one user's work or artifacts from crossing into another allocation.
+Integrate externally allocated public workers as a strictly additive layer on
+top of `OCIContainerBackend` in `declarative` trust mode without reproducing the
+service's pool ownership or availability policy and without letting multi-tenant
+service constraints shape Phases 6–19. Public execution uses controlled
+declarative models and non-executable model data, and confirmed cleanup prevents
+one user's work or artifacts from crossing into another allocation.
 
 ### Technical route
 
-Multi-tenant public-worker support builds strictly on Phase 5's `OCIContainerBackend` in `declarative` trust mode, Phase 6/10's isolated declarative and Parquet-weight adapters, and Phase 16–17's direct root-worker protocol, keeping Phases 6–19 free of speculative public-service abstractions. The separately supplied service interface provides allocation, connection information, authentication, and lifecycle notifications. Public admission validates supported declarative specifications and resolves permitted local components while rejecting arbitrary executable payloads and leaving trusted `private` execution unchanged. Public parent transitions enforce mandatory earlier-result cleanup after applicable delivery settlement, and allocation release coordinates stopping, verified managed-data cleanup, and service notification under the stronger user-isolation boundary. Service endpoints, credentials, pool timers, and operator provisioning remain external dependencies rather than inferred Cocoonet contracts.
+Multi-tenant public-worker support builds strictly on Phase 5's
+`OCIContainerBackend` in `declarative` trust mode, Phase 6/10's isolated
+declarative and Parquet-weight adapters, and Phase 16–17's direct root-worker
+protocol, keeping Phases 6–19 free of speculative public-service abstractions.
+The separately supplied service interface provides allocation, connection
+information, authentication, and lifecycle notifications. Public admission
+validates supported declarative specifications and resolves permitted local
+components while rejecting arbitrary executable payloads and leaving trusted
+`private` execution unchanged. Public parent transitions enforce mandatory
+earlier-result cleanup after applicable delivery settlement, and allocation
+release coordinates stopping, verified managed-data cleanup, and service
+notification under the stronger user-isolation boundary. Service endpoints,
+credentials, pool timers, and operator provisioning remain external dependencies
+rather than inferred Cocoonet contracts.
 
 ### Unit component map
 
@@ -447,11 +770,30 @@ Multi-tenant public-worker support builds strictly on Phase 5's `OCIContainerBac
 
 ### Intention
 
-Demonstrate the complete supported workflow across model families, declared Python versions, and local-only, online-only, and mixed execution. This phase closes integration coverage while preserving the unit-level verification already associated with each capability. Public examples describe actual implemented behavior.
+Demonstrate the complete supported workflow across model families, declared
+Python versions, and local-only, online-only, and mixed execution. This phase
+closes integration coverage while preserving the unit-level verification already
+associated with each capability. Public examples describe actual implemented
+behavior.
 
 ### Technical route
 
-Integration scenarios combine real scientific execution with persistence round trips, resource limits, interruption windows, delivery exhaustion, reconnection, duplicate arbitration, reuse, and cleanup across both trust-tiered Phase 5 boundaries: `LocalSubprocessBoundary` for trusted `private` local and private-online workflows, and `OCIContainerBackend` for opt-in sandboxed and `declarative` public workflows. Verification explicitly exercises backend-specific contracts—recursive process-tree cleanup and RAM/disk watchdog enforcement without kernel cgroup caps on `LocalSubprocessBoundary` versus Docker cgroup caps and confirmed sandbox-violation classification on `OCIContainerBackend`—alongside the documented environment-reproducibility boundary between inherited host environments and containerized or remote runtimes. Cross-runtime coverage follows declared release support and exact Cocoonet version compatibility. Final bundle evidence and unchanged scientific associations provide the common audit trail. Documentation examples follow the completed public surface; any source fixes remain bounded development units rather than a redesign of established scientific or lifecycle semantics.
+Integration scenarios combine real scientific execution with persistence round
+trips, resource limits, interruption windows, delivery exhaustion, reconnection,
+duplicate arbitration, reuse, and cleanup across both trust-tiered Phase 5
+boundaries: `LocalSubprocessBoundary` for trusted `private` local and
+private-online workflows, and `OCIContainerBackend` for opt-in sandboxed and
+`declarative` public workflows. Verification explicitly exercises
+backend-specific contracts—recursive process-tree cleanup and RAM/disk watchdog
+enforcement without kernel cgroup caps on `LocalSubprocessBoundary` versus
+Docker cgroup caps and confirmed sandbox-violation classification on
+`OCIContainerBackend`—alongside the documented environment-reproducibility
+boundary between inherited host environments and containerized or remote
+runtimes. Cross-runtime coverage follows declared release support and exact
+Cocoonet version compatibility. Final bundle evidence and unchanged scientific
+associations provide the common audit trail. Documentation examples follow the
+completed public surface; any source fixes remain bounded development units
+rather than a redesign of established scientific or lifecycle semantics.
 
 ### Unit component map
 
