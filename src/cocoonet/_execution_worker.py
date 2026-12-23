@@ -157,7 +157,10 @@ def serve_execution_session(
     Call after startup checks. The readiness frame has its own size
     and is sent before reading requests. A clean EOF between frames ends
     the session. The caller owns both streams and any diagnostics channel.
-    Handler exceptions propagate to the caller.
+    Operation handler ``Exception`` instances are encoded as bounded
+    data-only error replies by ``handle_execution_message`` so the session
+    remains alive for later requests, while framing, protocol, and
+    trust-mode errors propagate to the caller.
 
     Node usage scope: Worker - Serves requests inside the isolated process.
     """
