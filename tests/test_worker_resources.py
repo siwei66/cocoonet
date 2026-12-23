@@ -131,6 +131,46 @@ def test_check_worker_resource_headroom_rejects_exhausted_resources(
         )
 
 
+@pytest.mark.parametrize(
+    ("headroom", "commitments", "requested", "expected"),
+    [
+        (900, (), 1000, 900),
+        (900, (), 400, 400),
+        (900, ((300, 0),), 1000, 600),
+        (900, ((300, 200),), 1000, 800),
+        (900, ((300, 200), (250, 0)), 1000, 550),
+        (900, ((300, 310),), 1000, 900),
+    ],
+)
+def test_calculate_oci_attempt_memory_budget(
+    headroom: int,
+    commitments: tuple[tuple[int, int], ...],
+    requested: int,
+    expected: int,
+) -> None:
+    """Cap the first attempt and debit only outstanding commitments on later attempts."""
+    assert (
+        _worker_resources.calculate_oci_attempt_memory_budget(
+            headroom,
+            commitments,
+            requested_bytes=requested,
+            minimum_bytes=100,
+        )
+        == expected
+    )
+
+
+def test_calculate_oci_attempt_memory_budget_rejects_insufficient_capacity() -> None:
+    """Reject a cap below the minimum after accounting for a pending attempt."""
+    with pytest.raises(RuntimeError, match="minimum OCI attempt budget"):
+        _worker_resources.calculate_oci_attempt_memory_budget(
+            400,
+            ((301, 0),),
+            requested_bytes=500,
+            minimum_bytes=100,
+        )
+
+
 def test_watch_worker_resource_reserves_reports_exhausted_headroom() -> None:
     """Report both exhausted reserves from a live resource sample."""
     monitor = _worker_resources.WorkerResourceMonitor(

@@ -380,6 +380,65 @@ async def enforce_worker_resource_limits(
     return exhausted
 
 
+def calculate_oci_attempt_memory_budget(
+    memory_headroom: int,
+    commitments: tuple[tuple[int, int], ...],
+    *,
+    requested_bytes: int,
+    minimum_bytes: int,
+) -> int:
+    """Calculate an OCI attempt's RAM cap from uncommitted worker headroom.
+
+    Parameters
+    ----------
+    memory_headroom : int
+        Current available bytes above the worker RAM reserve.
+    commitments : tuple of tuple of int
+        Reserved cap and observed charge, in bytes, for each pending or
+        active attempt. A charge must already be reflected in memory_headroom.
+        A pending attempt with no charge contributes zero observed bytes.
+    requested_bytes : int
+        Preferred RAM cap for the new attempt.
+    minimum_bytes : int
+        Smallest usable RAM cap for the new attempt.
+
+    Returns
+    -------
+    int
+        RAM cap to reserve before starting the boundary.
+
+    Raises
+    ------
+    ValueError
+        If headroom, a commitment, or either requested bound is invalid.
+    RuntimeError
+        If uncommitted headroom is below the minimum.
+
+    Notes
+    -----
+    The caller owns the shared reservation ledger and serializes the
+    observation, calculation, and reservation commit with other admissions.
+
+    Node usage scope: Worker - Calculates the RAM reservation for an OCI attempt.
+    """
+    if memory_headroom < 0:
+        raise ValueError("Worker RAM headroom must be nonnegative.")
+    if not 0 < minimum_bytes <= requested_bytes:
+        raise ValueError("OCI RAM bounds must satisfy 0 < minimum_bytes <= requested_bytes.")
+
+    # Deduct only future growth because the current charge has reduced headroom.
+    outstanding_bytes = 0
+    for cap_bytes, charged_bytes in commitments:
+        if cap_bytes < 1 or charged_bytes < 0:
+            raise ValueError("OCI RAM commitments require a positive cap and a nonnegative charge.")
+        outstanding_bytes += max(0, cap_bytes - charged_bytes)
+
+    budget = min(requested_bytes, memory_headroom - outstanding_bytes)
+    if budget < minimum_bytes:
+        raise RuntimeError("Worker RAM headroom cannot cover the minimum OCI attempt budget.")
+    return budget
+
+
 async def start_worker_attempt(
     monitor: WorkerResourceMonitor,
     start_attempt: Callable[[int], Awaitable[None]],
