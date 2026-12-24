@@ -632,6 +632,7 @@ Worker default location: `<worker_service_console_work_dir>/cocoonet/`.
 | Trusted PyTorch model extension | `.pt`. |
 | Trusted standard scikit-learn model extension | `.joblib`. |
 | Trusted scikit-learn-like model extension | One selected extension from `.joblib`, `.pkl`, or `.dill`. |
+| Declarative model specification extension | `.json` (`model_<model_id>.json`). |
 | Dataset/model archive | An untiled archive or numbered tiled archives with a deferred archive extension. |
 | Public model specification and supplied-weight files | Declarative specifications and Parquet model-data artifacts with deferred names and layouts. |
 | Result package for online delivery | `.tar.zst` with a deferred temporary package pathname. |
@@ -799,6 +800,35 @@ Classification performance row order: class rows in metadata order, then
 | `scatter_plot.parquet` | Standardized true/predicted-target rendering data; exact payload schema deferred. |
 | `residual_plot.parquet` | Standardized prediction/residual rendering data; exact payload schema deferred. |
 | `rendered_plots/` | Requested root-rendered files; exact image names/formats deferred. |
+
+#### 2.5.5 Declarative model specification JSON
+
+Each single declarative model specification is stored as one standalone UTF-8
+JSON file without BOM (`model_<model_id>.json`) using LF line endings, finite
+JSON numbers only (no `NaN` or `Infinity`), and unique object keys.
+
+```json
+{
+  "schema_version": "<complete cocoonet version>",
+  "component": "sklearn.ensemble.RandomForestClassifier",
+  "params": {
+    "<arg_name>": "<arg_value>"
+  }
+}
+```
+
+| Field | JSON type and layout |
+| --- | --- |
+| `schema_version` | String containing the complete Cocoonet version (for example `"0.0.1"`). |
+| `component` | Nonempty qualified component identifier string for the reconstructed model class. |
+| `params` | JSON object mapping each constructor argument name (`<arg_name>`) to its declarative value (`<arg_value>`). |
+
+Scalar parameter values use native JSON `null`, boolean, integer, finite
+floating-point number, and string representations. Lists and string-keyed
+dictionaries use native JSON arrays and objects. Additional non-JSON Python
+parameter values use tagged objects: `{"__tuple__": [...]}` for tuples,
+`{"__dict__": [[k, v], ...]}` for dictionaries with non-string keys, and inline
+`{"component": "...", "params": {...}}` objects for nested sub-estimators.
 
 
 
