@@ -1,0 +1,230 @@
+Below are all **11 blocking open questions** from Section 1, re-ordered from most to least critical, with an explicit **importance level**, concise description, and concrete examples. No files were modified.
+
+---
+
+### 1. Exact `sklearn` vs. `sklearn-like` admission, `predict_proba`, and fresh fold instantiation *(original Q1)*
+- **Importance:** **Critical** — Defines core model admission and per-fold reconstruction for every Phase 6 model.
+- **Clarification needed:**
+  1. **Family boundary:** Must `family="sklearn"` require `sklearn.base.BaseEstimator` where the estimator (and every nested sub-estimator) belongs to `sklearn.*`, classifying third-party `BaseEstimator` subclasses and custom wrappers as `sklearn-like`?
+  2. **Probabilistic classification:** Because [prediction.py](file:///e:/swectral_new/cocoonet/src/cocoonet/_contracts/prediction.py#L64-L120) and [contracts.md](file:///e:/swectral_new/cocoonet/contracts.md#L761-L775) require both `predicted_labels` and class `probabilities`, must all classifiers expose `predict_proba` and `classes_` (rejecting non-probabilistic classifiers at validation), and should `predicted_labels` come from `model.predict(X)` directly or `argmax` of probabilities?
+  3. **Fresh fold creation & pre-fitted inputs:** For `sklearn-like` models that may not support `sklearn.base.clone`, how should fresh untrained fold models be instantiated (`get_params`+`__init__` required, `copy.deepcopy` of an unfitted prototype, or re-deserializing pristine bytes per fold)? Should already-fitted inputs be reset to unfitted state or rejected?
+- **Examples:**
+  - *Family:* `sklearn.ensemble.RandomForestClassifier` → `sklearn`; `xgboost.XGBClassifier` or `class MyModel` → `sklearn-like`.
+  - *Probabilistic:* `SVC(probability=False)` or `LinearSVC()` lacks `predict_proba` → rejected at `validate_model_candidate`; `SVC(probability=True)` has `predict_proba`, though its `predict(X)` can occasionally disagree with `argmax(predict_proba(X))`.
+  - *Pre-fitted:* User passes `rf = RandomForestClassifier().fit(X, y)` to `add_model` → either stripped via `sklearn.base.clone(rf)` (for `sklearn`) or rejected because learned state is already present.
+
+```
+ANSWER: 
+1.1 **Family boundary:**
+- For `family="sklearn"`:
+Yes, it must be standard sklearn models.
+- For `sklearn-like`:
+Yes, if fitting parameters i.e. weights are required for a model.
+No, if fitting parameters are not required but only hyperparameters are required only. Then cocoonet requires fit, predict methods for regression and fit, predict, predict_proba (optional) methods and classes_ after fitting for classification, the reconstruction is simply initialize a new model instance using hyperparameters (use sklearn default for missing hyperparameters and if required hyperparameters are missing, raise error loudly).
+1.2 **Probabilistic classification:**
+For model without predict_proba, the probability values and the related statistics are all set None.
+1.3 **Fresh fold creation & pre-fitted inputs:**
+Clone if possible, deepcopy if clone is not available.
+```
+
+---
+
+### 2. Classification alignment: unseen fold classes, boundary vs. host placement, and string labels *(original Q3)*
+- **Importance:** **Critical** — Directly determines Phase 1 `ClassificationPredictions` validity and resolves a wire-shape gap with Phase 5's `decode_classification_execution_reply` ([_execution_data.py](file:///e:/swectral_new/cocoonet/src/cocoonet/_execution_data.py#L1429-L1490)).
+- **Clarification needed:**
+  1. **Unseen fold classes:** When a non-stratified fold omits a class from `y_train` (so `model.classes_` is a subset of parent `class_labels`), should `align_model_predictions` fill missing probability columns with `0.0`, mark them unavailable (`None` + failure ID), or fail the fold?
+  2. **Alignment placement:** Should `align_model_predictions` run **inside the boundary** (binding `class_labels` into session startup so replies already match parent column order for Phase 5's decoder) or **on the host** (updating the host decoder to decode raw `(n_test, len(reply_classes))` before aligning)?
+  3. **String targets:** Must classifiers accept string `ScalarLabel` targets directly (as Phase 5 passes them), or should Phase 6 auto-encode/decode string labels to integer indices for `sklearn-like` (or all) classifiers?
+- **Examples:**
+  - *Unseen class:* Parent `class_labels = ("cat", "dog", "bird")`, fold training set contains only `{"cat", "dog"}` → model outputs `classes_ = ["cat", "dog"]` and probabilities shape `(10, 2)` → aligned to `(10, 3)` with `"bird"` column filled with `0.0` (vs `None` + failure ID).
+  - *String targets:* `y_train = ("cat", "dog", "cat")` works directly in `LogisticRegression`, but raises a `ValueError` in integer-only wrappers (e.g., `XGBClassifier`) unless encoded to `0, 1` and decoded back on predict.
+
+```
+ANSWER:
+1. **Unseen fold classes:**
+mark them unavailable (None + failure ID)
+2. **Alignment placement:**
+align_model_predictions run inside the boundary (binding class_labels into session startup so replies already match parent column order for Phase 5's decoder)
+3. **String targets:**
+accept string ScalarLabel targets directly (as Phase 5 passes them)
+```
+
+---
+
+### 3. Phase 5 `load_model` reconstruction hook and `scikit-learn` dependency packaging *(original Q5)*
+- **Importance:** **Critical** — Needed so reconstruction failures classify cleanly as `RECONSTRUCTION_FAILED` ([result.py](file:///e:/swectral_new/cocoonet/src/cocoonet/_contracts/result.py#L510-L565)) and CI can import `scikit-learn`.
+- **Clarification needed:**
+  1. **Reconstruction timing:** Phase 5's `load_model_in_boundary` ([_execution_worker.py](file:///e:/swectral_new/cocoonet/src/cocoonet/_execution_worker.py#L463-L540)) currently retains raw loaded objects / declarative tuples without running family validation or pristine initialization. Should Phase 6 plug a reconstructor hook (receiving `task_kind`) into `load_model_in_boundary` so validation, declarative reconstruction, and pristine-state capture happen at `load_model` (`stage="reconstruction"`, `fold_id=None`) instead of fold 1's `fit`?
+  2. **Dependency packaging:** [pyproject.toml](file:///e:/swectral_new/cocoonet/pyproject.toml#L30-L41) does not declare `scikit-learn`, and CI ([tests.yml](file:///e:/swectral_new/cocoonet/.github/workflows/tests.yml#L29-L31)) runs `pip install -e .[dev]`. Should `scikit-learn` be a core runtime dependency (like `torch`) or an optional extra?
+- **Examples:**
+  - *Reconstruction timing:* A `RandomForestRegressor` registered with `task_kind="classification"` fails during `load_model` → `EvaluationOutcome.RECONSTRUCTION_FAILED` (`stage="reconstruction"`, no folds run), rather than succeeding at `load_model` and failing in fold 1 (`stage="fit"`, `fold_id="1"`).
+  - *Packaging:* Adding `"scikit-learn>=1.6,<2"` to `project.dependencies` vs `[project.optional-dependencies] sklearn = [...]`.
+
+```
+ANSWER:
+1. **Reconstruction timing:**
+Validate and reconstruct before fitting of the first fold.
+2. **Dependency packaging:**
+Neither should be necessary, but for sklearn model and sklearn-like model, sklearn is necessary, for torch models, torch is necessary. For sklearn-like models, torch is unnecessary. For torch models, sklearn is unnecessary.
+```
+
+---
+
+### 4. Accepted user-file extensions, `sklearn-like` managed format selection, and root-side isolation *(original Q2)*
+- **Importance:** **High** — Governs how `load_user_model_input`, `serialize_managed_model`, and `prepare_fixed_model_input` ingest user models and align with Phase 5's format gate.
+- **Clarification needed:**
+  1. **User-file extensions:** Phase 5's `validate_executable_model_format` ([_execution_worker.py](file:///e:/swectral_new/cocoonet/src/cocoonet/_execution_worker.py#L252-L290)) allows only `.joblib` for `SKLEARN` and `.joblib`/`.pkl`/`.dill` for `SKLEARN_LIKE`. Should `load_user_model_input` accept `.joblib`/`.pkl`/`.dill` (and `.pickle`? `.json`?) for `sklearn` user inputs before converting them to managed `.joblib`, and should compound suffixes like `.pkl.gz` be rejected?
+  2. **`sklearn-like` managed format:** How should `serialize_managed_model` pick among `.joblib`, `.pkl`, and `.dill` ([contracts.md](file:///e:/swectral_new/cocoonet/contracts.md#L634))—automatic cascade (e.g., `.joblib` → `.pkl` → `.dill`, or always `.dill` by default), or a user-specified option?
+  3. **Root-side isolation:** Should file-backed user models always be loaded/validated inside a Phase 5 `ModelExecutionBoundary` (never unpickled in the root process), while already-live in-memory objects are validated and serialized directly on the root?
+- **Examples:**
+  - *Extension conversion:* User passes `Path("rf_model.pkl")` with `family="sklearn"` → loaded inside boundary via `pickle`, validated, and saved to `models_for_transfer/model_1.joblib`.
+  - *Cascade:* A custom class defined in `__main__` fails `joblib.dump` / `pickle.dumps`, so `serialize_managed_model` automatically falls back to `models_for_transfer/model_2.dill`.
+
+```
+ANSWER:
+1. **User-file extensions:**
+- Should load_user_model_input accept .joblib/.pkl/.dill (and .pickle? .json?) for sklearn user inputs before converting them to managed .joblib? `.joblib` only for "sklearn" models and .joblib/.pkl/.dill for "sklearn-like" models.
+- Should compound suffixes like .pkl.gz be rejected? No.
+2. **sklearn-like managed format:**
+- Internally standardized to `.dill`
+3. **Root-side isolation:**
+- File-backed executable model inputs (.joblib, .pkl, .dill): Always read raw file bytes on the root and send them into a Phase 5 ModelExecutionBoundary for deserialization, family/task validation, pristine-state reset, and re-serialization into the managed artifact format—the root process must never call pickle.loads, joblib.load, or dill.loads on user files, and receives only plain managed artifact bytes (or a data-only error reply) before publishing to models_for_transfer/.
+- Already-live in-memory model objects: Validate, reset to pristine state, and serialize directly in the root process without an extra serialize → boundary → re-serialize round trip.
+- Declarative .json model files: Parse and validate as non-executable UTF-8 JSON via the declarative schema validator (no pickle/dill execution on the root).
+```
+
+---
+
+### 5. Declarative `sklearn` model scope, component allowlist, and `.json` persistence *(original Q4)*
+- **Importance:** **High** — Defines the exact security and reconstruction boundary for `prepare_declarative_model` / `reconstruct_declarative_model` in `declarative` trust mode.
+- **Clarification needed:**
+  1. **Family scope:** Confirm declarative preparation/reconstruction applies strictly to `ModelFamily.SKLEARN` (excluding custom `sklearn-like` classes).
+  2. **Component allowlist:** Should allowed `component` identifiers come from a curated explicit allowlist of `sklearn` classes, or from `sklearn`'s public estimator/composition registry (`sklearn.utils.all_estimators()` + standard compositions like `Pipeline`, `ColumnTransformer`, `Voting*`, `Stacking*`, `Bagging*`, `CalibratedClassifierCV`), strictly rejecting callables and arbitrary Python objects?
+  3. **Persistence timing:** With the standalone `.json` format proposed for [contracts.md](file:///e:/swectral_new/cocoonet/contracts.md), confirm Phase 6 writes/reads `model_<model_id>.json` and sends those UTF-8 bytes directly in `buffers[0]` over Phase 5 IPC.
+- **Examples:**
+  - *Admitted:* `{"schema_version": "0.0.1", "component": "sklearn.ensemble.RandomForestClassifier", "params": {"n_estimators": 200, "max_depth": null}}`.
+  - *Rejected:* `FunctionTransformer(func=my_custom_fn)` or `component: "os.system"` (non-allowlisted class or callable parameter).
+
+```
+ANSWER:
+1. **Family scope:**
+Yes, declarative preparation/reconstruction applies strictly to sklearn, pytorch and cocoonet models only in model-wide, for this phase, sklearn only, excluding sklearn-like models.
+2. **Component allowlist:**
+For the declarative `sklearn` composition allowlist (Q5), allow **only**:
+- `Pipeline`
+- `ColumnTransformer`
+- `Voting*` (with `voting="soft"` required for classifiers)
+- `Bagging*`
+Strictly reject `Stacking*`, `CalibratedClassifierCV`, and `*CV` / `*SearchCV` for now, and strictly reject callables and arbitrary non-allowlisted objects.
+3. **Persistence timing:**
+Comfirmed.
+```
+
+---
+
+### 6. Output shape and numeric coercion rules *(original Q7)*
+- **Importance:** **High** — Prevents unexpected fold failures on common real-world `sklearn` / `sklearn-like` output quirks while respecting Phase 1's strict validation contracts ([prediction.py](file:///e:/swectral_new/cocoonet/src/cocoonet/_contracts/prediction.py#L130-L450)).
+- **Clarification needed:**
+  - Should `predict_model` / `align_model_predictions` strictly reject or safely normalize:
+    1. `(n_samples, 1)` 2D single-target regression arrays,
+    2. integer regression output arrays (e.g., `int64`), and
+    3. tiny floating-point probability drift outside `[0, 1]` (e.g., `-1e-16` or `1.0000000000000002`)?
+- **Examples:**
+  - *Shape:* `PLSRegression().predict(X)` or a custom regressor returns shape `(50, 1)` instead of `(50,)` → squeeze to `(50,)` vs reject with `ValueError`.
+  - *Probability drift:* `predict_proba(X)` returns `1.0000000000000002` → `validate_classification_predictions` raises `ValueError` unless tiny numerical epsilon (e.g., `1e-12`) is clipped to `[0.0, 1.0]` (while truly invalid values like `1.05` or `NaN` still fail).
+
+```
+ANSWER:
+1. **Regression shape (`(n_samples, 1)`):** Accept 1D `(n_samples,)` and 2D `(n_samples, 1)` by squeezing axis 1 to `(n_samples,)` in `predict_model`. Strictly reject all other shapes (such as `(n_samples, k)` with `k != 1`, `ndim >= 3`, or scalars).
+2. **Integer regression outputs:** Widen non-boolean integer regression arrays (`np.integer`, excluding `np.bool_`) to `np.float64`. Strictly reject `bool`, `complex`, `str`, and `object` arrays.
+3. **Probability bounds drift:** Apply tight dtype-aware tolerance clipping only within `[-tol, 1 + tol]` (`tol = 1e-12` for `float64`, `1e-6` for `float32`, `1e-3` for `float16`) to `[0.0, 1.0]`. Strictly reject any probability outside `[-tol, 1 + tol]` as well as any `NaN` or `Inf`, and never silently renormalize probability rows to sum to 1.
+```
+
+---
+
+### 7. Public API scope in Phase 6 *(original Q6)*
+- **Importance:** **Medium** — Confirms whether [contracts.md](file:///e:/swectral_new/cocoonet/contracts.md#L330-L351) §1.2 stays completely frozen during Phase 6.
+- **Clarification needed:**
+  - Confirm Phase 6 introduces **no** new public API symbols and **no** signature changes to `EvaluationTask.add_model` / `add_models` (keeping registration opaque/lazy as in Phase 3 and running Phase 6 preparation internally before parent commitment).
+- **Examples:**
+  - *Unchanged public API:* `task.add_model(RandomForestClassifier(), "rf", "sklearn", "classification")` stays identical; `prepare_fixed_model_input` remains internal.
+  - *Alternative (if changed):* Adding a parameter like `serialization_format: Literal["auto", "joblib", "pkl", "dill"] = "auto"` to `add_model`.
+
+```
+ANSWER:
+Yes, phase 6 prepare the fitting-prediction part for the execution of model evaluation for sklearn models.
+```
+
+---
+
+### 8. Multi-dimensional `X` feature inputs for `sklearn` / `sklearn-like` *(original Q8)*
+- **Importance:** **Medium** — Clarifies interaction with Phase 4/5 datasets configured with `shape=(d1, d2, ...)`.
+- **Clarification needed:**
+  - When a dataset has >2D sample tensors (`X.ndim > 2`), should `fit_model` / `predict_model` pass `X` verbatim to the model (letting tensor-aware `sklearn-like` models or pipelines with flatten steps succeed while 2D-only `sklearn` estimators raise their normal `ValueError`), or eagerly reject `X.ndim != 2` for `ModelFamily.SKLEARN`?
+- **Examples:**
+  - *Verbatim:* `X.shape == (100, 3, 16, 16)` works for a custom CNN-like `sklearn-like` wrapper or `Pipeline([("flat", FlattenTransformer()), ("clf", LogisticRegression())])`, while plain `LogisticRegression().fit(X, y)` raises a fold-scoped `ValueError`.
+
+```
+ANSWER:
+- **Preserve configured `shape` (no auto-flattening):**
+  - When a dataset specifies a per-sample `shape` (e.g., `(3, 16, 16)`), inline feature rows are reshaped to `(n_samples, *shape)` (already validated and reshaped by Phases 4–5).
+  - If `n_features != prod(shape)`, raise a `ValueError` loudly (matching existing dataset/execution validation).
+- **Model-family handling:**
+  - **`sklearn-like`:** Receive the configured `(n_samples, *shape)` array verbatim so tensor-aware custom models work as specified.
+  - **Native `sklearn` (`ModelFamily.SKLEARN`):** Do not auto-flatten; raise a clear, specific `ValueError` loudly when a native `sklearn` estimator does not support shaped inputs (`X.ndim >= 3`).
+```
+
+---
+
+### 9. Hyperparameter preservation (`random_state`, `n_jobs`) across folds *(original Q9)*
+- **Importance:** **Medium** — Guarantees scientific transparency and consistency with Phase 11's CPU-demand accounting.
+- **Clarification needed:**
+  - Confirm `create_fold_model` preserves every user-configured estimator parameter—including `random_state` and `n_jobs`—identically across folds without Cocoonet re-seeding or overriding them.
+- **Examples:**
+  - User registers `RandomForestClassifier(n_estimators=100, random_state=42, n_jobs=4)` → every fold constructs a fresh untrained `RandomForestClassifier(n_estimators=100, random_state=42, n_jobs=4)` (not `random_state=42 + fold_index` and not forced `n_jobs=1`).
+
+```
+ANSWER:
+- **Preserve user-supplied model parameters verbatim:** `create_fold_model` must preserve every user-configured estimator parameter—including model-level `n_jobs` (or framework parallelism settings) and model-level `random_state` / seed—identically across all folds and refits, without Cocoonet overriding, re-seeding, or mutating them.
+- **Strict separation between model-level and pipeline-level configuration:**
+  - **Parallelism:** Model-level parallelism (e.g., estimator `n_jobs` or framework thread settings) is owned by the user's fixed model configuration and accounted for by the framework's resource/admission planning (Phase 11), strictly separate from `EvaluationTask` / worker-level parallelization (`n_attempt`, `n_cpu_per_attempt`).
+  - **Randomness:** Model-level `random_state` / seed is owned by the user's fixed model configuration, strictly separate from `EvaluationTask` / partition-level randomness (`random_state_split`, `random_state_order`).
+- **Fold independence:** Each fold is constructed cleanly from the pristine model state so fitting one fold cannot mutate the state (including any mutable RNG state) seen by another fold.
+```
+
+---
+
+### 10. Root managed model path helper *(original Q10)*
+- **Importance:** **Low-Medium** — Small storage-layout helper mirroring Phase 5's `worker_trusted_model_path`.
+- **Clarification needed:**
+  - Confirm adding `root_trusted_model_path(layout, model_id, extension)` (or `root_managed_model_path` also admitting `.json`) in [_storage/paths.py](file:///e:/swectral_new/cocoonet/src/cocoonet/_storage/paths.py#L765-L817), keeping legacy `root_trusted_model_dill_path` isolated, and publishing via `staged_file_path` / `publish_staged_file`.
+- **Examples:**
+  - `root_managed_model_path(layout, ModelId("1"), ".joblib")` → `<work_dir>/models_for_transfer/model_1.joblib`
+  - `root_managed_model_path(layout, ModelId("2"), ".json")` → `<work_dir>/models_for_transfer/model_2.json`
+
+```
+ANSWER:
+Separate trusted and declarative path helpers:
+- Add `root_trusted_model_path(layout, model_id, extension)` in `src/cocoonet/_storage/paths.py`, admitting only `(".pt", ".joblib", ".pkl", ".dill")` and returning `<work_dir>/models_for_transfer/model_<model_id><extension>` (mirroring Phase 5's `worker_trusted_model_path`).
+- Add `root_declarative_model_path(layout, model_id)` returning `<work_dir>/models_for_transfer/model_<model_id>.json`, and matching `worker_declarative_model_path(layout, parent_id, model_id)` returning `<worker_work_dir>/models/parent_<parent_id>/model_<model_id>.json`.
+- Keep the trusted-executable and declarative path builders separate so callers cannot mix executable artifacts with declarative `.json` specifications.
+- Keep legacy `root_trusted_model_dill_path` isolated, enforce directory-containment and symlink-redirection checks matching `worker_trusted_model_path`, and publish written model files atomically via `staged_file_path` and `publish_staged_file`.
+```
+
+---
+
+### 11. Boundary worker CLI entrypoint *(original Q11)*
+- **Importance:** **Low-Medium** — Execution glue needed to run real subprocess/container boundary integration tests in Phase 6 and reuse directly in Phase 13.
+- **Clarification needed:**
+  - Confirm whether Phase 6 adds an internal CLI entrypoint (e.g., `python -m cocoonet._execution_worker`) that parses trusted session config (`trust_mode`, `task_kind`, `floating_precision`, optional `class_labels`, frame limits) and calls `run_configured_execution_worker` ([_execution_worker.py](file:///e:/swectral_new/cocoonet/src/cocoonet/_execution_worker.py#L1263-L1332)).
+- **Examples:**
+  - `LocalSubprocessBoundary(command=(sys.executable, "-B", "-u", "-m", "cocoonet._execution_worker", "--trust-mode", "private", "--task-kind", "classification", "--floating-precision", "float32", ...), ...)` launches a live isolated Phase 6 worker session for `load_model` → `fit` → `predict`.
+
+```
+ANSWER:
+Add one thin, internal, family-dispatched CLI entrypoint (`python -m cocoonet._execution_worker`) in Phase 6:
+- **Entrypoint & flags:** Expose `if __name__ == "__main__":` in `cocoonet._execution_worker` parsing only fixed, bounded worker-owned session arguments via `argparse`: `--trust-mode`, `--family`, `--task-kind`, `--floating-precision`, `--max-header-bytes`, and `--max-payload-bytes`.
+- **Lazy family dispatch:** Dispatch on `--family` (`sklearn` and `sklearn-like` in Phase 6; `pytorch` added later in Phase 10) using lazy imports so `_execution_worker.py` stays free of top-level `sklearn`/`torch` dependencies.
+- **No `class_labels` on CLI:** Do not pass arbitrary-length `class_labels` as CLI arguments (to avoid OS command-line length and quoting limits); pass them via IPC or align on the host per Question 2.
+- **Reuse:** Use this same entrypoint for both `LocalSubprocessBoundary` and `OCIContainerBackend` integration tests in Phase 6 and directly in Phases 7, 10, and 13.
+```

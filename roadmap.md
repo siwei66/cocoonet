@@ -253,39 +253,49 @@ events and attempts to persist `ATTEMPT_FAILED` after reserve exhaustion.
 ### Intention
 
 Support serial model reconstruction, fitting, and prediction for standard
-scikit-learn and custom scikit-learn-like inputs. The same standardized
-prediction boundary serves later evaluation and reporting. Trusted `private`
-local/private-online inputs and isolated `declarative` adapters retain strictly
-separate scopes, and Phase 20 multi-tenant public-worker service policies do not
-shape Phase 6 workflows.
+scikit-learn and custom scikit-learn-like inputs without adding new public
+APIs. The same standardized prediction boundary serves later evaluation and
+reporting. Trusted `private` local and private-online inputs remain strictly
+separated from isolated `declarative` adapters, optional framework dependencies
+stay lazily imported per family, and Phase 20 multi-tenant public-worker
+service policies do not shape Phase 6 workflows.
 
 ### Technical route
 
-Isolated input loading inside Phase 5's execution boundary dispatches from the
-complete user-file extension and validates the declared family and task.
-Standard estimators reconstruct from supported type and parameters; custom
-candidates receive the required interface validation. Managed serialization
-selects the family-specific representation independently of user input format,
-and pristine construction state supports fresh fold models. Under
-`LocalSubprocessBoundary`, trusted root-local and private workers inherit the
-host Python environment so user-defined local classes work immediately, whereas
-containerized or remote workers require matching installed packages and modules;
-this environment-reproducibility boundary is documented explicitly rather than
-masked. Self-contained declarative preparation and reconstruction plug into
-Phase 5's opaque declarative envelope without introducing Phase 20 service,
-pool, or multi-tenant coupling into trusted `private` paths. Fixed-input capture
-precedes later parent commitment; deeper dependency prediction and environment
-repair remain outside this route.
+File-backed executable inputs (`.joblib` for `sklearn`; `.joblib`, `.pkl`, or
+`.dill` for `sklearn-like`, preserving compound suffixes) are read as raw bytes
+and validated, reset, and re-serialized inside a Phase 5 boundary so the root
+never deserializes user files directly; already-live in-memory objects are
+validated and serialized directly on the root, and declarative `.json` files
+are validated as non-executable UTF-8 JSON. Separate trusted and declarative
+managed path helpers publish `.joblib` for `sklearn`, `.dill` for
+`sklearn-like`, and standalone `.json` for declarative `sklearn` models via
+atomic staging. Inside the boundary, a reconstructor hook validates and builds
+pristine state during `load_model` before fold 1, while a thin
+`python -m cocoonet._execution_worker` CLI dispatches lazily by family without
+top-level `sklearn` or `torch` imports or CLI `class_labels`. Fresh folds use
+`clone` with `deepcopy` fallback and preserve user hyperparameters
+(`random_state`, `n_jobs`) verbatim. Execution passes configured shapes
+verbatim to `sklearn-like` (rejecting unsupported `X.ndim >= 3` for native
+`sklearn`), accepts string classification targets directly, treats absent
+`predict_proba` or unseen fold classes as unavailable `None` cells with failure
+provenance, aligns class columns inside the boundary using IPC-supplied
+`class_labels`, squeezes `(n, 1)` and widens non-boolean integer regression
+outputs to `float64`, and clips probabilities only within dtype-aware tolerance
+without row renormalization. Declarative `sklearn` reconstruction admits only
+standard estimators plus `Pipeline`, `ColumnTransformer`, soft-voting
+`Voting*`, and `Bagging*`, rejecting callables and arbitrary objects.
 
 ### Unit component map
 
 | Unit | Component names (planned) | Intention | Technical tip |
 | --- | --- | --- | --- |
-| Input preparation | `load_user_model_input`, `validate_model_candidate`, `prepare_fixed_model_input` | Resolve an opaque registration into a fixed executable or declarative input. | Registration admission and isolated semantic validation occur at different boundaries; trusted local user-defined classes rely on the inherited host environment locally and require matching packages on remote or containerized workers. |
-| Managed persistence | `serialize_managed_model`, `load_managed_model` | Preserve the selected trusted family representation for reuse. | The stored format identifies its loader independently of the original input suffix. |
-| Initialization | `initialize_sklearn_model`, `initialize_sklearn_like_model`, `create_fold_model` | Produce pristine construction state and independent untrained fold models. | Fresh learned state and fixed construction inputs are complementary. |
-| Execution adapters | `fit_model`, `predict_model`, `align_model_predictions` | Produce standardized regression or class-aligned predictions. | Explicit class identity prevents probability-column ambiguity. |
-| Declarative input | `prepare_declarative_model`, `reconstruct_declarative_model` | Represent supported estimator compositions through controlled component identities for Phase 5's opaque declarative envelope. | Declarative structure remains strictly isolated from arbitrary Python objects, trusted `private` execution, and Phase 20 public-worker service policies. |
+| Managed model paths and persistence | `root_trusted_model_path`, `root_declarative_model_path`, `worker_declarative_model_path`, `serialize_managed_model`, `load_managed_model` | Locate and atomically persist separated trusted and declarative model artifacts for reuse. | Keep trusted (`.pt`, `.joblib`, `.pkl`, `.dill`) and declarative (`.json`) path builders separate with containment and symlink checks, leave legacy `root_trusted_model_dill_path` isolated, publish via `staged_file_path` and `publish_staged_file`, and standardize managed outputs to `.joblib` (`sklearn`), `.dill` (`sklearn-like`), and `.json` (declarative). |
+| Input preparation | `load_user_model_input`, `validate_model_candidate`, `prepare_fixed_model_input` | Resolve opaque registrations into validated fixed trusted or declarative inputs without exposing the root to untrusted deserialization. | Route file-backed executable inputs (`.joblib` for `sklearn`; `.joblib`/`.pkl`/`.dill` for `sklearn-like`, preserving compound suffixes) through a Phase 5 boundary; validate live in-memory models directly on the root and `.json` files via the non-executable schema validator. Enforce standard `sklearn` membership for `sklearn`, and for `sklearn-like` require `fit`/`predict` (plus optional `predict_proba` and post-fit `classes_` for classification). |
+| Initialization | `initialize_sklearn_model`, `initialize_sklearn_like_model`, `create_fold_model` | Establish pristine construction state and produce independent untrained fold models. | Reconstruct hyperparameter-only `sklearn-like` models from defaults plus supplied parameters (raising loudly on missing required parameters), retain weights when required, use `clone` with `deepcopy` fallback per fold, and preserve model-level `random_state` and `n_jobs` verbatim without cross-fold state mutation. |
+| Execution adapters | `fit_model`, `predict_model`, `align_model_predictions` | Fit fold models and return standardized regression or boundary-aligned classification outputs. | Pass shaped `X` verbatim to `sklearn-like` and raise a clear `ValueError` for unsupported `X.ndim >= 3` on native `sklearn`. Accept string classification targets directly. Squeeze `(n, 1)` and widen non-boolean integer regression outputs to `float64`. Align probabilities inside the boundary against IPC-supplied `class_labels`, marking absent `predict_proba` or unseen fold classes as unavailable `None` with failure provenance, and clip only within dtype-aware tolerance (`1e-12`/`1e-6`/`1e-3`) without row renormalization. |
+| Declarative input | `prepare_declarative_model`, `reconstruct_declarative_model` | Encode and reconstruct standalone declarative `sklearn` `.json` specifications for Phase 5's opaque declarative envelope. | Restrict Phase 6 declarative support to `sklearn` only (standard estimators plus `Pipeline`, `ColumnTransformer`, soft-voting `Voting*`, and `Bagging*`; reject `Stacking*`, `CalibratedClassifierCV`, `*CV`/`*SearchCV`, callables, and arbitrary objects). Carry the exact UTF-8 `.json` bytes directly in `buffers[0]` over Phase 5 IPC. |
+| Boundary integration and CLI | `reconstruct_loaded_model`, `_execution_worker` CLI entrypoint | Wire validation, reconstruction, and alignment into Phase 5's `load_model` and worker subprocess/container entrypoint. | Run validation and pristine reconstruction during `load_model` before fold 1 (`stage="reconstruction"`), extend Phase 5 classification IPC to carry `class_labels` and unavailable probability cells, and expose `python -m cocoonet._execution_worker` with bounded CLI flags and lazy per-family imports (no top-level `sklearn`/`torch` imports and no `class_labels` on CLI). |
 
 ## 7. Baseline fold evaluation and validation results
 
