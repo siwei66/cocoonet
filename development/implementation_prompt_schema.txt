@@ -1,4 +1,4 @@
-## Phase initial prompt schema version 2.:
+## Phase initial planning schema - open questions:
 
 ```text
 According to the current `AGENTS.md`, `contracts.md`, `roadmap.md` and the implemented 1~4 phases, verify the contracts needed for implementing the next phase.
@@ -26,7 +26,7 @@ Do not modify any file.
 
 
 
-## Phase initial prompt schema:
+## Phase initial implementation prompt schema:
 
 ```text
 Read `AGENTS.md` and `roadmap.md`, and the corresponding part of `contracts.md`, list the units to implement for this phase, and continue with proposing the first unit of phase 4.
