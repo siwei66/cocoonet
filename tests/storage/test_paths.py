@@ -29,12 +29,15 @@ from cocoonet._storage.paths import (
     resolve_physical_path,
     resolve_worker_dataset_source,
     root_bundle_publication_paths,
+    root_declarative_model_path,
     root_trusted_model_dill_path,
+    root_trusted_model_path,
     validate_dataset_source_ownership,
     validate_managed_work_dir,
     validate_work_dir_ownership,
     worker_bundle_publication_paths,
     worker_dataset_directory,
+    worker_declarative_model_path,
     worker_trusted_model_dill_path,
     worker_trusted_model_path,
 )
@@ -734,6 +737,137 @@ def test_root_trusted_model_dill_path_returns_exact_path_without_io(
     assert not path.exists()
 
 
+@pytest.mark.parametrize("extension", [".pt", ".joblib", ".pkl", ".dill"])
+def test_root_trusted_model_path_uses_selected_extension(tmp_path: Path, extension: str) -> None:
+    """Build the exact selected artifact path without creating storage."""
+    layout = build_root_storage_layout(tmp_path / "root")
+
+    path = root_trusted_model_path(layout, ModelId("12"), extension)
+
+    assert path == layout.models_for_transfer / f"model_12{extension}"
+    assert not layout.work_dir.exists()
+
+
+@pytest.mark.parametrize(
+    ("model_id", "extension", "message"),
+    [
+        ("02", ".joblib", "model_id must be canonical positive decimal text"),
+        ("0", ".dill", "model_id must be canonical positive decimal text"),
+        ("../2", ".pt", "model_id must be canonical positive decimal text"),
+        ("2", ".json", "Unsupported trusted model extension"),
+        ("2", ".PT", "Unsupported trusted model extension"),
+        ("2", "../model.pkl", "Unsupported trusted model extension"),
+    ],
+)
+def test_root_trusted_model_path_rejects_invalid_components(
+    tmp_path: Path, model_id: str, extension: str, message: str
+) -> None:
+    """Reject invalid model identifiers and unsupported trusted extensions."""
+    layout = build_root_storage_layout(tmp_path / "root")
+
+    with pytest.raises(ValueError, match=message):
+        root_trusted_model_path(layout, ModelId(model_id), extension)
+
+
+def test_root_trusted_model_path_rejects_external_models_directory(tmp_path: Path) -> None:
+    """Reject layouts that place model storage outside the root directory."""
+    layout = build_root_storage_layout(tmp_path / "root")
+    layout = replace(layout, models_for_transfer=tmp_path / "outside_models")
+
+    with pytest.raises(ValueError, match="Root model directory .* must be contained"):
+        root_trusted_model_path(layout, ModelId("2"), ".joblib")
+
+
+def test_root_trusted_model_path_rejects_redirected_transfer_directory(tmp_path: Path) -> None:
+    """Reject a transfer directory that resolves outside the root directory."""
+    layout = build_root_storage_layout(tmp_path / "root")
+    layout.work_dir.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    try:
+        layout.models_for_transfer.symlink_to(outside, target_is_directory=True)
+    except OSError as error:
+        pytest.skip(f"symlinks are unavailable: {error}")
+
+    with pytest.raises(ValueError, match="Root model directory .* must be contained"):
+        root_trusted_model_path(layout, ModelId("2"), ".joblib")
+
+
+def test_root_trusted_model_path_rejects_redirected_artifact(tmp_path: Path) -> None:
+    """Prevent one managed model from redirecting to another model."""
+    layout = build_root_storage_layout(tmp_path / "root")
+    layout.models_for_transfer.mkdir(parents=True)
+    target = layout.models_for_transfer / "model_1.joblib"
+    target.touch()
+    link = layout.models_for_transfer / "model_2.joblib"
+    try:
+        link.symlink_to(target)
+    except OSError as error:
+        pytest.skip(f"symlinks are unavailable: {error}")
+
+    with pytest.raises(ValueError, match="Trusted root model path .* must not redirect"):
+        root_trusted_model_path(layout, ModelId("2"), ".joblib")
+
+
+def test_root_declarative_model_path_returns_exact_path_without_io(tmp_path: Path) -> None:
+    """Build the standalone JSON path without creating storage."""
+    layout = build_root_storage_layout(tmp_path / "root")
+
+    path = root_declarative_model_path(layout, ModelId("12"))
+
+    assert path == layout.models_for_transfer / "model_12.json"
+    assert not layout.work_dir.exists()
+
+
+@pytest.mark.parametrize("model_id", ["02", "0", "../2"])
+def test_root_declarative_model_path_rejects_invalid_model_id(tmp_path: Path, model_id: str) -> None:
+    """Reject model identifiers outside the managed filename contract."""
+    layout = build_root_storage_layout(tmp_path / "root")
+
+    with pytest.raises(ValueError, match="model_id must be canonical positive decimal text"):
+        root_declarative_model_path(layout, ModelId(model_id))
+
+
+def test_root_declarative_model_path_rejects_external_models_directory(tmp_path: Path) -> None:
+    """Reject layouts that place specifications outside the root directory."""
+    layout = build_root_storage_layout(tmp_path / "root")
+    layout = replace(layout, models_for_transfer=tmp_path / "outside_models")
+
+    with pytest.raises(ValueError, match="Root model directory .* must be contained"):
+        root_declarative_model_path(layout, ModelId("2"))
+
+
+def test_root_declarative_model_path_rejects_redirected_transfer_directory(tmp_path: Path) -> None:
+    """Reject a transfer directory that resolves outside the root directory."""
+    layout = build_root_storage_layout(tmp_path / "root")
+    layout.work_dir.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    try:
+        layout.models_for_transfer.symlink_to(outside, target_is_directory=True)
+    except OSError as error:
+        pytest.skip(f"Symlinks are unavailable: {error}")
+
+    with pytest.raises(ValueError, match="Root model directory .* must be contained"):
+        root_declarative_model_path(layout, ModelId("2"))
+
+
+def test_root_declarative_model_path_rejects_redirected_specification(tmp_path: Path) -> None:
+    """Prevent one specification from redirecting to another managed model."""
+    layout = build_root_storage_layout(tmp_path / "root")
+    layout.models_for_transfer.mkdir(parents=True)
+    target = layout.models_for_transfer / "model_1.json"
+    target.write_text("{}\n", encoding="utf-8")
+    link = layout.models_for_transfer / "model_2.json"
+    try:
+        link.symlink_to(target)
+    except OSError as error:
+        pytest.skip(f"Symlinks are unavailable: {error}")
+
+    with pytest.raises(ValueError, match="Declarative root model path .* must not redirect"):
+        root_declarative_model_path(layout, ModelId("2"))
+
+
 def test_worker_dataset_directory_returns_exact_path_without_io(
     tmp_path: Path,
 ) -> None:
@@ -825,6 +959,69 @@ def test_worker_trusted_model_path_rejects_redirects(tmp_path: Path, redirect_pa
 
     with pytest.raises(ValueError, match="Trusted worker model path .* must not redirect"):
         worker_trusted_model_path(layout, ParentId("0123456789abcdef"), ModelId("2"), ".pt")
+
+
+def test_worker_declarative_model_path_returns_exact_path_without_io(tmp_path: Path) -> None:
+    """Build the parent-specific JSON path without creating storage."""
+    layout = build_worker_storage_layout(tmp_path / "worker")
+
+    path = worker_declarative_model_path(layout, ParentId("0123456789abcdef"), ModelId("12"))
+
+    assert path == layout.models / "parent_0123456789abcdef" / "model_12.json"
+    assert not layout.work_dir.exists()
+
+
+@pytest.mark.parametrize(
+    ("parent_id", "model_id", "message"),
+    [
+        ("../invalid", "2", "parent_id must be exactly 16 lowercase hexadecimal"),
+        ("0123456789abcdef", "02", "model_id must be canonical positive decimal text"),
+    ],
+)
+def test_worker_declarative_model_path_rejects_invalid_identifiers(
+    tmp_path: Path, parent_id: str, model_id: str, message: str
+) -> None:
+    """Reject invalid identifiers before building the specification path."""
+    layout = build_worker_storage_layout(tmp_path / "worker")
+
+    with pytest.raises(ValueError, match=message):
+        worker_declarative_model_path(layout, ParentId(parent_id), ModelId(model_id))
+
+
+def test_worker_declarative_model_path_rejects_external_models_directory(tmp_path: Path) -> None:
+    """Reject layouts that place specifications outside the worker directory."""
+    layout = build_worker_storage_layout(tmp_path / "worker")
+    layout = replace(layout, models=tmp_path / "outside_models")
+
+    with pytest.raises(ValueError, match="Worker models directory .* must be contained"):
+        worker_declarative_model_path(layout, ParentId("0123456789abcdef"), ModelId("2"))
+
+
+@pytest.mark.parametrize("redirect_parent", [True, False])
+def test_worker_declarative_model_path_rejects_redirects(tmp_path: Path, redirect_parent: bool) -> None:
+    """Reject a redirected parent directory or JSON specification."""
+    layout = build_worker_storage_layout(tmp_path / "worker")
+    parent = layout.models / "parent_0123456789abcdef"
+    layout.models.mkdir(parents=True)
+    if not redirect_parent:
+        parent.mkdir()
+
+    # Keep both targets inside worker storage to exercise selection independently of containment.
+    if redirect_parent:
+        link = parent
+        target = layout.models / "parent_fedcba9876543210"
+        target.mkdir()
+    else:
+        link = parent / "model_2.json"
+        target = parent / "model_1.json"
+        target.write_text("{}\n", encoding="utf-8")
+    try:
+        link.symlink_to(target, target_is_directory=redirect_parent)
+    except OSError as error:
+        pytest.skip(f"Symlinks are unavailable: {error}")
+
+    with pytest.raises(ValueError, match="Declarative worker model path .* must not redirect"):
+        worker_declarative_model_path(layout, ParentId("0123456789abcdef"), ModelId("2"))
 
 
 def test_unit_paths_reject_invalid_identifiers(

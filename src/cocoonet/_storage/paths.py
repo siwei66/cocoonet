@@ -814,6 +814,119 @@ def root_trusted_model_dill_path(
     return canonical_models / f"model_{model_id}.dill"
 
 
+def root_trusted_model_path(
+    layout: RootStorageLayout,
+    model_id: ModelId,
+    extension: str,
+    /,
+) -> Path:
+    """Locate a root's trusted model artifact in the selected format.
+
+    Parameters
+    ----------
+    layout
+        Root storage layout containing the transfer directory.
+    model_id
+        Canonical positive decimal model identifier.
+    extension
+        Selected lowercase extension, including the leading dot. Supported
+        extensions are ``.pt``, ``.joblib``, ``.pkl``, and ``.dill``.
+
+    Returns
+    -------
+    pathlib.Path
+        Path to the selected artifact, even if it has yet to be written.
+
+    Raises
+    ------
+    TypeError
+        If an argument has an incorrect runtime type.
+    ValueError
+        If the model identifier or extension is invalid, the transfer
+        directory is outside the root working directory, or the artifact
+        path redirects elsewhere.
+    StorageError
+        If a path cannot be physically resolved.
+
+    Notes
+    -----
+    The caller selects the family-compatible extension. This function
+    locates only that artifact and creates no filesystem entries.
+
+    Node usage scope: Root - Locates the trusted model artifact for transfer.
+    """
+    _validate_positive_decimal_identifier(model_id, field="model_id")
+    if extension not in (".pt", ".joblib", ".pkl", ".dill"):
+        raise ValueError(f"Unsupported trusted model extension: {extension!r}.")
+
+    canonical_work_dir = resolve_physical_path(layout.work_dir)
+    canonical_models = resolve_physical_path(layout.models_for_transfer)
+    if not _is_path_within(canonical_models, canonical_work_dir):
+        raise ValueError(
+            f"Root model directory {str(canonical_models)!r} must be contained within "
+            f"root node working directory {str(canonical_work_dir)!r}."
+        )
+
+    # Reject redirects even when the target is another managed model.
+    path = canonical_models / f"model_{model_id}{extension}"
+    if not _paths_equal(resolve_physical_path(path), path):
+        raise ValueError(f"Trusted root model path {str(path)!r} must not redirect to another location.")
+    return path
+
+
+def root_declarative_model_path(
+    layout: RootStorageLayout,
+    model_id: ModelId,
+    /,
+) -> Path:
+    """Locate a root's declarative model specification for transfer.
+
+    Parameters
+    ----------
+    layout
+        Root storage layout containing the transfer directory.
+    model_id
+        Canonical positive decimal model identifier.
+
+    Returns
+    -------
+    pathlib.Path
+        Path to ``models_for_transfer/model_<model_id>.json``, even if the
+        specification has yet to be written.
+
+    Raises
+    ------
+    TypeError
+        If an argument has an incorrect runtime type.
+    ValueError
+        If the model identifier is invalid, the transfer directory is outside
+        the root working directory, or the specification path redirects elsewhere.
+    StorageError
+        If a path cannot be physically resolved.
+
+    Notes
+    -----
+    This function creates no filesystem entries and does not read the JSON file.
+
+    Node usage scope: Root - Locates the declarative model specification for transfer.
+    """
+    _validate_positive_decimal_identifier(model_id, field="model_id")
+
+    canonical_work_dir = resolve_physical_path(layout.work_dir)
+    canonical_models = resolve_physical_path(layout.models_for_transfer)
+    if not _is_path_within(canonical_models, canonical_work_dir):
+        raise ValueError(
+            f"Root model directory {str(canonical_models)!r} must be contained within "
+            f"root node working directory {str(canonical_work_dir)!r}."
+        )
+
+    # Reject redirects even when the target is another managed specification.
+    path = canonical_models / f"model_{model_id}.json"
+    if not _paths_equal(resolve_physical_path(path), path):
+        raise ValueError(f"Declarative root model path {str(path)!r} must not redirect to another location.")
+    return path
+
+
 def worker_dataset_directory(
     layout: WorkerStorageLayout,
     dataset_id: DatasetId,
@@ -1033,6 +1146,63 @@ def worker_trusted_model_path(
     path = canonical_models / f"parent_{parent_id}" / f"model_{model_id}{extension}"
     if not _paths_equal(resolve_physical_path(path), path):
         raise ValueError(f"Trusted worker model path {str(path)!r} must not redirect to another location.")
+    return path
+
+
+def worker_declarative_model_path(
+    layout: WorkerStorageLayout,
+    parent_id: ParentId,
+    model_id: ModelId,
+    /,
+) -> Path:
+    """Locate a worker's declarative model specification for one parent.
+
+    Parameters
+    ----------
+    layout
+        Worker storage layout containing the models directory.
+    parent_id
+        Parent identifier represented as 16 lowercase hexadecimal characters.
+    model_id
+        Canonical positive decimal model identifier.
+
+    Returns
+    -------
+    pathlib.Path
+        Path to ``models/parent_<parent_id>/model_<model_id>.json``, even if
+        the specification has yet to be written.
+
+    Raises
+    ------
+    TypeError
+        If an argument has an incorrect runtime type.
+    ValueError
+        If an identifier is invalid, the models directory is outside the
+        worker working directory, or the specification path redirects elsewhere.
+    StorageError
+        If a path cannot be physically resolved.
+
+    Notes
+    -----
+    This function creates no filesystem entries and does not read the JSON file.
+
+    Node usage scope: Worker - Locates the declarative model specification for one parent.
+    """
+    _validate_parent_id(parent_id)
+    _validate_positive_decimal_identifier(model_id, field="model_id")
+
+    canonical_work_dir = resolve_physical_path(layout.work_dir)
+    canonical_models = resolve_physical_path(layout.models)
+    if not _is_path_within(canonical_models, canonical_work_dir):
+        raise ValueError(
+            f"Worker models directory {str(canonical_models)!r} must be "
+            f"contained within worker node working directory {str(canonical_work_dir)!r}."
+        )
+
+    # Reject redirects that change the selected parent or specification.
+    path = canonical_models / f"parent_{parent_id}" / f"model_{model_id}.json"
+    if not _paths_equal(resolve_physical_path(path), path):
+        raise ValueError(f"Declarative worker model path {str(path)!r} must not redirect to another location.")
     return path
 
 
